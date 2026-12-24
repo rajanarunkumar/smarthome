@@ -1,10 +1,25 @@
-# Every merge into main becomes a release: the top "## vX.Y.Z" section of CHANGELOG.md names the tag, and its text
-# becomes the GitHub Release notes. A merge without a new section is left untagged.
+# Releases: every merge into main gets a version tag and a GitHub Release whose notes are that version's section of
+# CHANGELOG.md. The Nth version in the changelog (oldest first) belongs to the Nth merge on main's first-parent line,
+# so a missing older tag is filled in too. Each merge to main should add a new "## vX.Y.Z" section at the top.
+#
+# Branch clean-up: run "Tag and release merges to main" by hand (Actions tab → Run workflow) with clean_up ticked.
+# It deletes every branch already merged into main; branches named in `archive` that aren't merged are first kept
+# as an archive/<name> tag, then deleted. Nothing unmerged is deleted unless named.
 name: Tag and release merges to main
 
 on:
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      clean_up:
+        description: "Delete branches already merged into main"
+        type: boolean
+        default: false
+      archive:
+        description: "Unmerged branches to keep as archive/<name> tags and delete (space-separated)"
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -15,26 +30,60 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: main
           fetch-depth: 0
-      - name: Read the newest version and its notes from CHANGELOG.md
-        id: notes
-        run: |
-          version=$(grep -m1 -oE '^## v[0-9]+\.[0-9]+\.[0-9]+' CHANGELOG.md | cut -c4- || true)
-          if [ -z "$version" ]; then echo "No version heading in CHANGELOG.md"; exit 0; fi
-          if git rev-parse -q --verify "refs/tags/$version" >/dev/null; then echo "$version is already tagged"; exit 0; fi
-          title=$(grep -m1 -E "^## $version" CHANGELOG.md | sed -E 's/^## //')
-          awk -v v="## $version" 'index($0, v) == 1 {on=1; next} /^## v[0-9]/ {if (on) exit} on' CHANGELOG.md > notes.md
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "title=$title" >> "$GITHUB_OUTPUT"
-      - name: Tag the merge and publish the release
-        if: steps.notes.outputs.version != ''
+      - name: Tag and release each merge that has a changelog section
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.notes.outputs.version }}
-          TITLE: ${{ steps.notes.outputs.title }}
         run: |
+          set -eu
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$VERSION" -F notes.md "$GITHUB_SHA"
-          git push origin "$VERSION"
-          gh release create "$VERSION" --title "$TITLE" --notes-file notes.md --verify-tag
+          notes() { awk -v v="## $1" 'index($0, v) == 1 {on=1; next} /^## v[0-9]/ {if (on) exit} on' CHANGELOG.md; }
+          title() { grep -m1 -E "^## $1( |$)" CHANGELOG.md | sed -E 's/^## //'; }
+          release() {  # version commit
+            if git rev-parse -q --verify "refs/tags/$1" >/dev/null; then echo "$1 already tagged"; return; fi
+            notes "$1" > notes.md
+            git tag -a "$1" -F notes.md "$2"
+            git push origin "refs/tags/$1"
+            gh release create "$1" --title "$(title "$1")" --notes-file notes.md --verify-tag
+            echo "Released $1 at $2"
+          }
+          versions=$(grep -oE '^## v[0-9]+\.[0-9]+\.[0-9]+' CHANGELOG.md | cut -c4- | tac)
+          merges=$(git log --first-parent --merges --reverse --format=%H HEAD)
+          if [ -z "$versions" ]; then echo "No versions in CHANGELOG.md"; exit 0; fi
+          if [ "$(echo "$versions" | wc -l)" -eq "$(echo "$merges" | wc -l)" ]; then
+            paste -d' ' <(echo "$versions") <(echo "$merges") | while read -r v c; do release "$v" "$c"; done
+          else
+            echo "Changelog versions and merges don't line up one-to-one; tagging only the newest version on this merge."
+            release "$(echo "$versions" | tail -1)" "$(git rev-parse HEAD)"
+          fi
+
+  clean-up:
+    if: github.event_name == 'workflow_dispatch' && inputs.clean_up
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Delete merged branches; archive and delete the named unmerged ones
+        env:
+          ARCHIVE: ${{ inputs.archive }}
+        run: |
+          set -eu
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin '+refs/heads/*:refs/remotes/origin/*'
+          for ref in $(git for-each-ref --format='%(refname:strip=3)' refs/remotes/origin); do
+            [ "$ref" = "main" ] || [ "$ref" = "HEAD" ] && continue
+            if git merge-base --is-ancestor "origin/$ref" origin/main; then
+              git push origin --delete "$ref" && echo "Deleted $ref (merged into main)"
+            elif echo " $ARCHIVE " | grep -q " $ref "; then
+              git tag -a "archive/$ref" "origin/$ref" -m "Archived branch $ref"
+              git push origin "refs/tags/archive/$ref"
+              git push origin --delete "$ref" && echo "Archived and deleted $ref"
+            else
+              echo "Kept $ref: not merged into main (name it in 'archive' to archive and delete it)"
+            fi
+          done
