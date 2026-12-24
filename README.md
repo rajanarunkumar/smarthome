@@ -185,6 +185,14 @@ The hub only ever needs a **token**, never your LG password, so there is nothing
 1. Open **connect-pat.lgthinq.com** and choose the same sign-in you use in the ThinQ app (for example **Continue with Google**) if it's offered.
 2. Community reports say that page may accept only an LG email-and-password account (LG doesn't confirm this either way). If so: create an ordinary LG account (email + password), **invite it as a member of your home in the ThinQ app** (the menu name varies by app version), and make the token with that account. I haven't verified that appliances shared this way show up in LG's API, so check the Settings card says how many appliances it found.
 
+## After the hub was off
+
+When the hub starts, and on every 4-hourly collection, it fetches water and electricity from the day after its newest
+stored data, so a hub that was off for weeks fills the whole gap (up to 90 days in one go; more needs *Fetch last 4
+weeks* again). Weather always covers the last 92 days. Sprinkler runs the hub didn't see are rebuilt from the
+controller's programs and kept where the water meter confirms them. What can't be recovered: which devices were on
+(lights, AC, appliances) while the hub was off, because only the hub was recording that.
+
 ## What the hub does in the background
 
 Work follows use. *In use* means someone made a request in the last 10 minutes (the app open on any device, or a Shortcut).

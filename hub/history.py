@@ -96,6 +96,10 @@ class HistoryStore:
         rows = self.db.execute("SELECT hour, gallons FROM water_hourly WHERE hour >= ?", (since.isoformat(),))
         return {r["hour"]: r["gallons"] for r in rows}
 
+    def last_water_day(self) -> date | None:
+        row = self.db.execute("SELECT max(day) AS d FROM water_daily").fetchone()
+        return date.fromisoformat(row["d"]) if row and row["d"] else None
+
     def water_daily(self, since: date) -> dict[str, float]:
         rows = self.db.execute("SELECT day, gallons FROM water_daily WHERE day >= ?", (since.isoformat(),))
         return {r["day"]: r["gallons"] for r in rows}

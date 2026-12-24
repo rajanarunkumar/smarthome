@@ -70,6 +70,8 @@ DEVICE_TIMEOUT = 4.0       # a request waits this long for one brand, then shows
 # Work follows use: while someone has used the app in the last IN_USE_SECONDS, screens are kept current;
 # otherwise the hub only records what insights need and collects data every COLLECT_SECONDS.
 IN_USE_SECONDS = 600
+FIRST_BACKFILL_DAYS = 28      # nothing stored yet: the 4-week backfill
+CATCH_UP_MAX_DAYS = 90        # after a long stop, fetch at most this far back in one go
 COLLECT_SECONDS = 4 * 3600
 RECORD_SECONDS = 120          # thermostats (in memory, no network) and, while in use, everything cached
 IDLE_RECORD_SECONDS = 600     # other brands that feed insights, while nobody uses the app
@@ -159,6 +161,19 @@ class Hub:
         self._raw_task: asyncio.Task | None = None
         self._refresh_soon: dict[str, asyncio.Task] = {}
 
+    def catch_up_days(self) -> int:
+        """How far back the next collection must reach: from the day after the newest stored water and electricity
+        data (whichever is older) to today, so a hub that was off for weeks fills the whole gap. At least 3 days
+        (late corrections), at most CATCH_UP_MAX_DAYS; 28 when a source has nothing stored yet."""
+        from datetime import date
+        today = date.today()
+        gaps = []
+        for active, last in ((self.water.active, self.history.last_water_day), (self.smt.active, self.energy.last_interval_day)):
+            if active:
+                day = last()
+                gaps.append((today - day).days if day else FIRST_BACKFILL_DAYS)
+        return max(3, min(CATCH_UP_MAX_DAYS, max(gaps, default=3) + 1))
+
     async def collect_once(self, days: int = 3) -> dict:
         """Pull weather, water, electricity and past sprinkler runs into the database.
 
@@ -204,7 +219,7 @@ class Hub:
                 problems.append(f"Electricity: {exc}")
         if self.rainbird.active:
             try:
-                first, last = date.today() - timedelta(days=28), date.today() - timedelta(days=1)
+                first, last = date.today() - timedelta(days=max(days, 28)), date.today() - timedelta(days=1)
                 recorded = [r for r in self.history.runs(first) if r["source"] != "inferred"]
                 # Replay the controller's programs for every day the hub saw nothing: before it started watching,
                 # and any day the Mac was asleep or the hub restarting at watering time.
@@ -220,16 +235,19 @@ class Hub:
         return report
 
     async def _collect_loop(self) -> None:
-        days = 28  # first pass after start: the 4-week backfill
+        """Right after start, then every 4 hours: fetch from where the stored data stops (a hub that was off for a
+        month catches up the whole month), and at least the last 3 days."""
         while True:
             started, t0 = time.time(), time.monotonic()
             try:
+                days = self.catch_up_days()
+                if days > 3:
+                    log.warning("History: catching up %d days of water and electricity data", days)
                 report = await self.collect_once(days=days)
                 for p in report["problems"]:
                     log.warning("History: %s", p)
                 self.telemetry.job("history collector", started, (time.monotonic() - t0) * 1000,
                                    not report["problems"], "; ".join(report["problems"]) or f"{days} days", COLLECT_SECONDS)
-                days = 3
                 self.data_version += 1
             except Exception as exc:  # noqa: BLE001
                 log.warning("History collector: %s", exc)
@@ -1625,8 +1643,13 @@ async def refresh_insights(request: Request):
 
 @app.post("/api/backfill")
 async def backfill(request: Request):
-    """Fetch the last 4 weeks of water, electricity, weather and sprinkler history now."""
-    return await hub_of(request).collect_once(days=28)
+    """Fetch water, electricity, weather and sprinkler history now: the last 4 weeks, or further back to where the
+    stored data stops."""
+    hub = hub_of(request)
+    days = max(FIRST_BACKFILL_DAYS, hub.catch_up_days())
+    report = await hub.collect_once(days=days)
+    hub.data_version += 1
+    return {**report, "days": days}
 
 
 class WattsIn(BaseModel):
