@@ -24,3 +24,7 @@ boto3>=1.27  # S3 backups
 cryptography>=42  # backup encryption
 pypdf>=5.0
 mcp>=2.3  # MCP server (python -m hub.mcp_server) for Claude and other MCP clients
+# Intel Macs only: newer releases have no Intel wheels and need a Rust compiler (webauthn 3 requires cbor2 6)
+webauthn<3; sys_platform == "darwin" and platform_machine == "x86_64"
+cbor2<6; sys_platform == "darwin" and platform_machine == "x86_64"
+cryptography<49; sys_platform == "darwin" and platform_machine == "x86_64"
