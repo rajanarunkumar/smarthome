@@ -11,13 +11,16 @@ from kasa import Discover, Module
 
 from ..models import Device, HubError, Schedule, ScheduleIn, StateIn
 from ..schedule_codec import build_kasa_rule, parse_kasa_rule
+from .base import Adapter
 
 log = logging.getLogger(__name__)
 REDISCOVER_SECONDS = 300
 
 
-class KasaAdapter:
+class KasaAdapter(Adapter):
     brand = "kasa"
+    label = "Kasa"
+    prefixes = ("kasa",)
 
     def __init__(self) -> None:
         self._devs: dict[str, KasaDevice] = {}
@@ -25,6 +28,12 @@ class KasaAdapter:
         self._locks: dict[str, asyncio.Lock] = {}
         self._last_discovery = 0.0
         self._discovering = asyncio.Lock()
+
+    async def start(self) -> None:
+        asyncio.create_task(self.discover())
+
+    async def status(self) -> dict:
+        return {"devices": len(self._devs)}
 
     # Discovery and state
     async def discover(self) -> None:
@@ -72,6 +81,16 @@ class KasaAdapter:
 
     def _to_device(self, did: str, dev: KasaDevice) -> Device:
         dimmer = self._is_dimmer(dev)
+        energy = dev.modules.get(Module.Energy)     # only plugs with energy monitoring (KP115, KP125, EP25, HS110…)
+        watts = details = None
+        if energy is not None:
+            try:
+                watts = round(float(energy.current_consumption), 1) if energy.current_consumption is not None else None
+                today = energy.consumption_today
+                details = [x for x in ({"label": "Power now", "value": f"{watts:g} W"} if watts is not None else None,
+                                       {"label": "Today", "value": f"{today:.2f} kWh"} if today is not None else None) if x]
+            except Exception:  # noqa: BLE001 - a plug that hasn't reported yet
+                watts = None
         return Device(
             id=did,
             brand=self.brand,
@@ -81,7 +100,8 @@ class KasaAdapter:
             online=self._online.get(did, True),
             on=dev.is_on,
             brightness=dev.modules[Module.Light].brightness if dimmer else None,
-            capabilities=["onoff", "brightness"] if dimmer else ["onoff"],
+            watts=watts, details=details or [],
+            capabilities=["onoff", "brightness", "schedule"] if dimmer else ["onoff", "schedule"],
         )
 
     async def devices(self) -> list[Device]:

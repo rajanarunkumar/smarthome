@@ -3,26 +3,94 @@
 from __future__ import annotations
 
 import asyncio
+import httpx
+import re
 import hmac
 import logging
 import sqlite3
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import Body, FastAPI, Request
-from fastapi.responses import JSONResponse
-from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from typing import Literal
 
+from fastapi import Body, FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, Response
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.staticfiles import StaticFiles
+from starlette.routing import Route
+from pydantic import BaseModel, Field, field_validator
+
+from .adapters.base import Adapter
+from .adapters.dyson_adapter import DysonAdapter
+from .adapters.ecovacs_adapter import EcovacsAdapter
+from .adapters.govee_adapter import GoveeAdapter
 from .adapters.hue_adapter import HueAdapter
 from .adapters.kasa_adapter import KasaAdapter
+from .adapters.lennox_adapter import LennoxAdapter
+from .adapters.lgtv_adapter import LgTvAdapter
+from .adapters.nest_adapter import NestAdapter
+from .adapters.pentair_adapter import PentairAdapter
+from .adapters.rainbird_adapter import RainBirdAdapter
+from .adapters.ring_adapter import RingAdapter
+from .adapters.schlage_adapter import SchlageAdapter
+from .adapters.smt_adapter import SmartMeterTexasAdapter
 from .adapters.sonos_adapter import SonosAdapter
+from .adapters.thinq_adapter import ThinQAdapter
+from .adapters.tuya_adapter import TuyaAdapter
+from .adapters.ha_adapter import HomeAssistant
+from . import migration
+from .adapters.water_adapter import WaterAdvisorAdapter
 from .auth import SESSION_COOKIE, Auth
+from .cache import LoadingCache
+from .telemetry import Telemetry
+from .mcp_clients import McpClients
+from . import backup as backup_mod
+from .chat import GEMINI_MODEL, Chat
+from .localai import JobQueue, Machines
+from .ollama_setup import OllamaSetup
+from .camera import Camera
+from .updater import Updater
 from .config import Secrets, data_dir
-from .models import Device, DevicePatch, HubError, Schedule, ScheduleIn, StateIn
+from . import weather as weather_api
+from .energy import EnergyStore, build_energy, device_power
+from .hvac import ACTIONS as HVAC_ACTIONS, HvacStore, build_hvac
+from .pool import ACTIONS as POOL_ACTIONS, PoolStore, build_pool
+from .tou import tou_report
+from .bills import BillStore, bills_report, import_folder, tariff_from
+from .history import HistoryStore, align_hourly, build_insights, confirm_with_meter, missing_runs
+from .irrigation import SmartPrograms
+from .flowtest import FlowTests
+from .history import minutes_by_hour
+from .photos import PHOTO_MODELS, PhotoStore, assess_with_claude, zone_advice
+from .scheduler import HubScheduler
+from .models import DAYS, Device, DevicePatch, HubError, Schedule, ScheduleIn, StateIn
 
 log = logging.getLogger("hub")
 WEB_DIR = Path(__file__).parent / "web"
+DEVICE_TIMEOUT = 4.0       # a request waits this long for one brand, then shows its last known state
+# Work follows use: while someone has used the app in the last IN_USE_SECONDS, screens are kept current;
+# otherwise the hub only records what insights need and collects data every COLLECT_SECONDS.
+IN_USE_SECONDS = 600
+FIRST_BACKFILL_DAYS = 28      # nothing stored yet: the 4-week backfill
+CATCH_UP_MAX_DAYS = 90        # after a long stop, fetch at most this far back in one go
+COLLECT_SECONDS = 4 * 3600
+RECORD_SECONDS = 120          # thermostats (in memory, no network) and, while in use, everything cached
+IDLE_RECORD_SECONDS = 600     # other brands that feed insights, while nobody uses the app
+CLOUD_BRANDS = {"thinq", "ecovacs", "pentair", "schlage", "smt", "water", "ring", "nest", "govee", "tuya"}
+CLOUD_WARM_SECONDS = 60
+INSIGHT_BRANDS = {"kasa", "hue", "govee", "thinq", "pentair", "dyson", "ecovacs", "lgtv", "lennox", "nest"}
+FREE_BRANDS = {"lennox", "ha"}      # state already in memory (Lennox keeps its own connection): reading it costs nothing
+INSIGHT_TTL = {"/api/insights": COLLECT_SECONDS, "/api/energy": COLLECT_SECONDS, "/api/tou": COLLECT_SECONDS,
+               "/api/reconcile": COLLECT_SECONDS, "/api/hvac": 120, "/api/pool": 120}
+LOAD_CAP = 60.0            # a brand's load is abandoned after this long
+RAW_TIMEOUT = 15.0         # manual "refresh raw data" waits longer
+RAW_MIN_GAP = 10.0         # per-brand rate limit for manual raw refreshes
+LOCKOUT_PAUSE = 60.0
+DISCOVERY_BRANDS = ("kasa", "sonos", "govee")
+# Settings routes under /api/<segment>/… that change a brand's account or pairing.
+PATH_BRAND = {"lgtv": "lg"}
 
 
 class Hub:
@@ -35,36 +103,489 @@ class Hub:
         self.kasa = KasaAdapter()
         self.hue = HueAdapter(self.secrets)
         self.sonos = SonosAdapter(self.secrets)
+        self.govee = GoveeAdapter(self.secrets)
+        self.lgtv = LgTvAdapter(self.secrets)
+        self.thinq = ThinQAdapter(self.secrets)
+        self.dyson = DysonAdapter(self.secrets)
+        self.ecovacs = EcovacsAdapter(self.secrets)
+        self.pentair = PentairAdapter(self.secrets)
+        self.schlage = SchlageAdapter(self.secrets)
+        self.smt = SmartMeterTexasAdapter(self.secrets)
+        self.water = WaterAdvisorAdapter(self.secrets)
+        self.rainbird = RainBirdAdapter(self.secrets)
+        self.ring = RingAdapter(self.secrets)
+        self.nest = NestAdapter(self.secrets)
+        self.lennox = LennoxAdapter(self.secrets)
+        self.tuya = TuyaAdapter(self.secrets)
+        self.ha = HomeAssistant(self.secrets)
+        self.adapters: list[Adapter] = [self.kasa, self.hue, self.sonos, self.govee, self.lgtv, self.thinq,
+                                        self.dyson, self.ecovacs, self.pentair, self.schlage, self.smt, self.water,
+                                        self.rainbird, self.ring, self.nest, self.lennox, self.tuya, self.ha]
+        self.scheduler = HubScheduler(self.store.db, self._apply)
+        self.adapters.append(self.scheduler)
+        self.last_devices: dict[str, Device] = {}
+        self.machines = Machines(self.secrets)
+        self.ollama = OllamaSetup(fetch_json=lambda url, timeout: self.machines._fetch(url, timeout))
+        self.collecting = False
+        self.jobs = JobQueue(self.store.db, self.machines, gates=lambda: {
+            "chat_running": self.chat.running > 0, "collecting": self.collecting, "in_use": self.in_use()})
+        self.chat = Chat(self)
+        self.camera = Camera(self.secrets, self.store.db, data_dir() / "camera", jobs=self.jobs)
+        self.ha.on_change = lambda eid, old, new: self.device_cache.invalidate("ha")
+        self.apply_migration()
+        self.lennox.idle = lambda: not self.in_use()
+        self.rainbird.idle = lambda: not self.in_use()
+        self.updater = Updater()
+        self.history = HistoryStore(self.store.db)
+        self.rainbird.on_run = self.history.log_run
+        self.irrigation = SmartPrograms(self.store.db, self.history, self.rainbird)
+        self.energy = EnergyStore(self.store.db)
+        self.pool = PoolStore(self.store.db)
+        self.bills = BillStore(self.store.db)
+        self.hvac = HvacStore(self.store.db)
+        # Nest events land in the HVAC samples the moment heating or cooling starts or stops.
+        from datetime import datetime
+        self.nest.on_update = lambda device_id, name, th: self.hvac.record(device_id, name, th, datetime.now())
+        self.photos = PhotoStore(self.store.db, data_dir() / "photos")
+        self.flowtests = FlowTests(self.store.db, self.rainbird)
+        self.backups = backup_mod.Backups(self.secrets, self.store.db, data_dir(),
+                                          client_factory=lambda cfg: backup_mod.make_client(cfg))
+        self._collector: asyncio.Task | None = None
+        self._recorder: asyncio.Task | None = None
+        self._meter_filler: asyncio.Task | None = None
+        self._warmer: asyncio.Task | None = None
+        self._by_brand = {a.brand: a for a in self.adapters}
+        self.telemetry = Telemetry(data_dir())
+        self.mcp_clients = McpClients()
+        # L1 caches (see hub/cache.py): a slow brand never holds up the others.
+        self.device_cache = LoadingCache("devices", self._load_brand_devices, max_size=64,
+                                         refresh_after=10, expire_after=120, timeout=DEVICE_TIMEOUT)
+        self.scene_cache = LoadingCache("scenes", self._load_scenes, max_size=4,
+                                        refresh_after=30, expire_after=600, timeout=8)
+        self.schedule_cache = LoadingCache("schedules", self._load_schedules, max_size=4,
+                                           refresh_after=30, expire_after=600, timeout=8)
+        self.caches = {c.name: c for c in (self.device_cache, self.scene_cache, self.schedule_cache)}
+        self._devices_wanted = float("-inf")
+        self.last_use = float("-inf")     # last request from a person using the app
+        self.data_version = 0             # bumped by new data or any change; insight results older than it are recomputed
+        self.insight_cache: dict[str, tuple[int, float, bytes, str]] = {}
+        self._raw_last: dict[str, float] = {}
+        self._raw_task: asyncio.Task | None = None
+        self._refresh_soon: dict[str, asyncio.Task] = {}
 
-    def adapter_for(self, item_id: str):
-        prefix = item_id.split(":", 1)[0]
-        if prefix == "kasa":
-            return self.kasa
-        if prefix in {"hue", "huev1", "hueapp"}:
-            return self.hue
-        if prefix in {"sonos", "sonosalarm"}:
-            return self.sonos
-        raise HubError(404, f"Unknown item {item_id}")
+    def catch_up_days(self) -> int:
+        """How far back the next collection must reach: from the day after the newest stored water and electricity
+        data (whichever is older) to today, so a hub that was off for weeks fills the whole gap. At least 3 days
+        (late corrections), at most CATCH_UP_MAX_DAYS; 28 when a source has nothing stored yet."""
+        from datetime import date
+        today = date.today()
+        gaps = []
+        for active, last in ((self.water.active, self.history.last_water_day), (self.smt.active, self.energy.last_interval_day)):
+            if active:
+                day = last()
+                gaps.append((today - day).days if day else FIRST_BACKFILL_DAYS)
+        return max(3, min(CATCH_UP_MAX_DAYS, max(gaps, default=3) + 1))
 
-    def active_adapters(self):
-        return [self.kasa, self.sonos] + ([self.hue] if self.hue.paired else [])
+    async def collect_once(self, days: int = 3) -> dict:
+        """Pull weather, water, electricity and past sprinkler runs into the database.
 
-    async def devices(self) -> tuple[list[Device], list[str]]:
+        `days` is how far back to fetch water and electricity (28 for the 4-week
+        backfill). Returns counts of what was stored and anything that failed.
+        """
+        from datetime import date, timedelta
+
+        report: dict = {"problems": []}
+        problems = report["problems"]
+        location = self.secrets.get("location")
+        tz_name = (location or {}).get("timezone", "America/Chicago")
+        if location:
+            try:
+                rows = await weather_api.daily(location["latitude"], location["longitude"])
+                self.history.put_weather(rows)
+                report["weather_days"] = len(rows)
+            except HubError as exc:
+                problems.append(f"Weather: {exc.message}")
+        if self.water.active:
+            try:
+                daily, hourly = await self.water.history(days=days, tz_name=tz_name)
+                self.history.put_water_daily(daily)
+                self.history.put_water_hourly(hourly)
+                report["water_days"], report["water_hours"] = len(daily), len(hourly)
+                report["hourly_days_with_data"] = self.water.diagnostics.get("hourly_days_with_data")
+                from datetime import datetime
+                since = date.today() - timedelta(days=30)
+                busy = set(minutes_by_hour(self.history.runs(since)))
+                report["flow_tests_measured"] = self.flowtests.update_measurements(
+                    self.history.aligned_hourly(since, None, tz_name)[0], busy, datetime.now())
+            except HubError as exc:
+                problems.append(f"Water: {exc.message}")
+        if self.smt.active:
+            try:
+                have = self.energy.interval_days(date.today() - timedelta(days=days + 1))
+                rows = await self.smt.intervals(days=days, have=have)
+                self.energy.put_intervals(rows)
+                report["energy_slots"] = len(rows)
+            except HubError as exc:
+                problems.append(f"Electricity: {exc.message}")
+            except Exception as exc:  # noqa: BLE001 - the library raises its own errors
+                problems.append(f"Electricity: {exc}")
+        if self.rainbird.active:
+            try:
+                first, last = date.today() - timedelta(days=max(days, 28)), date.today() - timedelta(days=1)
+                recorded = [r for r in self.history.runs(first) if r["source"] != "inferred"]
+                # Replay the controller's programs for every day the hub saw nothing: before it started watching,
+                # and any day the Mac was asleep or the hub restarting at watering time.
+                replayed = missing_runs(await self.rainbird.past_runs(first, last), recorded)
+                # Work out the meter's clock from the unfiltered replay first; a meter that is off would otherwise
+                # reject every replayed run and leave nothing to detect the offset from.
+                hourly, _ = align_hourly(self.history.water_hourly(first), recorded + replayed, tz_name)
+                runs = confirm_with_meter(replayed, hourly) if hourly else []
+                self.history.replace_inferred(runs, first, last)
+                report["sprinkler_runs_reconstructed"] = len(runs)
+            except Exception as exc:  # noqa: BLE001
+                problems.append(f"Sprinkler history: {exc}")
+        return report
+
+    async def _collect_loop(self) -> None:
+        """Right after start, then every 4 hours: fetch from where the stored data stops (a hub that was off for a
+        month catches up the whole month), and at least the last 3 days."""
+        while True:
+            started, t0 = time.time(), time.monotonic()
+            try:
+                days = self.catch_up_days()
+                if days > 3:
+                    log.warning("History: catching up %d days of water and electricity data", days)
+                self.collecting = True
+                try:
+                    report = await self.collect_once(days=days)
+                finally:
+                    self.collecting = False
+                    self.jobs.poke()
+                for p in report["problems"]:
+                    log.warning("History: %s", p)
+                self.telemetry.job("history collector", started, (time.monotonic() - t0) * 1000,
+                                   not report["problems"], "; ".join(report["problems"]) or f"{days} days", COLLECT_SECONDS)
+                self.data_version += 1
+            except Exception as exc:  # noqa: BLE001
+                log.warning("History collector: %s", exc)
+                self.telemetry.job("history collector", started, (time.monotonic() - t0) * 1000, False, str(exc), COLLECT_SECONDS)
+            await asyncio.sleep(COLLECT_SECONDS)
+
+    async def _meter_backfill_loop(self) -> None:
+        """Fill the meter history back to the oldest imported bill, so every bill can be checked against it.
+        10 days per batch, stored as it goes; after the first catch-up it only fills gaps."""
+        from datetime import date, timedelta
+        from .reconcile import days_needed
+        await asyncio.sleep(90)  # let the first collector pass go first
+        while True:
+            started, t0 = time.time(), time.monotonic()
+            fetched, ok, msg = 0, True, ""
+            try:
+                if self.smt.active:
+                    bills = self.bills.all()
+                    since = date.fromisoformat(min(b["period_start"] for b in bills)) if bills else date.today()
+                    need = days_needed(bills, self.energy.interval_days(since - timedelta(days=1)))
+                    tried: set[str] = set()
+                    while need:
+                        batch = [d for d in need if d not in tried][:10]
+                        if not batch:
+                            break
+                        tried.update(batch)
+                        rows = await self.smt.intervals_for(batch)
+                        self.energy.put_intervals(rows)
+                        fetched += len(batch)
+                        need = days_needed(bills, self.energy.interval_days(since - timedelta(days=1)))
+                    msg = f"{fetched} day(s) fetched, {len(need)} still missing"
+            except Exception as exc:  # noqa: BLE001
+                ok, msg = False, str(exc)
+                log.warning("Meter backfill: %s", exc)
+            self.telemetry.job("meter backfill for bills", started, (time.monotonic() - t0) * 1000, ok, msg, 6 * 3600)
+            await asyncio.sleep(6 * 3600)
+
+    def in_use(self) -> bool:
+        return time.monotonic() - self.last_use < IN_USE_SECONDS
+
+    def note_use(self) -> None:
+        self.last_use = time.monotonic()
+
+    async def _record_loop(self) -> None:
+        """Note which devices are running, for the energy, HVAC and pool insights. While the app is in use it reads
+        what the screens already loaded (no extra calls). Otherwise thermostats every 2 minutes (in memory, free)
+        and the other brands that feed insights every 10 minutes; brands that don't feed insights aren't touched."""
+        from datetime import datetime
+        last_full = float("-inf")
+        while True:
+            await asyncio.sleep(RECORD_SECONDS)
+            started, t0 = time.time(), time.monotonic()
+            try:
+                active = {a.brand for a in self.active_adapters()}
+                if self.in_use():
+                    brands = active
+                    devices = [d for b in brands for d in (self.device_cache.get_if_present(b) or [])]
+                else:
+                    brands = active & (FREE_BRANDS | {"nest"})
+                    if t0 - last_full >= IDLE_RECORD_SECONDS:
+                        brands |= active & INSIGHT_BRANDS
+                        last_full = t0
+                    results = await asyncio.gather(*(self.device_cache.get(b) for b in brands), return_exceptions=True)
+                    devices = [d for r in results if isinstance(r, list) for d in r]
+                    brands = {b for b, r in zip(brands, results) if isinstance(r, list)}
+                scope = tuple(f"{p}:" for a in self.adapters if a.brand in brands for p in a.prefixes)
+                self.energy.observe(devices, datetime.now(), scope=scope)
+                self.hvac.record_devices(devices, datetime.now())
+                if "pentair" in brands:
+                    for pump in self.pentair.readings():
+                        self.pool.record(pump["reading"], datetime.now())
+                self.telemetry.job("activity recorder", started, (time.monotonic() - t0) * 1000, True,
+                                   f"{len(devices)} devices from {len(brands)} brand(s)" + ("" if self.in_use() else " (idle)"),
+                                   RECORD_SECONDS)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("Activity recorder: %s", exc)
+                self.telemetry.job("activity recorder", started, (time.monotonic() - t0) * 1000, False, str(exc), 120)
+
+    async def _warm_loop(self) -> None:
+        """Keep the screens current only while someone uses the app: local devices every 15 s, cloud brands every
+        60 s. Nothing when nobody does: the next visit shows the last known state at once and refreshes it."""
+        while True:
+            started, t0 = time.time(), time.monotonic()
+            try:
+                if not self.in_use():
+                    await asyncio.sleep(15)
+                    continue
+                keys = [a.brand for a in self.active_adapters()
+                        if a.brand not in CLOUD_BRANDS or (self.device_cache.age(a.brand) or float("inf")) >= CLOUD_WARM_SECONDS]
+                n = self.device_cache.warm(keys)
+                self.telemetry.job("cache warmer", started, (time.monotonic() - t0) * 1000, True,
+                                   f"{n} refresh(es) started", 15)
+            except Exception as exc:  # noqa: BLE001
+                self.telemetry.job("cache warmer", started, (time.monotonic() - t0) * 1000, False, str(exc), 15)
+            await asyncio.sleep(15)
+
+    def photo_advice(self, zone: int, week_in, need_in, tmean7) -> dict | None:
+        photos = self.photos.for_zone(zone, limit=2)
+        if not photos:
+            return {**zone_advice(None, None, None, week_in, need_in, tmean7), "photo": None}
+        latest = photos[0]
+        prev = photos[1]["green_share"] if len(photos) > 1 else None
+        advice = zone_advice(latest["green_share"], prev, latest["ai"], week_in, need_in, tmean7)
+        return {**advice, "photo": {"id": latest["id"], "taken": latest["taken"], "green_share": latest["green_share"],
+                                    "ai": latest["ai"]}}
+
+    def claude_context(self, zone: int) -> str:
+        """What Claude is told alongside a zone photo: zone, size and the last week's water and weather."""
+        from datetime import date, timedelta
+        data = build_insights(self.history, self.rainbird.zone_label, self.rainbird.zone_areas(), 7,
+                              measured=self.flowtests.measured_gpm())
+        z = next((x for x in data["zones"] if x["zone"] == zone), {})
+        lines = [f"Zone: {self.rainbird.zone_label(zone)}", f"Date: {date.today().isoformat()}"]
+        if z.get("area_sqft"):
+            lines.append(f"Area: {z['area_sqft']:.0f} sq ft")
+        s = data["summary"]
+        lines.append(f"Last 7 days: rain {s['rain_in']} in, reference evapotranspiration {s['et0_in']} in"
+                     + (f", mean temperature {data['tmean7_f']} °F" if data.get("tmean7_f") else ""))
+        if z.get("week_in") is not None and data.get("need_week_in") is not None:
+            lines.append(f"Irrigation applied to this zone in the last 7 days: {z['week_in']} in; estimated need {data['need_week_in']} in")
+        lines.append("Assess this zone's watering from the photo.")
+        return "\n".join(lines)
+
+    def start_background(self) -> None:
+        self.flowtests.start()
+        self.backups.start()
+        self.jobs.start()
+        self.camera.start()
+        self.irrigation.start()
+        self._collector = asyncio.create_task(self._collect_loop())
+        self._recorder = asyncio.create_task(self._record_loop())
+        self._meter_filler = asyncio.create_task(self._meter_backfill_loop())
+        self._warmer = asyncio.create_task(self._warm_loop())
+        self.telemetry.start()
+        logging.getLogger().addHandler(self.telemetry.logs)
+        self._by_prefix = {p: a for a in self.adapters for p in a.prefixes}
+
+    async def _apply(self, device_id: str, state: StateIn) -> None:
+        await self.set_state(device_id, state)
+
+    async def set_state(self, device_id: str, state: StateIn) -> None:
+        """Change a device, then update the cached copy so the app shows it straight away."""
+        adapter = self.adapter_for(device_id)
+        op = self.telemetry.op(adapter.brand, "set_state")
+        t0 = time.monotonic()
+        try:
+            await adapter.set_state(device_id, state)
+        except Exception as exc:
+            op.record((time.monotonic() - t0) * 1000, str(getattr(exc, "message", None) or exc))
+            raise
+        op.record((time.monotonic() - t0) * 1000)
+        self._patch_cached(adapter.brand, device_id, state)
+        self.refresh_brand_soon(adapter.brand)
+
+    def _patch_cached(self, brand: str, device_id: str, state: StateIn) -> None:
+        for d in self.device_cache.get_if_present(brand) or []:
+            if d.id != device_id:
+                continue
+            if state.on is not None:
+                d.on = state.on
+                if d.kind == "speaker":
+                    d.playing = state.on
+            for f in ("brightness", "volume", "muted", "locked"):
+                v = getattr(state, f)
+                if v is not None and hasattr(d, f):
+                    setattr(d, f, v)
+
+    def refresh_brand_soon(self, brand: str, delay: float = 1.5) -> None:
+        """Re-read one brand shortly after a change, so the cache settles on the device's real state."""
+        if brand in self._refresh_soon and not self._refresh_soon[brand].done():
+            return
+
+        async def later():
+            await asyncio.sleep(delay)
+            try:
+                await self.device_cache.refresh(brand)
+            except Exception:  # noqa: BLE001 - shown via cache stats and the next read
+                pass
+
+        self._refresh_soon[brand] = asyncio.create_task(later())
+
+    async def _load_scenes(self, _key=None) -> list:
+        results = await asyncio.gather(*(a.scenes() for a in self.active_adapters()))
+        return [scene for scenes in results for scene in scenes]
+
+    async def _load_schedules(self, _key=None) -> tuple[list[Schedule], list[str]]:
         adapters = self.active_adapters()
-        results = await asyncio.gather(*(a.devices() for a in adapters), return_exceptions=True)
-        devices: list[Device] = []
+        results = await asyncio.gather(*(a.schedules() for a in adapters), return_exceptions=True)
+        schedules: list[Schedule] = []
         errors: list[str] = []
         for adapter, result in zip(adapters, results):
             if isinstance(result, BaseException):
-                log.warning("%s: %s", adapter.brand, result)
                 errors.append(f"{adapter.brand}: {getattr(result, 'message', result)}")
             else:
+                schedules.extend(result)
+        return schedules, errors
+
+    def invalidate_brand(self, brand: str) -> None:
+        self.device_cache.invalidate(brand)
+        self.scene_cache.invalidate_all()
+        self.schedule_cache.invalidate_all()
+
+    async def raw_refresh(self, brands: list[str] | None = None, collect: bool = False,
+                          backfill_days: int | None = None) -> dict:
+        """Go back to the devices and clouds, bypassing the caches (Admin → Refresh raw data).
+        Single flight: a second call while one runs joins it."""
+        if self._raw_task and not self._raw_task.done():
+            return await asyncio.shield(self._raw_task)
+        self._raw_task = asyncio.create_task(self._raw_refresh(brands, collect, backfill_days))
+        return await asyncio.shield(self._raw_task)
+
+    async def _raw_refresh(self, brands, collect, backfill_days) -> dict:
+        active = {a.brand: a for a in self.active_adapters() if a.brand != "hub"}
+        wanted = [b for b in (brands or list(active)) if b in active]
+
+        async def one(brand: str) -> dict:
+            now = time.monotonic()
+            wait = self._raw_last.get(brand, float("-inf")) - now
+            if wait > 0:
+                return {"ok": False, "skipped": True, "error": f"refreshed moments ago; try again in {wait:.0f} s"}
+            self._raw_last[brand] = now + RAW_MIN_GAP
+            t0 = time.monotonic()
+            try:
+                adapter = active[brand]
+                if brand in DISCOVERY_BRANDS:
+                    await asyncio.wait_for(adapter.discover(), RAW_TIMEOUT)
+                result = await self.device_cache.refresh(brand, timeout=RAW_TIMEOUT)
+                return {"ok": True, "ms": round((time.monotonic() - t0) * 1000), "devices": len(result)}
+            except Exception as exc:  # noqa: BLE001
+                text = "no answer in time" if isinstance(exc, asyncio.TimeoutError) else str(getattr(exc, "message", None) or exc)
+                if "lock" in text.lower():
+                    self._raw_last[brand] = time.monotonic() + LOCKOUT_PAUSE
+                return {"ok": False, "ms": round((time.monotonic() - t0) * 1000), "error": text}
+
+        results = await asyncio.gather(*(one(b) for b in wanted))
+        out: dict = {"brands": dict(zip(wanted, results))}
+        if brands is None:
+            self.scene_cache.invalidate_all()
+            self.schedule_cache.invalidate_all()
+        if collect or backfill_days:
+            t0 = time.monotonic()
+            try:
+                report = await self.collect_once(days=backfill_days or 3)
+                out["history"] = {"ok": not report["problems"], "ms": round((time.monotonic() - t0) * 1000), **report}
+            except Exception as exc:  # noqa: BLE001
+                out["history"] = {"ok": False, "ms": round((time.monotonic() - t0) * 1000), "error": str(exc)}
+        return out
+
+    def adapter_for(self, item_id: str) -> Adapter:
+        adapter = self._by_prefix.get(item_id.split(":", 1)[0])
+        if adapter is None:
+            raise HubError(404, f"Unknown item {item_id}")
+        return adapter
+
+    def active_adapters(self) -> list[Adapter]:
+        """Connected brands; a brand moved to Home Assistant is served by the HA adapter instead of its own."""
+        return [a for a in self.adapters if a.active and a.brand not in self.ha.moved]
+
+    def apply_migration(self) -> None:
+        state = self.secrets.get("ha_migration") or {}
+        self.ha.moved = {b for b, st in state.items() if (st or {}).get("source") == "ha"}
+        if hasattr(self, "device_cache"):          # not yet during start-up
+            for b in list(self.ha.moved) + ["ha"]:
+                self.invalidate_brand(b)
+
+    async def _load_brand_devices(self, brand: str) -> list[Device]:
+        """Cache loader: ask one brand for its devices, timed for the Admin tab."""
+        adapter = self._by_brand[brand]
+        op = self.telemetry.op(brand, "devices")
+        t0 = time.monotonic()
+        try:
+            result = await asyncio.wait_for(adapter.devices(), LOAD_CAP)
+        except asyncio.TimeoutError:
+            op.record((time.monotonic() - t0) * 1000, f"no answer in {LOAD_CAP:.0f} s", timeout=True)
+            raise
+        except Exception as exc:
+            op.record((time.monotonic() - t0) * 1000, str(getattr(exc, "message", None) or exc))
+            raise
+        op.record((time.monotonic() - t0) * 1000)
+        return result
+
+    async def devices(self, fresh: bool = False, interactive: bool = True) -> tuple[list[Device], list[str]]:
+        """All devices. Served from the L1 cache: each brand gets DEVICE_TIMEOUT seconds, after which
+        its last known devices are shown (or it's reported as still loading)."""
+        if interactive:
+            self._devices_wanted = time.monotonic()
+        adapters = self.active_adapters()
+        cache = self.device_cache
+
+        async def one(a: Adapter):
+            if fresh:
+                return await cache.refresh(a.brand, timeout=RAW_TIMEOUT)
+            return await cache.get(a.brand)
+
+        results = await asyncio.gather(*(one(a) for a in adapters), return_exceptions=True)
+        devices: list[Device] = []
+        errors: list[str] = []
+        for adapter, result in zip(adapters, results):
+            entry = cache.entry(adapter.brand)
+            if isinstance(result, BaseException):
+                if isinstance(result, asyncio.TimeoutError):
+                    msg = "slow to answer, still trying"
+                else:
+                    msg = str(getattr(result, "message", None) or result)
+                    log.warning("%s: %s", adapter.brand, msg)
+                if entry is not None:  # fresh=True failed: keep showing what we had
+                    devices.extend(entry.value)
+                    msg += ", showing last known state"
+                errors.append(f"{adapter.brand}: {msg}")
+            else:
                 devices.extend(result)
+                if entry is not None and entry.stale and entry.error:
+                    errors.append(f"{adapter.brand}: {entry.error}, showing last known state")
         self._import_hue_rooms()
         rooms = self.store.room_map()
+        local_names = self.store.device_names()
         for d in devices:
             d.room_id = rooms.get(d.id)
+            d.name = local_names.get(d.id, d.name)
         devices.sort(key=lambda d: d.name.lower())
+        self.last_devices = {d.id: d for d in devices}
         return devices, errors
 
     def _import_hue_rooms(self) -> None:
@@ -76,22 +597,141 @@ class Hub:
             room = self.store.room_by_name(room_name) or self.store.add_room(room_name)
             self.store.set_device_room(hub_id, room["id"])
 
+    async def rename_device(self, device_id: str, name: str) -> None:
+        """Names are written back to the brand, so its own app shows the same name. Brands without a
+        rename API keep the name in the hub instead."""
+        adapter = self.adapter_for(device_id)
+        if adapter.can_rename:
+            await adapter.rename(device_id, name.strip())
+        else:
+            self.store.set_device_name(device_id, name.strip())
+        self.invalidate_brand(adapter.brand)
+
+    async def create_schedules(self, spec: ScheduleIn) -> list[Schedule]:
+        """Create the schedule natively in each brand (one rule per device); others run in the hub."""
+        if not self.last_devices:
+            await self.devices()
+        by_adapter: dict[object, list[str]] = {}
+        for device_id in spec.device_ids:
+            device = self.last_devices.get(device_id)
+            if device is None:
+                raise HubError(404, f"Unknown device {device_id}")
+            if device.kind == "lock":
+                raise HubError(400, "Locks can't be scheduled.")
+            native = "schedule" in device.capabilities and self.adapter_for(device_id).native_schedule(spec)
+            by_adapter.setdefault(self.adapter_for(device_id) if native else self.scheduler, []).append(device_id)
+        created: list[Schedule] = []
+        for adapter, ids in by_adapter.items():
+            created.extend(await adapter.create_schedule(spec, ids))
+        self.schedule_cache.invalidate_all()
+        return created
+
+    async def named_schedules(self, fresh: bool = False) -> tuple[list[Schedule], list[str]]:
+        schedules, errors = await (self.schedule_cache.refresh() if fresh else self.schedule_cache.get())
+        schedules = list(schedules)
+        names = self.device_names()
+        for s in schedules:
+            s.device_names = [names.get(d, d) for d in s.device_ids]
+        schedules.sort(key=lambda s: (s.trigger.time if s.trigger and s.trigger.time else "99", s.name))
+        return schedules, errors
+
     def device_names(self) -> dict[str, str]:
-        return {**self.kasa.names(), **self.hue.names(), **self.sonos.names()}
+        names: dict[str, str] = {}
+        for adapter in self.adapters:
+            names.update(adapter.names())
+        return {**names, **self.store.device_names()}
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     hub = Hub()
     app.state.hub = hub
-    asyncio.create_task(hub.kasa.discover())
-    asyncio.create_task(hub.sonos.discover())
-    yield
-    await hub.kasa.close()
-    await hub.hue.close()
+    for adapter in hub.adapters:
+        try:
+            await adapter.start()
+        except Exception as exc:  # noqa: BLE001 - one brand failing must not stop the hub
+            log.warning("%s did not start: %s", adapter.label, exc)
+    hub.start_background()
+    async with mcp_endpoint(app, hub):
+        yield
+    hub.irrigation.close()
+    hub.flowtests.close()
+    hub.backups.close()
+    hub.jobs.close()
+    hub.ollama.close()
+    await hub.camera.aclose()
+    await hub.machines.close()
+    for task in (hub._collector, hub._recorder, hub._warmer, hub._meter_filler):
+        if task:
+            task.cancel()
+    hub.telemetry.stop()
+    logging.getLogger().removeHandler(hub.telemetry.logs)
+    for adapter in hub.adapters:
+        await adapter.close()
 
 
 app = FastAPI(title="Smart home hub", lifespan=lifespan)
+
+
+# MCP over HTTP at /mcp (streamable HTTP), for Claude Desktop, Claude Code and other MCP clients on the tailnet.
+# Same tools as `python -m hub.mcp_server`. Callers need the hub's API token (Bearer); the tools then run against
+# the hub's own API in-process, so they get the same checks, caches and logs as the app.
+@asynccontextmanager
+async def mcp_endpoint(app: FastAPI, hub: "Hub"):
+    from urllib.parse import urlparse
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+    from mcp.server.transport_security import TransportSecuritySettings
+    from .mcp_server import build_server
+
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://hub", timeout=120,
+                               headers={"Authorization": f"Bearer {hub.secrets.access_token()}"})
+    hosts = sorted({urlparse(o).netloc for o in hub.auth.origins if urlparse(o).netloc})
+    security = TransportSecuritySettings(          # DNS-rebinding protection: only the hub's own names
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=hosts + ["127.0.0.1:*", "localhost:*", "[::1]:*"],
+        allowed_origins=list(hub.auth.origins) + ["http://127.0.0.1:*", "http://localhost:*"])
+    manager = StreamableHTTPSessionManager(app=build_server(app.openapi(), client), stateless=True,
+                                           json_response=True, security_settings=security)
+    app.state.mcp = manager
+    try:
+        async with manager.run():
+            yield
+    finally:
+        app.state.mcp = None
+        await client.aclose()
+
+
+class McpApp:
+    """ASGI endpoint for /mcp (a class, so Starlette passes the raw request through to the MCP transport)."""
+
+    async def __call__(self, scope, receive, send):
+        manager = getattr(scope["app"].state, "mcp", None) if "app" in scope else None
+        if manager is None:
+            return await JSONResponse({"detail": "MCP isn't running"}, status_code=503)(scope, receive, send)
+        # Read the request body once to note who's calling (Admin → MCP clients), then hand it on unchanged.
+        messages = []
+        while True:
+            message = await receive()
+            messages.append(message)
+            if message["type"] != "http.request" or not message.get("more_body"):
+                break
+        try:
+            headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+            body = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.request")
+            ip = headers.get("x-forwarded-for", "").split(",")[0] or (scope.get("client") or [None])[0]
+            scope["app"].state.hub.mcp_clients.note_http(ip, headers.get("user-agent"), headers.get("tailscale-user-login"),
+                                                         body if len(body) < 1_000_000 else b"")
+        except Exception:  # noqa: BLE001 - tracking must never break MCP
+            log.debug("Couldn't note the MCP client", exc_info=True)
+
+        async def replay():
+            return messages.pop(0) if messages else await receive()
+
+        await manager.handle_request(scope, replay, send)
+
+
+def _is_mcp(path: str) -> bool:
+    return path == "/mcp" or path.startswith("/mcp/")
 
 
 def hub_of(request: Request) -> Hub:
@@ -106,7 +746,10 @@ PUBLIC_PATHS = {
     "/api/auth/passkey/login/options",
     "/api/auth/passkey/login",
     "/api/auth/logout",
+    "/api/auth/app/token",
 }
+# Code exchange for the iPhone app: no browser, so no Origin header; the PKCE verifier protects it.
+NO_ORIGIN_PATHS = {"/api/auth/app/token"}
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
 
@@ -118,33 +761,117 @@ def _deny(status: int, message: str) -> JSONResponse:
 async def authenticate(request: Request, call_next):
     """Web app: session cookie (Google or Face ID). Scripts: Bearer API token."""
     path = request.url.path
-    if not path.startswith("/api/"):
+    if not path.startswith("/api/") and not _is_mcp(path):
         return await call_next(request)
     hub: Hub = request.app.state.hub
     request.state.user = None
+    if _is_mcp(path) and not request.headers.get("authorization", "").startswith("Bearer "):
+        # MCP clients send the API token; a browser cookie alone is never enough here.
+        return JSONResponse({"detail": "Send the hub's API token: Authorization: Bearer <token>"}, status_code=401,
+                            headers={"WWW-Authenticate": 'Bearer realm="smarthome"'})
 
     authorization = request.headers.get("authorization", "")
     if authorization.startswith("Bearer "):
-        if not hmac.compare_digest(authorization[7:].strip(), hub.secrets.access_token()):
+        bearer = authorization[7:].strip()
+        if hmac.compare_digest(bearer, hub.secrets.access_token()):
+            request.state.user = {"email": None, "method": "api-token"}
+            if mcp_client := request.headers.get("x-mcp-client"):
+                hub.mcp_clients.note_stdio(mcp_client)   # the stdio MCP server on this Mac
+        elif bearer.startswith("app_") and (app_user := hub.auth.app_user(bearer)):
+            request.state.user = app_user  # iPhone app, unlocked with Face ID on the phone
+        else:
             return _deny(401, "Wrong API token")
-        request.state.user = {"email": None, "method": "api-token"}
     else:
         session = hub.auth.session(request.cookies.get(SESSION_COOKIE))
         # Cookie-authenticated or sign-in requests that change state must come
         # from the hub's own pages (cross-site request forgery protection).
-        if request.method not in SAFE_METHODS and (session or path in PUBLIC_PATHS):
+        if request.method not in SAFE_METHODS and (session or path in PUBLIC_PATHS) and path not in NO_ORIGIN_PATHS:
             if request.headers.get("origin") not in hub.auth.origins:
                 return _deny(403, "Request from an address that isn't allowed")
         request.state.user = session
 
     if path not in PUBLIC_PATHS and request.state.user is None:
         return _deny(401, "Sign in required")
+    if request.state.user is not None and not path.startswith("/api/admin/"):
+        hub.note_use()   # watching Admin (CPU, logs) doesn't count as using the app, or it would measure itself busy
+    if request.method == "GET" and path in INSIGHT_TTL:
+        return await _cached_insight(hub, request, call_next)
     return await call_next(request)
+
+
+async def _cached_insight(hub: "Hub", request: Request, call_next):
+    """Insight results are computed on demand and reused until new data arrives (the 4-hourly collection or any
+    change made in the app), for at most their TTL. ?fresh=1 recomputes."""
+    from fastapi.responses import Response as RawResponse
+    query = sorted((k, v) for k, v in request.query_params.multi_items() if k != "fresh")
+    key = request.url.path + "?" + "&".join(f"{k}={v}" for k, v in query)
+    hit = hub.insight_cache.get(key)
+    fresh = request.query_params.get("fresh") in ("1", "true")
+    if hit and not fresh and hit[0] == hub.data_version and time.monotonic() - hit[1] < INSIGHT_TTL[request.url.path]:
+        return RawResponse(hit[2], media_type=hit[3], headers={"X-Insight-Cache": "hit"})
+    response = await call_next(request)
+    if response.status_code != 200:
+        return response
+    body = b"".join([chunk async for chunk in response.body_iterator])
+    media = response.headers.get("content-type", "application/json")
+    hub.insight_cache[key] = (hub.data_version, time.monotonic(), body, media)
+    if len(hub.insight_cache) > 64:
+        hub.insight_cache.pop(next(iter(hub.insight_cache)))
+    return RawResponse(body, media_type=media, headers={"X-Insight-Cache": "miss"})
+
+
+@app.middleware("http")
+async def observe(request: Request, call_next):
+    """Outermost: times every request for the Admin tab, keeps caches honest after changes,
+    and makes the browser revalidate the app's files (ETag, 304) instead of guessing."""
+    t0 = time.monotonic()
+    path = request.url.path
+    status = 500
+    try:
+        response = await call_next(request)
+        status = response.status_code
+    finally:
+        hub = getattr(request.app.state, "hub", None)
+        if hub is not None:
+            route = request.scope.get("route")
+            template = getattr(route, "path", None) if route is not None else None
+            if template is None:
+                template = path if path.startswith("/api/") else "(static files)"
+            hub.telemetry.record_request(template, status, (time.monotonic() - t0) * 1000, request.method)
+            if request.method not in SAFE_METHODS and path.startswith("/api/") and status < 400:
+                _after_change(hub, path)
+                hub.data_version += 1
+    if not path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-cache")
+    return response
+
+
+def _after_change(hub: "Hub", path: str) -> None:
+    parts = path.split("/")
+    segment = parts[2] if len(parts) > 2 else ""
+    if segment == "schedules" or segment == "irrigation":
+        hub.schedule_cache.invalidate_all()
+    elif segment in ("devices", "rooms", "scenes", "admin", "auth"):
+        pass  # handled by the route itself, or not device data
+    else:
+        brand = PATH_BRAND.get(segment, segment)
+        if brand in hub._by_brand:
+            hub.invalidate_brand(brand)
+
+
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 
 @app.exception_handler(HubError)
 async def hub_error(_: Request, exc: HubError):
     return JSONResponse({"detail": exc.message}, status_code=exc.status)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(_: Request, exc: RequestValidationError):
+    """Say what's wrong without sending the rejected value back: it may be a password or key."""
+    errors = [{"loc": list(e.get("loc", [])), "msg": e.get("msg", "Invalid value"), "type": e.get("type")} for e in exc.errors()]
+    return JSONResponse({"detail": errors}, status_code=422)
 
 
 @app.exception_handler(sqlite3.IntegrityError)
@@ -161,42 +888,41 @@ async def health():
 @app.get("/api/status")
 async def status(request: Request):
     hub = hub_of(request)
+    brands = await asyncio.gather(*(a.status() for a in hub.adapters))
     return {
-        "hue": await hub.hue.status(),
-        "kasa": {"devices": len(hub.kasa.names())},
-        "sonos": {"speakers": len(hub.sonos.names())},
+        **{a.brand: s for a, s in zip(hub.adapters, brands)},
+        "claude": {"connected": bool(hub.secrets.get("anthropic_api_key"))},
+        "chat": {"provider": hub.chat.provider(), "gemini": bool((hub.secrets.get("gemini") or {}).get("api_key")),
+                 "openai": bool((hub.secrets.get("openai") or {}).get("api_key")),
+                 "model": (hub.secrets.get("gemini") or {}).get("model") or GEMINI_MODEL,
+                 "choice": (hub.secrets.get("chat") or {}).get("provider"), **hub.chat.choices(),
+                 "photo_model": hub.secrets.get("photo_model") or PHOTO_MODELS[-1]},
         "user": (request.state.user or {}).get("email"),
     }
 
 
 # Devices
 @app.get("/api/devices")
-async def list_devices(request: Request):
+async def list_devices(request: Request, fresh: bool = False):
     hub = hub_of(request)
-    devices, errors = await hub.devices()
+    devices, errors = await hub.devices(fresh=fresh)
     return {"devices": devices, "rooms": hub.store.rooms(), "errors": errors}
 
 
 @app.post("/api/devices/{device_id}/state")
 async def set_device_state(request: Request, device_id: str, state: StateIn):
-    await hub_of(request).adapter_for(device_id).set_state(device_id, state)
+    if state.locked is False and not (request.state.user or {}).get("email"):
+        # Scripts with the API token (e.g. Siri Shortcuts) may lock, never unlock.
+        raise HubError(403, "Unlocking needs you to be signed in with Google or Face ID.")
+    await hub_of(request).set_state(device_id, state)
     return {"ok": True}
-
-
-@app.get("/api/devices/{device_id}/favorites")
-async def device_favorites(request: Request, device_id: str):
-    adapter = hub_of(request).adapter_for(device_id)
-    if not hasattr(adapter, "favorites"):
-        return []
-    return await adapter.favorites(device_id)
 
 
 @app.patch("/api/devices/{device_id}")
 async def patch_device(request: Request, device_id: str, patch: DevicePatch):
     hub = hub_of(request)
     if "name" in patch.model_fields_set and patch.name:
-        # Names are written back to the brand, so its own app shows the same name.
-        await hub.adapter_for(device_id).rename(device_id, patch.name.strip())
+        await hub.rename_device(device_id, patch.name)
     if "room_id" in patch.model_fields_set:
         if patch.room_id is not None and hub.store.room(patch.room_id) is None:
             raise HubError(404, "Unknown room")
@@ -237,12 +963,13 @@ async def delete_room(request: Request, room_id: int):
 @app.post("/api/rooms/{room_id}/state")
 async def set_room_state(request: Request, room_id: int, state: StateIn):
     hub = hub_of(request)
-    targets = [d for d, r in hub.store.room_map().items() if r == room_id]
-    if state.on:
-        # "All on" is for lights and plugs; it should not start music.
-        targets = [d for d in targets if hub.adapter_for(d) is not hub.sonos]
+    # Locks and blinds are never part of "All on / All off" (turning the lights off shouldn't close the blinds),
+    # and "All on" doesn't start the music.
+    skip = {d.id for d in hub.last_devices.values() if d.kind == "blind" or (state.on and d.kind == "speaker")}
+    targets = [d for d, r in hub.store.room_map().items()
+               if r == room_id and not d.startswith("schlage:") and d not in skip]
     results = await asyncio.gather(
-        *(hub.adapter_for(d).set_state(d, state) for d in targets), return_exceptions=True
+        *(hub.set_state(d, state) for d in targets), return_exceptions=True
     )
     failed = [d for d, r in zip(targets, results) if isinstance(r, BaseException)]
     return {"ok": not failed, "failed": failed}
@@ -250,52 +977,42 @@ async def set_room_state(request: Request, room_id: int, state: StateIn):
 
 # Scenes
 @app.get("/api/scenes")
-async def list_scenes(request: Request):
-    hub = hub_of(request)
-    return await hub.hue.scenes() if hub.hue.paired else []
+async def list_scenes(request: Request, fresh: bool = False):
+    cache = hub_of(request).scene_cache
+    return await (cache.refresh() if fresh else cache.get())
 
 
 @app.post("/api/scenes/{scene_id}/activate")
 async def activate_scene(request: Request, scene_id: str, dynamic: bool = Body(False, embed=True)):
-    await hub_of(request).adapter_for(scene_id).activate_scene(scene_id, dynamic)
+    hub = hub_of(request)
+    await hub.adapter_for(scene_id).activate_scene(scene_id, dynamic)
+    hub.scene_cache.invalidate_all()
+    hub.refresh_brand_soon(hub.adapter_for(scene_id).brand)
     return {"ok": True}
 
 
 # Schedules
 @app.get("/api/schedules")
-async def list_schedules(request: Request):
-    hub = hub_of(request)
-    adapters = hub.active_adapters()
-    results = await asyncio.gather(*(a.schedules() for a in adapters), return_exceptions=True)
-    schedules: list[Schedule] = []
-    errors: list[str] = []
-    for adapter, result in zip(adapters, results):
-        if isinstance(result, BaseException):
-            errors.append(f"{adapter.brand}: {getattr(result, 'message', result)}")
-        else:
-            schedules.extend(result)
-    names = hub.device_names()
-    for s in schedules:
-        s.device_names = [names.get(d, d) for d in s.device_ids]
-    schedules.sort(key=lambda s: (s.trigger.time if s.trigger and s.trigger.time else "99", s.name))
+async def list_schedules(request: Request, fresh: bool = False):
+    schedules, errors = await hub_of(request).named_schedules(fresh)
     return {"schedules": schedules, "errors": errors}
 
 
 @app.post("/api/schedules")
 async def create_schedule(request: Request, spec: ScheduleIn):
     """Create the schedule natively in each brand: one rule per device."""
-    hub = hub_of(request)
-    by_adapter: dict[object, list[str]] = {}
-    for device_id in spec.device_ids:
-        by_adapter.setdefault(hub.adapter_for(device_id), []).append(device_id)
-    created: list[Schedule] = []
-    for adapter, ids in by_adapter.items():
-        created.extend(await adapter.create_schedule(spec, ids))
-    return {"created": created}
+    return {"created": await hub_of(request).create_schedules(spec)}
 
 
 class EnabledIn(BaseModel):
     enabled: bool
+
+
+@app.get("/api/devices/{device_id}/favorites")
+async def device_favorites(request: Request, device_id: str):
+    """Sonos favorites a speaker can play (empty for other devices)."""
+    adapter = hub_of(request).adapter_for(device_id)
+    return await adapter.favorites(device_id) if hasattr(adapter, "favorites") else []
 
 
 @app.patch("/api/schedules/{schedule_id}")
@@ -404,6 +1121,40 @@ async def delete_passkey(request: Request, passkey_id: str):
     return {"ok": True}
 
 
+class AppCodeIn(BaseModel):
+    code_challenge: str
+
+
+class AppTokenIn(BaseModel):
+    code: str = Field(max_length=64)
+    code_verifier: str = Field(min_length=43, max_length=128)
+    label: str = Field("iPhone app", max_length=60)
+
+
+@app.post("/api/auth/app/code")
+async def app_code(request: Request, body: AppCodeIn):
+    """Signed-in web page -> one-time code for the iPhone app's smarthome:// callback."""
+    code = hub_of(request).auth.app_code(_email(request), body.code_challenge)
+    return {"redirect": f"{Auth.APP_REDIRECT}?code={code}"}
+
+
+@app.post("/api/auth/app/token")
+async def app_token(request: Request, body: AppTokenIn):
+    token, email = hub_of(request).auth.app_token(body.code, body.code_verifier, body.label)
+    return {"token": token, "email": email}
+
+
+@app.get("/api/auth/apps")
+async def list_app_tokens(request: Request):
+    return hub_of(request).auth.app_tokens(_email(request))
+
+
+@app.delete("/api/auth/apps/{token_id}")
+async def revoke_app_token(request: Request, token_id: str):
+    hub_of(request).auth.revoke_app_token(_email(request), token_id)
+    return {"ok": True}
+
+
 @app.post("/api/auth/logout")
 async def logout(request: Request):
     hub_of(request).auth.end_session(request.cookies.get(SESSION_COOKIE))
@@ -418,4 +1169,1434 @@ async def pair_hue(request: Request):
     return await hub_of(request).hue.pair()
 
 
+# LG TV pairing
+class LgPairIn(BaseModel):
+    host: str | None = Field(None, pattern=r"^\d{1,3}(\.\d{1,3}){3}$")
+
+
+@app.post("/api/lgtv/pair")
+async def pair_lgtv(request: Request, body: LgPairIn = Body(LgPairIn())):
+    return await hub_of(request).lgtv.pair(body.host)
+
+
+# Brand accounts. Keys are saved in ~/.smarthome/secrets.json and never sent back.
+# Pasted keys often carry spaces, line breaks, quotes or invisible characters (from email, Notes or a PDF),
+# so keys are cleaned first and then checked with a message that says what's wrong.
+_KEY_JUNK = re.compile(r"[\s\u00a0\u200b-\u200f\u2028\u2029\u2060\ufeff\"'`<>]")
+_KEY_CHARS = re.compile(r"^[A-Za-z0-9._\-]+$")
+
+
+def clean_key(value):
+    if value is None:
+        return None
+    key = _KEY_JUNK.sub("", str(value))
+    key = re.sub(r"^(?:Bearer|bearer|BEARER)(?=[A-Za-z0-9])", "", key)
+    for prefix in ("api_key=", "API_KEY=", "GEMINI_API_KEY=", "OPENAI_API_KEY=", "ANTHROPIC_API_KEY=", "GOVEE_API_KEY="):
+        if key.startswith(prefix):
+            key = key[len(prefix):]
+    return key
+
+
+def check_key(key: str, name: str, where: str, *, prefix: str | None = None, min_len: int = 20, max_len: int = 300) -> str:
+    """Raise a plain-language error for a key that can't be right."""
+    if not key:
+        raise ValueError(f"Paste your {name} first.")
+    if key.startswith("sk-ant-") and prefix != "sk-ant-":
+        raise ValueError("That's an Anthropic (Claude) key. Add it under Settings → Photo analysis instead.")
+    if key.startswith("AIza") and name != "Gemini key":
+        raise ValueError("That's a Google Gemini key. Add it with “Add Gemini” instead.")
+    if prefix and not key.startswith(prefix):
+        raise ValueError(f"A {name} starts with “{prefix}”. Copy it again from {where}.")
+    if not _KEY_CHARS.match(key):
+        raise ValueError(f"That {name} has characters keys don't use. Copy it again from {where}.")
+    if len(key) < min_len:
+        raise ValueError(f"That {name} is too short ({len(key)} characters); part of it may be missing. Copy it again from {where}.")
+    if len(key) > max_len:
+        raise ValueError(f"That's longer than a {name}. Paste only the key, from {where}.")
+    return key
+
+
+class GoveeKeyIn(BaseModel):
+    api_key: str
+
+    @field_validator("api_key", mode="before")
+    @classmethod
+    def _key(cls, v):
+        return check_key(clean_key(v), "Govee API key", "the email Govee sent", min_len=20, max_len=128)
+
+
+@app.post("/api/govee/account")
+async def connect_govee(request: Request, body: GoveeKeyIn):
+    return await hub_of(request).govee.connect_account(body.api_key)
+
+
+@app.delete("/api/govee/account")
+async def disconnect_govee(request: Request):
+    await hub_of(request).govee.disconnect_account()
+    return {"ok": True}
+
+
+class ThinQIn(BaseModel):
+    token: str = Field(min_length=20, max_length=512, pattern=r"^[A-Za-z0-9._~+/=-]+$")
+    country: str = Field("US", pattern=r"^[A-Za-z]{2}$")
+
+
+@app.post("/api/thinq/account")
+async def connect_thinq(request: Request, body: ThinQIn):
+    return await hub_of(request).thinq.connect(body.token, body.country)
+
+
+@app.delete("/api/thinq/account")
+async def disconnect_thinq(request: Request):
+    await hub_of(request).thinq.disconnect()
+    return {"ok": True}
+
+
+class EmailIn(BaseModel):
+    email: str = Field(min_length=3, max_length=254, pattern=r"^[^@\s]+@[^@\s]+$")
+    country: str = Field("US", pattern=r"^[A-Za-z]{2}$")
+
+
+class CodeIn(BaseModel):
+    code: str = Field(min_length=4, max_length=10, pattern=r"^\d+$")
+    password: str = Field(min_length=1, max_length=200)
+
+
+@app.post("/api/dyson/code")
+async def dyson_send_code(request: Request, body: EmailIn):
+    return await hub_of(request).dyson.send_code(body.email, body.country)
+
+
+@app.post("/api/dyson/account")
+async def dyson_verify(request: Request, body: CodeIn):
+    return await hub_of(request).dyson.verify_code(body.code, body.password)
+
+
+class DysonStickerIn(BaseModel):
+    ssid: str = Field(min_length=8, max_length=64)
+    wifi_password: str = Field(min_length=6, max_length=100)
+    name: str = Field("", max_length=32)
+
+
+@app.post("/api/dyson/sticker")
+async def dyson_sticker(request: Request, body: DysonStickerIn):
+    return await hub_of(request).dyson.add_from_sticker(body.ssid, body.wifi_password, body.name)
+
+
+@app.delete("/api/dyson/account")
+async def dyson_disconnect(request: Request):
+    await hub_of(request).dyson.disconnect()
+    return {"ok": True}
+
+
+class LoginIn(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=1, max_length=200)
+    country: str = Field("US", pattern=r"^[A-Za-z]{2}$")
+
+
+@app.post("/api/ecovacs/account")
+async def ecovacs_connect(request: Request, body: LoginIn):
+    return await hub_of(request).ecovacs.connect(body.email, body.password, body.country)
+
+
+@app.delete("/api/ecovacs/account")
+async def ecovacs_disconnect(request: Request):
+    await hub_of(request).ecovacs.disconnect()
+    return {"ok": True}
+
+
+@app.post("/api/schlage/account")
+async def schlage_connect(request: Request, body: LoginIn):
+    return await hub_of(request).schlage.connect(body.email, body.password)
+
+
+@app.delete("/api/schlage/account")
+async def schlage_disconnect(request: Request):
+    await hub_of(request).schlage.disconnect()
+    return {"ok": True}
+
+
+class UserPassIn(BaseModel):
+    username: str = Field(min_length=1, max_length=254)
+    password: str = Field(min_length=1, max_length=200)
+
+
+@app.post("/api/smt/account")
+async def smt_connect(request: Request, body: UserPassIn):
+    return await hub_of(request).smt.connect(body.username, body.password)
+
+
+@app.delete("/api/smt/account")
+async def smt_disconnect(request: Request):
+    await hub_of(request).smt.disconnect()
+    return {"ok": True}
+
+
+@app.post("/api/water/account")
+async def water_connect(request: Request, body: UserPassIn):
+    return await hub_of(request).water.connect(body.username, body.password)
+
+
+@app.delete("/api/water/account")
+async def water_disconnect(request: Request):
+    await hub_of(request).water.disconnect()
+    return {"ok": True}
+
+
+class RainBirdIn(BaseModel):
+    host: str = Field(pattern=r"^\d{1,3}(\.\d{1,3}){3}$")
+    password: str = Field(min_length=1, max_length=100)
+
+
+@app.post("/api/rainbird/account")
+async def rainbird_connect(request: Request, body: RainBirdIn):
+    return await hub_of(request).rainbird.connect(body.host, body.password)
+
+
+class RainBirdTestIn(BaseModel):
+    host: str | None = Field(None, pattern=r"^\d{1,3}(\.\d{1,3}){3}$")
+    password: str | None = Field(None, max_length=100)
+
+
+@app.post("/api/rainbird/test")
+async def rainbird_test(request: Request, body: RainBirdTestIn = Body(RainBirdTestIn())):
+    """Step-by-step connection test. Uses what's typed, or the saved settings. At most one controller request."""
+    rb = hub_of(request).rainbird
+    host = body.host or rb.config.get("host")
+    if not host:
+        raise HubError(400, "Enter the controller's IP address first.")
+    password = body.password if body.password is not None else rb.config.get("password", "")
+    return {"steps": await rb.diagnose(host, password or "")}
+
+
+# Ring: email and password, then the code Ring sends
+class RingLoginIn(BaseModel):
+    email: str = Field("", max_length=254)
+    password: str = Field("", max_length=200)
+    code: str | None = Field(None, min_length=4, max_length=10, pattern=r"^\d+$")
+
+
+@app.post("/api/ring/account")
+async def ring_connect(request: Request, body: RingLoginIn):
+    if not body.code and not (body.email and body.password):
+        raise HubError(400, "Enter the Ring email and password.")
+    return await hub_of(request).ring.connect(body.email, body.password, body.code)
+
+
+@app.delete("/api/ring/account")
+async def ring_disconnect(request: Request):
+    await hub_of(request).ring.disconnect()
+    return {"ok": True}
+
+
+@app.get("/api/ring/{device_id}/events")
+async def ring_events(request: Request, device_id: str):
+    return {"events": await hub_of(request).ring.history(device_id, limit=30, fresh=True)}
+
+
+@app.get("/api/ring/{device_id}/snapshot")
+async def ring_snapshot(request: Request, device_id: str):
+    image = await hub_of(request).ring.snapshot(device_id)
+    return Response(image, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+# Nest: Device Access project + OAuth client, then link the Google account
+class NestConfigIn(BaseModel):
+    project_id: str = Field(min_length=8, max_length=80, pattern=r"^[A-Za-z0-9-]+$")
+    client_id: str = Field(min_length=10, max_length=200, pattern=r"^[A-Za-z0-9._-]+$")
+    client_secret: str = Field(min_length=8, max_length=200)
+    subscription: str | None = Field(default=None, max_length=300,
+                                     pattern=r"^(projects/[a-z][a-z0-9-]{4,29}/subscriptions/[A-Za-z][A-Za-z0-9._~%+-]{2,254})?$")
+
+
+class NestCodeIn(BaseModel):
+    code: str = Field(min_length=10, max_length=1000)
+    state: str = Field(min_length=10, max_length=100, pattern=r"^nest\.[A-Za-z0-9_-]+$")
+
+
+@app.put("/api/nest/config")
+async def nest_config(request: Request, body: NestConfigIn):
+    hub = hub_of(request)
+    hub.nest.configure(body.project_id, body.client_id, body.client_secret, body.subscription)
+    return {"url": hub.nest.link_url(_origin(request))}
+
+
+@app.post("/api/nest/link")
+async def nest_link(request: Request):
+    return {"url": hub_of(request).nest.link_url(_origin(request))}
+
+
+@app.post("/api/nest/code")
+async def nest_code(request: Request, body: NestCodeIn):
+    return await hub_of(request).nest.finish_link(_origin(request), body.code, body.state)
+
+
+@app.get("/api/nest/events")
+async def nest_events(request: Request, limit: int = 50):
+    return {"events": hub_of(request).nest.recent_events(max(1, min(limit, 200)))}
+
+
+@app.delete("/api/nest/account")
+async def nest_disconnect(request: Request):
+    await hub_of(request).nest.disconnect()
+    return {"ok": True}
+
+
+# Lennox iComfort: account email and password, or the thermostat's IP address for a local connection
+class LennoxIn(BaseModel):
+    email: str = Field("", max_length=254)
+    password: str = Field("", max_length=200)
+    ip: str | None = Field(None, pattern=r"^(\d{1,3}\.){3}\d{1,3}$")
+
+
+@app.post("/api/lennox/account")
+async def lennox_connect(request: Request, body: LennoxIn):
+    return await hub_of(request).lennox.connect(body.email, body.password, body.ip)
+
+
+@app.delete("/api/lennox/account")
+async def lennox_disconnect(request: Request):
+    await hub_of(request).lennox.disconnect()
+    return {"ok": True}
+
+
+# Chat: plain-language control, and plans for names, rooms and schedules that apply on a tap
+class ChatIn(BaseModel):
+    message: str = Field(min_length=1, max_length=2000)
+    conversation_id: str | None = Field(None, max_length=40)
+    mode: Literal["auto", "quick", "thorough"] = "auto"
+    model: str | None = Field(None, max_length=120, pattern=r"^((gemini|claude|openai):[a-z0-9.\-]+|local:[A-Za-z0-9.\-_:/]+)$")   # this message only
+
+
+class PlanApplyIn(BaseModel):
+    only: list[int] | None = None     # indexes of the changes to apply; all when omitted
+
+
+@app.post("/api/chat")
+async def chat_send(request: Request, body: ChatIn):
+    return await hub_of(request).chat.send(body.message, body.conversation_id, body.mode, body.model)
+
+
+@app.post("/api/chat/plans/{plan_id}/apply")
+async def chat_apply(request: Request, plan_id: str, body: PlanApplyIn = Body(PlanApplyIn())):
+    return await hub_of(request).chat.apply_plan(plan_id, body.only)
+
+
+# Local AI: the Macs running Ollama, and the job queue that spreads work across them
+class MachineIn(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+    url: str = Field(min_length=4, max_length=120)
+    role: Literal["quick", "background", "both"] = "both"
+    model: str | None = Field(None, max_length=100, pattern=r"^[A-Za-z0-9.\-_:/]+$")
+
+
+class JobIn(BaseModel):
+    prompt: str = Field(min_length=1, max_length=8000)
+    priority: Literal[1, 2, 3] = 1
+    model: str | None = Field(None, max_length=100, pattern=r"^[A-Za-z0-9.\-_:/]+$")
+    image_b64: str | None = Field(None, max_length=12_000_000)
+    label: str | None = Field(None, max_length=120)
+
+
+@app.get("/api/ai/machines")
+async def ai_machines(request: Request, fresh: bool = False):
+    hub = hub_of(request)
+    machines = await hub.machines.check_all() if fresh else [hub.machines.describe(m) for m in hub.machines.all()]
+    return {"machines": machines, "roles": ["quick", "background", "both"]}
+
+
+# The DeepLens motion camera (deeplens/hubcam.py on the device)
+class CameraIn(BaseModel):
+    address: str = Field(min_length=4, max_length=120)
+    token: str = Field(min_length=24, max_length=128, pattern=r"^[A-Za-z0-9_\-]+$")
+
+
+@app.get("/api/camera")
+async def camera_status(request: Request, important: bool = False, limit: int = 50):
+    cam = hub_of(request).camera
+    return {"configured": cam.active, "url": cam.config.get("url"), **cam.status,
+            "events": cam.events(max(1, min(limit, 200)), important)}
+
+
+@app.put("/api/camera")
+async def camera_connect(request: Request, body: CameraIn):
+    _email(request)                      # the hub will call this address
+    return await hub_of(request).camera.connect(body.address, body.token)
+
+
+@app.delete("/api/camera")
+async def camera_disconnect(request: Request):
+    _email(request)
+    hub_of(request).camera.disconnect()
+    return {"ok": True}
+
+
+@app.get("/api/camera/snapshot.jpg")
+async def camera_snapshot(request: Request):
+    return Response(await hub_of(request).camera.snapshot(), media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/camera/events/{event_id}.jpg")
+async def camera_event_image(request: Request, event_id: int):
+    path = hub_of(request).camera.image(event_id)
+    return Response(path.read_bytes(), media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+
+
+class PullIn(BaseModel):
+    model: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9][A-Za-z0-9._\-/:]*$")
+
+
+@app.get("/api/ai/setup")
+async def ai_setup(request: Request):
+    """Is Ollama on the hub's Mac, is it running, and how installs and model downloads are going."""
+    return await hub_of(request).ollama.local_status()
+
+
+@app.post("/api/ai/setup/install")
+async def ai_setup_install(request: Request):
+    """Download the official Ollama app, check Apple's signature and notarisation, install and start it."""
+    _email(request)
+    return hub_of(request).ollama.start_install()
+
+
+@app.post("/api/ai/machines/{machine_id}/pull")
+async def ai_machine_pull(request: Request, machine_id: str, body: PullIn):
+    """Download a model onto that Mac with Ollama's own pull."""
+    _email(request)
+    hub = hub_of(request)
+    m = hub.machines.get(machine_id)
+    return hub.ollama.start_pull(m["url"], body.model, m["name"])
+
+
+@app.post("/api/ai/machines/discover")
+async def ai_machines_discover(request: Request, lan: bool = False):
+    """Look for Ollama on this Mac, the tailnet and (with lan=1) the home network."""
+    _email(request)
+    return await hub_of(request).machines.discover(lan=lan)
+
+
+@app.post("/api/ai/machines")
+async def ai_machine_add(request: Request, body: MachineIn):
+    _email(request)                      # the hub will make requests to this address: a signed-in person only
+    hub = hub_of(request)
+    m = await hub.machines.save(body.name, body.url, body.role, body.model)
+    hub.jobs.poke()
+    return m
+
+
+@app.put("/api/ai/machines/{machine_id}")
+async def ai_machine_update(request: Request, machine_id: str, body: MachineIn):
+    _email(request)
+    hub = hub_of(request)
+    m = await hub.machines.save(body.name, body.url, body.role, body.model, machine_id=machine_id)
+    hub.jobs.poke()
+    return m
+
+
+@app.delete("/api/ai/machines/{machine_id}")
+async def ai_machine_remove(request: Request, machine_id: str):
+    _email(request)
+    hub_of(request).machines.remove(machine_id)
+    return {"ok": True}
+
+
+@app.get("/api/ai/jobs")
+async def ai_jobs(request: Request, status: str | None = None, limit: int = 100):
+    return hub_of(request).jobs.recent(max(1, min(limit, 500)), status)
+
+
+@app.post("/api/ai/jobs")
+async def ai_job_add(request: Request, body: JobIn):
+    """Queue a prompt (optionally with a photo). Used by the Test button; cameras and photo checks add their own."""
+    hub = hub_of(request)
+    payload = {"prompt": body.prompt, **({"image_b64": body.image_b64} if body.image_b64 else {})}
+    job_id = hub.jobs.add("image" if body.image_b64 else "prompt", payload, body.priority, body.label or body.prompt[:60], body.model)
+    return hub.jobs.get(job_id)
+
+
+@app.get("/api/ai/jobs/{job_id}")
+async def ai_job(request: Request, job_id: int):
+    return hub_of(request).jobs.get(job_id)
+
+
+@app.post("/api/ai/jobs/{job_id}/cancel")
+async def ai_job_cancel(request: Request, job_id: int):
+    hub_of(request).jobs.cancel(job_id)
+    return {"ok": True}
+
+
+@app.post("/api/ai/jobs/{job_id}/retry")
+async def ai_job_retry(request: Request, job_id: int):
+    hub_of(request).jobs.retry(job_id)
+    return {"ok": True}
+
+
+# Smart Life (Tuya): the owner's own Tuya IoT project, linked to their Smart Life account
+class TuyaIn(BaseModel):
+    access_id: str = Field(min_length=10, max_length=64, pattern=r"^[A-Za-z0-9]+$")
+    access_secret: str = Field(min_length=16, max_length=128, pattern=r"^[A-Za-z0-9]+$")
+    region: Literal["us", "us-e", "eu", "eu-w", "in", "cn"] = "us"
+
+
+@app.post("/api/tuya/account")
+async def tuya_connect(request: Request, body: TuyaIn):
+    return await hub_of(request).tuya.connect(body.access_id, body.access_secret, body.region)
+
+
+@app.delete("/api/tuya/account")
+async def tuya_disconnect(request: Request):
+    await hub_of(request).tuya.disconnect()
+    return {"ok": True}
+
+
+class ReversedIn(BaseModel):
+    reversed: bool
+
+
+@app.put("/api/tuya/{device_id}/reversed")
+async def tuya_reversed(request: Request, device_id: str, body: ReversedIn):
+    hub_of(request).tuya.set_reversed(device_id, body.reversed)
+    hub_of(request).invalidate_brand("tuya")
+    return {"ok": True}
+
+
+# Home Assistant: the device layer, and the move of each brand to it (docs/PLAN-HOME-ASSISTANT.md)
+class HaIn(BaseModel):
+    url: str = Field(min_length=8, max_length=200, pattern=r"^https?://[^\s/]+(:\d+)?/?$")
+    token: str = Field(min_length=20, max_length=600, pattern=r"^[A-Za-z0-9._\-]+$")
+
+
+@app.put("/api/ha/account")
+async def ha_connect(request: Request, body: HaIn):
+    return await hub_of(request).ha.connect(body.url, body.token)
+
+
+@app.delete("/api/ha/account")
+async def ha_disconnect(request: Request):
+    hub = hub_of(request)
+    await hub.ha.disconnect()
+    hub.secrets.set("ha_migration", None)
+    hub.apply_migration()
+    return {"ok": True}
+
+
+@app.get("/api/migration")
+async def migration_report(request: Request):
+    hub = hub_of(request)
+    if not hub.last_devices:
+        await hub.devices()
+    return migration.report(hub)
+
+
+class SourceIn(BaseModel):
+    source: Literal["hub", "ha"]
+
+
+@app.put("/api/migration/{brand}")
+async def migration_source(request: Request, brand: str, body: SourceIn):
+    hub = hub_of(request)
+    if brand not in migration.GUIDE or brand in migration.STAYS:
+        raise HubError(400, "That brand stays in the hub.")
+    if body.source == "ha" and not hub.ha.connected:
+        raise HubError(409, "Connect Home Assistant first.")
+    migration.set_source(hub, brand, body.source)
+    return {"ok": True}
+
+
+@app.post("/api/migration/{brand}/remove")
+async def migration_remove(request: Request, brand: str):
+    who = _email(request)          # deleting a stored login needs a person, not a script
+    hub = hub_of(request)
+    if brand not in migration.GUIDE or brand in migration.STAYS:
+        raise HubError(400, "That brand stays in the hub.")
+    if brand not in hub.ha.moved or not hub.ha.entities_for(brand):
+        raise HubError(409, "Switch this brand to Home Assistant, and check its devices there, before removing it from the hub.")
+    await migration.remove_from_hub(hub, brand)
+    log.warning("%s removed %s from the hub (now in Home Assistant)", who, brand)
+    return {"ok": True}
+
+
+@app.delete("/api/rainbird/account")
+async def rainbird_disconnect(request: Request):
+    await hub_of(request).rainbird.disconnect()
+    return {"ok": True}
+
+
+class ZoneNameIn(BaseModel):
+    name: str | None = Field(None, max_length=24)
+    area_sqft: float | None = Field(None, ge=0, le=100000)
+
+
+@app.put("/api/rainbird/zones/{zone}")
+async def rainbird_zone_name(request: Request, zone: int, body: ZoneNameIn):
+    rb = hub_of(request).rainbird
+    if "name" in body.model_fields_set:
+        rb.name_zone(zone, body.name or "")
+    if "area_sqft" in body.model_fields_set:
+        rb.set_zone_area(zone, body.area_sqft)
+    return {"ok": True}
+
+
+HHMM = r"^([01]\d|2[0-3]):[0-5]\d$"
+
+
+class ZoneScheduleIn(BaseModel):
+    minutes: int = Field(ge=0, le=199)
+    starts: list[str] = Field(max_length=6)
+    days: list[str] = []
+
+
+@app.put("/api/rainbird/zones/{zone}/schedule")
+async def rainbird_zone_schedule(request: Request, zone: int, body: ZoneScheduleIn):
+    import re
+    if any(not re.match(HHMM, s) for s in body.starts) or any(d not in DAYS for d in body.days):
+        raise HubError(400, "Use HH:MM start times and day names like mon, tue.")
+    return await hub_of(request).rainbird.set_zone_schedule(zone, body.minutes, body.starts, body.days)
+
+
+# Smart watering programs (run by the hub)
+class ZoneMinutes(BaseModel):
+    zone: int = Field(ge=1, le=64)
+    minutes: int = Field(ge=0, le=120)
+
+
+class ProgramIn(BaseModel):
+    name: str = Field("Smart program", min_length=1, max_length=32)
+    starts: list[str] = Field(min_length=1, max_length=4)
+    days: list[str] = Field(min_length=1)
+    zones: list[ZoneMinutes] = Field(min_length=1)
+    enabled: bool = True
+    smart: bool = True
+
+
+def _program_dict(body: ProgramIn) -> dict:
+    import re
+    if any(not re.match(HHMM, s) for s in body.starts) or any(d not in DAYS for d in body.days):
+        raise HubError(400, "Use HH:MM start times and day names like mon, tue.")
+    return body.model_dump()
+
+
+@app.get("/api/irrigation/programs")
+async def list_programs(request: Request):
+    hub = hub_of(request)
+    return {"programs": hub.irrigation.programs(), "decisions": hub.irrigation.decisions()}
+
+
+@app.post("/api/irrigation/programs")
+async def add_program(request: Request, body: ProgramIn):
+    return hub_of(request).irrigation.save(_program_dict(body))
+
+
+@app.put("/api/irrigation/programs/{program_id}")
+async def edit_program(request: Request, program_id: int, body: ProgramIn):
+    return hub_of(request).irrigation.save(_program_dict(body), program_id)
+
+
+@app.delete("/api/irrigation/programs/{program_id}")
+async def delete_program(request: Request, program_id: int):
+    hub_of(request).irrigation.delete(program_id)
+    return {"ok": True}
+
+
+@app.post("/api/irrigation/programs/{program_id}/run")
+async def run_program(request: Request, program_id: int, smart: bool = Body(True, embed=True)):
+    from datetime import datetime
+    hub = hub_of(request)
+    program = next((p for p in hub.irrigation.programs() if p["id"] == program_id), None)
+    if program is None:
+        raise HubError(404, "Unknown program")
+    return hub.irrigation.start_program(program, datetime.now(), smart=smart)
+
+
+# Insights: water, sprinklers and weather together
+class LocationIn(BaseModel):
+    query: str = Field(min_length=2, max_length=80)
+
+
+@app.put("/api/location")
+async def set_location(request: Request, body: LocationIn):
+    hub = hub_of(request)
+    location = await weather_api.geocode(body.query)
+    hub.secrets.set("location", location)
+    report = await hub.collect_once()
+    return {**location, "problems": report["problems"]}
+
+
+@app.post("/api/insights/refresh")
+async def refresh_insights(request: Request):
+    return await hub_of(request).collect_once()
+
+
+@app.post("/api/backfill")
+async def backfill(request: Request):
+    """Fetch water, electricity, weather and sprinkler history now: the last 4 weeks, or further back to where the
+    stored data stops."""
+    hub = hub_of(request)
+    days = max(FIRST_BACKFILL_DAYS, hub.catch_up_days())
+    report = await hub.collect_once(days=days)
+    hub.data_version += 1
+    return {**report, "days": days}
+
+
+class WattsIn(BaseModel):
+    watts: float | None = Field(None, ge=1, le=20000)   # power when on; empty clears it
+
+
+class FixedLoadIn(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+    type: Literal["freezer", "fridge", "beverage", "wine", "other"]
+    kwh_year: float | None = Field(None, ge=10, le=5000)   # from the EnergyGuide label; empty uses a typical figure
+
+
+@app.post("/api/energy/appliances")
+async def add_fixed_load(request: Request, body: FixedLoadIn):
+    return {"id": hub_of(request).energy.add_fixed_load(body.name.strip(), body.type, body.kwh_year)}
+
+
+@app.put("/api/energy/appliances/{load_id}")
+async def update_fixed_load(request: Request, load_id: int, body: FixedLoadIn):
+    hub_of(request).energy.update_fixed_load(load_id, body.name.strip(), body.type, body.kwh_year)
+    return {"ok": True}
+
+
+@app.delete("/api/energy/appliances/{load_id}")
+async def delete_fixed_load(request: Request, load_id: int):
+    hub_of(request).energy.delete_fixed_load(load_id)
+    return {"ok": True}
+
+
+@app.get("/api/energy/watts")
+async def energy_watts(request: Request):
+    return {"watts": hub_of(request).energy.watts()}
+
+
+@app.put("/api/energy/watts/{device_id}")
+async def set_energy_watts(request: Request, device_id: str, body: WattsIn):
+    hub = hub_of(request)
+    if hub.last_devices and device_id not in hub.last_devices and device_id not in hub.energy.watts():
+        raise HubError(404, "Unknown device")
+    hub.energy.set_watts(device_id, body.watts)
+    return {"ok": True}
+
+
+@app.get("/api/energy")
+async def energy(request: Request, days: int = 28):
+    from datetime import date, timedelta
+    hub = hub_of(request)
+    days = max(7, min(days, 90))
+    weather = hub.history.weather(date.today() - timedelta(days=days + 1))
+    tmean = {d: w.get("tmean_f") if w.get("tmean_f") is not None else
+             ((w["tmax_f"] - 10) if w.get("tmax_f") is not None else None) for d, w in weather.items()}
+    return build_energy(hub.energy, tmean, days)
+
+
+DEFAULT_TARIFF = {"free_start": 20, "free_end": 4, "energy_cents": None, "delivery_cents": None, "monthly_fee": None}
+
+
+def tariff_of(hub) -> dict:
+    """Free hours and prices: the latest imported bill, overridden by anything set by hand."""
+    latest = hub.bills.latest()
+    from_bill = tariff_from(latest) if latest else {}
+    manual = {k: v for k, v in (hub.secrets.get("tariff") or {}).items() if v is not None}
+    return {**DEFAULT_TARIFF, **from_bill, **manual}
+
+
+class TariffIn(BaseModel):
+    free_start: int = Field(20, ge=0, le=23)
+    free_end: int = Field(4, ge=0, le=23)
+    energy_cents: float | None = Field(None, ge=0, le=100)
+    delivery_cents: float | None = Field(None, ge=0, le=100)
+    monthly_fee: float | None = Field(None, ge=0, le=200)
+    savings_target: float | None = Field(None, ge=0, le=1000)
+
+
+@app.get("/api/bills")
+async def bills(request: Request):
+    hub = hub_of(request)
+    return {**bills_report(hub.bills.all()), "tariff": tariff_of(hub)}
+
+
+class BillImportIn(BaseModel):
+    folder: str = Field("~/Downloads/TXU Invoices", max_length=300)
+
+
+@app.post("/api/bills/import")
+async def bills_import(request: Request, body: BillImportIn):
+    """Read TXU bill PDFs from a folder in your home folder on the Mac."""
+    _email(request)
+    from pathlib import Path
+    folder = Path(body.folder).expanduser().resolve()
+    if not folder.is_dir() or Path.home().resolve() not in folder.parents:
+        raise HubError(400, "Give a folder inside your home folder on the Mac, e.g. ~/Downloads/TXU Invoices.")
+    return await asyncio.to_thread(import_folder, hub_of(request).bills, folder)
+
+
+@app.get("/api/tariff")
+async def get_tariff(request: Request):
+    return tariff_of(hub_of(request))
+
+
+@app.put("/api/tariff")
+async def put_tariff(request: Request, body: TariffIn):
+    hub_of(request).secrets.set("tariff", body.model_dump())
+    return tariff_of(hub_of(request))
+
+
+@app.get("/api/tou")
+async def tou(request: Request, days: int = 28):
+    from datetime import date, timedelta
+    hub = hub_of(request)
+    days = max(7, min(days, 90))
+    since = date.today() - timedelta(days=days)
+    intervals = {s: v for s, v in hub.energy.intervals(since).items() if s[:10] < date.today().isoformat()}
+    return tou_report(intervals, tariff_of(hub)) or {"empty": True}
+
+
+@app.get("/api/reconcile")
+async def reconcile(request: Request):
+    from datetime import date
+    from .reconcile import reconcile_report
+    hub = hub_of(request)
+    bills = hub.bills.all()
+    if not bills:
+        return {"bills": [], "target": 50.0, "parts": [], "savings": {}, "missing_days": 0}
+    intervals = hub.energy.intervals(date.fromisoformat(min(b["period_start"] for b in bills)))
+    return reconcile_report(bills, intervals, tariff_of(hub).get("savings_target") or 50.0)
+
+
+@app.get("/api/pool")
+async def pool(request: Request, days: int = 14):
+    from datetime import datetime
+    hub = hub_of(request)
+    pumps = hub.pentair.readings()
+    pump = pumps[0] if pumps else None
+    data = build_pool(hub.pool, pump["programs"] if pump else [], pump["reading"] if pump else None,
+                      tariff_of(hub), datetime.now(), max(7, min(days, 60)))
+    return {**data, "connected": hub.pentair.active, "pump": pump["name"] if pump else None}
+
+
+class PoolLogIn(BaseModel):
+    action: str
+    note: str | None = Field(None, max_length=200)
+    at: str | None = Field(None, pattern=r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$")
+
+
+@app.post("/api/pool/maintenance")
+async def pool_log(request: Request, body: PoolLogIn):
+    from datetime import datetime
+    if body.action not in POOL_ACTIONS:
+        raise HubError(400, "Unknown maintenance action.")
+    at = datetime.fromisoformat(body.at) if body.at else datetime.now()
+    return hub_of(request).pool.log(body.action, at, body.note)
+
+
+@app.delete("/api/pool/maintenance/{log_id}")
+async def pool_log_delete(request: Request, log_id: int):
+    hub_of(request).pool.delete_log(log_id)
+    return {"ok": True}
+
+
+def _tmean(hub, days: int) -> dict:
+    from datetime import date, timedelta
+    weather = hub.history.weather(date.today() - timedelta(days=days + 1))
+    return {d: w.get("tmean_f") if w.get("tmean_f") is not None else
+            ((w["tmax_f"] - 10) if w.get("tmax_f") is not None else None) for d, w in weather.items()}
+
+
+@app.get("/api/hvac")
+async def hvac(request: Request, days: int = 14):
+    from datetime import date, datetime, timedelta
+    hub = hub_of(request)
+    days = max(7, min(days, 60))
+    devices, _ = await hub.devices(interactive=False)
+    stats = [{"id": d.id, "name": d.name, "brand": d.brand, "online": d.online, **(d.thermostat or {})}
+             for d in devices if d.kind == "thermostat"]
+    since = date.today() - timedelta(days=60)
+    activity = hub.energy.activity(since)
+    ids = {t["id"] for t in stats} | {a["device_id"] for a in activity if a["kind"] == "thermostat"}
+    # kW per thermostat from the meter: solved with every tracked device, so the pool or dryer isn't blamed on the AC.
+    kw = {d: v["kw"] for d, v in device_power(hub.energy.intervals(since), activity, known_watts=hub.energy.known_watts()).items() if d in ids}
+    data = build_hvac(hub.hvac, stats, tariff_of(hub), _tmean(hub, 60), kw, datetime.now(), days)
+    return {**data, "connected": {"nest": hub.nest.active, "lennox": hub.lennox.active}}
+
+
+class HvacLogIn(BaseModel):
+    action: str
+    device_id: str | None = Field(None, max_length=120)
+    note: str | None = Field(None, max_length=200)
+    at: str | None = Field(None, pattern=r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$")
+
+
+@app.post("/api/hvac/maintenance")
+async def hvac_log(request: Request, body: HvacLogIn):
+    from datetime import datetime
+    if body.action not in HVAC_ACTIONS:
+        raise HubError(400, "Unknown maintenance action.")
+    at = datetime.fromisoformat(body.at) if body.at else datetime.now()
+    return hub_of(request).hvac.log(body.action, at, body.device_id, body.note)
+
+
+@app.delete("/api/hvac/maintenance/{log_id}")
+async def hvac_log_delete(request: Request, log_id: int):
+    hub_of(request).hvac.delete_log(log_id)
+    return {"ok": True}
+
+
+@app.get("/api/insights")
+async def insights(request: Request, days: int = 28):
+    hub = hub_of(request)
+    days = max(7, min(days, 90))
+    data = build_insights(hub.history, hub.rainbird.zone_label, hub.rainbird.zone_areas(), days,
+                          measured=hub.flowtests.measured_gpm(), photo_advice=hub.photo_advice,
+                          water_diag=hub.water.diagnostics, watch_error=hub.rainbird.watch_error,
+                          tz_name=(hub.secrets.get("location") or {}).get("timezone", "America/Chicago"))
+    return {**data, "location": hub.secrets.get("location")}
+
+
+# Zone photos
+@app.post("/api/rainbird/zones/{zone}/photos")
+async def add_zone_photo(request: Request, zone: int):
+    """Body: the photo itself (image/jpeg, image/png or image/heic)."""
+    from datetime import datetime
+    hub = hub_of(request)
+    if not (request.headers.get("content-type") or "").startswith("image/"):
+        raise HubError(415, "Send the photo as an image.")
+    body = await request.body()
+    photo = await hub.photos.add(zone, body, datetime.now())
+    key = hub.secrets.get("anthropic_api_key")
+    if key:
+        try:
+            ai = await asyncio.to_thread(assess_with_claude, key, hub.secrets.get("photo_model") or PHOTO_MODELS[-1], body, hub.claude_context(zone))
+            hub.photos.set_ai(photo["id"], ai)
+            photo = hub.photos.get(photo["id"])
+        except HubError as exc:
+            photo["ai_error"] = exc.message
+    return {"photo": photo, "advice": hub.photo_advice(zone, None, None, None)}
+
+
+@app.get("/api/rainbird/zones/{zone}/photos")
+async def zone_photos(request: Request, zone: int):
+    return hub_of(request).photos.for_zone(zone)
+
+
+@app.get("/api/photos/{photo_id}")
+async def photo_file(request: Request, photo_id: int):
+    from fastapi.responses import FileResponse
+    return FileResponse(hub_of(request).photos.path(photo_id), media_type="image/jpeg")
+
+
+@app.delete("/api/photos/{photo_id}")
+async def delete_photo(request: Request, photo_id: int):
+    hub_of(request).photos.delete(photo_id)
+    return {"ok": True}
+
+
+@app.post("/api/photos/{photo_id}/assess")
+async def reassess_photo(request: Request, photo_id: int):
+    hub = hub_of(request)
+    key = hub.secrets.get("anthropic_api_key")
+    if not key:
+        raise HubError(409, "Add an Anthropic API key in Settings → Photo analysis first.")
+    photo = hub.photos.get(photo_id)
+    ai = await asyncio.to_thread(assess_with_claude, key, hub.secrets.get("photo_model") or PHOTO_MODELS[-1], hub.photos.path(photo_id).read_bytes(),
+                                 hub.claude_context(photo["zone"]))
+    hub.photos.set_ai(photo_id, ai)
+    return hub.photos.get(photo_id)
+
+
+class ApiKeyIn(BaseModel):
+    api_key: str
+
+    @field_validator("api_key", mode="before")
+    @classmethod
+    def _key(cls, v):
+        return check_key(clean_key(v), "Anthropic API key", "console.anthropic.com → API keys", prefix="sk-ant-")
+
+
+@app.put("/api/settings/claude")
+async def set_claude_key(request: Request, body: ApiKeyIn):
+    hub_of(request).secrets.set("anthropic_api_key", body.api_key)
+    return {"ok": True}
+
+
+class ChatSettingsIn(BaseModel):
+    provider: Literal["gemini", "claude"] | None = None
+    gemini_key: str | None = None
+    model: str | None = Field(None, min_length=3, max_length=60, pattern=r"^[a-z0-9.\-]+$")
+    openai_key: str | None = None
+    quick: str | None = Field(None, max_length=120)      # "provider:model" for everyday commands
+    thorough: str | None = Field(None, max_length=120)   # "provider:model" for reviews and questions
+    photo_model: str | None = Field(None, max_length=40)
+
+    @field_validator("gemini_key", mode="before")
+    @classmethod
+    def _gemini(cls, v):
+        if v is None:
+            return None
+        return check_key(clean_key(v), "Gemini key", "aistudio.google.com → Get API key", max_len=200)
+
+    @field_validator("openai_key", mode="before")
+    @classmethod
+    def _openai(cls, v):
+        if v is None:
+            return None
+        return check_key(clean_key(v), "OpenAI key", "platform.openai.com → API keys", prefix="sk-")
+
+
+@app.put("/api/settings/chat")
+async def set_chat_settings(request: Request, body: ChatSettingsIn):
+    """Which model answers Ask Home, and the Gemini key and model."""
+    hub = hub_of(request)
+    gemini = dict(hub.secrets.get("gemini") or {})
+    if body.gemini_key:
+        await hub.chat.connect_gemini(body.gemini_key)
+        gemini = dict(hub.secrets.get("gemini") or {})
+    if body.model:
+        gemini["model"] = body.model
+    if gemini:
+        hub.secrets.set("gemini", gemini)
+    if body.openai_key:
+        await hub.chat.connect_openai(body.openai_key)
+    chat = dict(hub.secrets.get("chat") or {})
+    if body.provider:
+        chat["provider"] = body.provider
+    for mode in ("quick", "thorough"):
+        value = getattr(body, mode)
+        if value:
+            if value not in hub.chat.catalog():
+                raise HubError(400, f"Unknown model {value}")
+            chat["models"] = {**chat.get("models", {}), mode: value}
+    if chat:
+        hub.secrets.set("chat", chat)
+    if body.photo_model:
+        if body.photo_model not in PHOTO_MODELS:
+            raise HubError(400, f"Unknown model {body.photo_model}")
+        hub.secrets.set("photo_model", body.photo_model)
+    return {"ok": True, "provider": hub.chat.provider(), **hub.chat.choices()}
+
+
+@app.delete("/api/settings/openai")
+async def clear_openai_key(request: Request):
+    hub_of(request).secrets.set("openai", None)
+    return {"ok": True}
+
+
+@app.delete("/api/settings/gemini")
+async def clear_gemini_key(request: Request):
+    hub_of(request).secrets.set("gemini", None)
+    return {"ok": True}
+
+
+@app.delete("/api/settings/claude")
+async def clear_claude_key(request: Request):
+    hub_of(request).secrets.set("anthropic_api_key", None)
+    return {"ok": True}
+
+
+# Flow tests
+class FlowTestIn(BaseModel):
+    zones: list[int] = Field(min_length=1, max_length=24)
+    minutes: int = Field(10, ge=3, le=30)
+
+
+@app.get("/api/rainbird/flow-tests")
+async def list_flow_tests(request: Request):
+    hub = hub_of(request)
+    return {"tests": hub.flowtests.tests(), "measured": hub.flowtests.measured_gpm()}
+
+
+@app.post("/api/rainbird/flow-tests")
+async def plan_flow_tests(request: Request, body: FlowTestIn):
+    from datetime import datetime
+    return hub_of(request).flowtests.schedule(body.zones, body.minutes, datetime.now())
+
+
+@app.delete("/api/rainbird/flow-tests")
+async def cancel_flow_tests(request: Request):
+    hub_of(request).flowtests.cancel()
+    return {"ok": True}
+
+
+# What is stored, and where (names and counts only, never values)
+STORED_SETTINGS = {
+    "access_token": ("Hub API token (for scripts)", "token"),
+    "auth": ("Google sign-in settings (client ID, allowed emails, addresses)", "config"),
+    "location": ("Weather location (city only)", "config"),
+    "hue": ("Hue Bridge key", "key"),
+    "lgtv": ("LG TV pairing key", "key"),
+    "govee_api_key": ("Govee API key", "key"),
+    "thinq": ("LG ThinQ token", "key"),
+    "dyson": ("Dyson local device keys", "key"),
+    "ecovacs": ("Ecovacs login (password hash)", "hash"),
+    "pentair": ("Pentair login tokens", "key"),
+    "schlage": ("Schlage email and password", "password"),
+    "smt": ("Smart Meter Texas username and password", "password"),
+    "water": ("My Water Advisor email and password", "password"),
+    "rainbird": ("Rain Bird controller address and password, zone names and sizes", "password"),
+    "ring": ("Ring sign-in token (not the password)", "key"),
+    "gemini": ("Google Gemini API key (Ask Home)", "key"),
+    "openai": ("OpenAI API key and its chat models (Ask Home)", "key"),
+    "ai_machines": ("Local AI machines (Ollama addresses, roles, models)", "config"),
+    "deeplens": ("DeepLens camera address and token", "key"),
+    "chat": ("Ask Home: which models answer", "config"),
+    "photo_model": ("Photo analysis: which Claude model", "config"),
+    "lennox": ("Lennox iComfort email and password (or thermostat address)", "password"),
+    "tuya": ("Smart Life (Tuya project) Access ID and Secret", "key"),
+    "home_assistant": ("Home Assistant address and long-lived access token", "key"),
+    "ha_migration": ("Which brands come from Home Assistant", "config"),
+    "nest": ("Nest (Google Device Access) client secret and refresh token", "key"),
+    "anthropic_api_key": ("Anthropic API key (photo analysis)", "key"),
+    "s3_backup": ("S3 backup bucket and AWS access key", "password"),
+    "tariff": ("Electricity plan: free hours and prices from your bill", "config"),
+}
+DATA_GROUPS = {
+    "Rooms and names": ["rooms", "device_rooms", "device_names"],
+    "Sign-in": ["sessions", "passkeys", "app_tokens"],
+    "Schedules and programs": ["hub_schedules", "irrigation_programs", "irrigation_decisions", "flow_tests"],
+    "Water, sprinklers and weather history": ["watering", "water_hourly", "water_daily", "weather"],
+    "Electricity history": ["energy_interval", "device_activity"],
+    "Pool pump history": ["pool_samples", "pool_maintenance"],
+    "Heating and cooling history": ["hvac_samples", "hvac_maintenance"],
+    "Electricity bills": ["bills"],
+    "Zone photos": ["zone_photos"],
+    "Backup log": ["backups"],
+    "Local AI jobs": ["ai_jobs"],
+    "Camera events": ["camera_events"],
+}
+
+
+def _size(path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+# Admin → Data: every table the hub keeps (what each backup contains), queried like a grid, and a backup check
+def _data_query(request: Request, table: str, export: bool = False) -> dict:
+    import json as _json
+    from . import databrowser
+    _email(request)
+    qp = request.query_params
+    try:
+        filters = _json.loads(qp.get("filters") or "{}")
+        aggs = _json.loads(qp.get("aggs") or "{}")
+    except ValueError as exc:
+        raise HubError(400, "filters and aggs must be JSON objects") from exc
+    if not isinstance(filters, dict) or not isinstance(aggs, dict):
+        raise HubError(400, "filters and aggs must be JSON objects")
+    db = _read_only_db()
+    try:
+        return databrowser.query(db, table, offset=max(0, int(qp.get("offset", 0) or 0)),
+                                 limit=int(qp.get("limit", 100) or 100), q=qp.get("q") or None, sort=qp.get("sort") or None,
+                                 direction=qp.get("dir", "desc"), filters=filters, group=qp.get("group") or None,
+                                 aggs=aggs, export=export)
+    finally:
+        db.close()
+
+
+def _read_only_db() -> sqlite3.Connection:
+    """A separate read-only connection: browsing can't block or change the hub's own writes."""
+    return sqlite3.connect(f"file:{data_dir() / 'hub.db'}?mode=ro", uri=True, timeout=15)
+
+
+@app.get("/api/admin/data")
+async def admin_data_tables(request: Request):
+    from . import databrowser
+    _email(request)
+    hub = hub_of(request)
+    def list_tables():
+        db = _read_only_db()
+        try:
+            return databrowser.tables(db, DATA_GROUPS)
+        finally:
+            db.close()
+    return {"tables": await asyncio.to_thread(list_tables),
+            "backups": hub.backups.history(5) if hub.backups.active else [], "backup_configured": hub.backups.active}
+
+
+@app.get("/api/admin/data/{table}.csv")
+async def admin_data_csv(request: Request, table: str):
+    from . import databrowser
+    result = await asyncio.to_thread(_data_query, request, table, True)
+    return Response(databrowser.to_csv(result), media_type="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="{table}.csv"', "Cache-Control": "no-store"})
+
+
+@app.get("/api/admin/data/{table}")
+async def admin_data_rows(request: Request, table: str):
+    return await asyncio.to_thread(_data_query, request, table)
+
+
+@app.post("/api/admin/data/verify")
+async def admin_data_verify(request: Request):
+    """Build tonight's backup, encrypt it, decrypt it with this Mac's key and compare it with the live database."""
+    from . import databrowser
+    _email(request)
+    hub = hub_of(request)
+    return await asyncio.to_thread(databrowser.verify_backup, data_dir(), hub.store.db,
+                                   (hub.backups.config or {}).get("include_photos", True))
+
+
+@app.get("/api/storage")
+async def storage(request: Request):
+    hub = hub_of(request)
+    folder = data_dir()
+    tables = {r[0] for r in hub.store.db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    counts = {t: hub.store.db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in tables}
+    photos = list((folder / "photos").glob("*.jpg")) if (folder / "photos").exists() else []
+    return {
+        "folder": str(folder),
+        "settings_file": {"name": "secrets.json", "bytes": _size(folder / "secrets.json"),
+                          "backup": (folder / "secrets.json.bak").exists()},
+        "database": {"name": "hub.db", "bytes": _size(folder / "hub.db") + _size(folder / "hub.db-wal"), "wal": True},
+        "photos": {"count": len(photos), "bytes": sum(_size(f) for f in photos)},
+        "saved": [{"key": k, "label": STORED_SETTINGS.get(k, (k, "config"))[0], "kind": STORED_SETTINGS.get(k, (k, "config"))[1]}
+                  for k in hub.secrets.keys()],
+        "data": [{"group": g, "rows": sum(counts.get(t, 0) for t in ts)} for g, ts in DATA_GROUPS.items()],
+    }
+
+
+# Encrypted backups to the user's S3 bucket
+class BackupIn(BaseModel):
+    bucket: str = Field(pattern=r"^[a-z0-9][a-z0-9.-]{2,62}$")
+    region: str = Field("us-east-1", pattern=r"^[a-z]{2}(-[a-z]+)+-\d$")
+    prefix: str = Field("smarthome", pattern=r"^[A-Za-z0-9/_-]{0,100}$")
+    access_key_id: str = Field("", max_length=128, pattern=r"^[A-Z0-9]*$")
+    secret_access_key: str = Field("", max_length=128, pattern=r"^[A-Za-z0-9/+=]*$")
+    include_photos: bool = True
+
+
+@app.get("/api/backup")
+async def backup_status(request: Request):
+    b = hub_of(request).backups
+    cfg = b.config
+    history = b.history()
+    return {
+        "configured": b.active, "bucket": cfg.get("bucket"), "region": cfg.get("region"), "prefix": cfg.get("prefix"),
+        "include_photos": cfg.get("include_photos", True), "own_keys": bool(cfg.get("access_key_id")),
+        "last_ok": next((h for h in history if h["ok"]), None), "last": history[0] if history else None,
+        "history": history, "runs_at": "3:30 AM", **b.health(),
+    }
+
+
+@app.put("/api/backup")
+async def backup_connect(request: Request, body: BackupIn):
+    if bool(body.access_key_id) != bool(body.secret_access_key):
+        raise HubError(400, "Enter both the access key ID and the secret, or neither to use the Mac's AWS login.")
+    cfg = {**body.model_dump(), "prefix": body.prefix.strip("/")}
+    return await hub_of(request).backups.connect(cfg)
+
+
+@app.post("/api/backup/run")
+async def backup_now(request: Request):
+    b = hub_of(request).backups
+    if not b.active:
+        raise HubError(409, "Set up the S3 bucket first.")
+    return await b.run()
+
+
+@app.delete("/api/backup")
+async def backup_off(request: Request):
+    hub_of(request).backups.disconnect()
+    return {"ok": True}
+
+
+@app.get("/api/backup/key")
+async def backup_key(request: Request):
+    """The recovery key. Only a person signed in with Google or Face ID, never the script token."""
+    _email(request)
+    return {"key": hub_of(request).backups.recovery_key()}
+
+
+@app.get("/api/pentair/fields")
+async def pentair_fields(request: Request):
+    return hub_of(request).pentair.raw_fields()
+
+
+@app.post("/api/pentair/account")
+async def pentair_connect(request: Request, body: LoginIn):
+    return await hub_of(request).pentair.connect(body.email, body.password)
+
+
+@app.delete("/api/pentair/account")
+async def pentair_disconnect(request: Request):
+    await hub_of(request).pentair.disconnect()
+    return {"ok": True}
+
+
+# Admin: telemetry and manual refresh
+# Updating the hub: branch, pull, restart. A signed-in person only (not the scripts' API token).
+class UpdateIn(BaseModel):
+    branch: str | None = Field(None, min_length=1, max_length=120)
+    tag: str | None = Field(None, pattern=r"^v\d+\.\d+\.\d+$")     # a release; takes precedence over branch
+    restart: bool = True
+
+
+@app.get("/api/admin/update")
+async def admin_update_status(request: Request, fetch: bool = True):
+    _email(request)
+    return await hub_of(request).updater.status(fetch=fetch)
+
+
+@app.post("/api/admin/update")
+async def admin_update(request: Request, body: UpdateIn):
+    who = _email(request)
+    log.warning("%s started an update to %s", who, body.tag or body.branch)
+    return hub_of(request).updater.start(body.branch, body.restart, tag=body.tag)
+
+
+LOG_SECRETS = re.compile(r"(?i)((?:password|passwd|token|api[_-]?key|secret|authorization)[\"']?\s*[=:]\s*[\"']?(?:bearer\s+)?|bearer\s+)[^\s\"',&]+")
+LOG_TAIL_BYTES = 4 * 1024 * 1024
+
+
+@app.get("/api/admin/logfile")
+async def admin_logfile(request: Request, lines: int = 1000, after: int | None = None):
+    """The hub's log file. Without `after`: its last `lines` lines. With `after` (the `end` of the previous answer):
+    only what was written since, for following it live. Anything that looks like a password or token is masked."""
+    _email(request)
+    path = data_dir() / "logs" / "hub.log"
+    if not path.exists():
+        return {"text": "", "end": 0, "path": str(path), "missing": True}
+    lines = max(10, min(lines, 5000))
+
+    def read() -> tuple[str, int, bool]:
+        size = path.stat().st_size
+        with path.open("rb") as f:
+            if after is not None and 0 <= after <= size and size - after <= LOG_TAIL_BYTES:
+                f.seek(after)
+                return f.read().decode(errors="replace"), size, False
+            f.seek(max(0, size - LOG_TAIL_BYTES))
+            text = f.read().decode(errors="replace")
+            return "\n".join(text.splitlines()[-lines:]) + ("\n" if text.endswith("\n") else ""), size, True
+    text, end, whole = await asyncio.to_thread(read)
+    return {"text": LOG_SECRETS.sub(lambda m: m.group(1) + "•••", text), "end": end, "reset": whole, "path": str(path)}
+
+
+_profiling = asyncio.Lock()
+
+
+@app.post("/api/admin/profile")
+async def admin_profile(request: Request, seconds: float = 15):
+    """Sample every thread for a few seconds and say which code is busy (Admin → What's using CPU?)."""
+    _email(request)
+    from . import profiler
+    if _profiling.locked():
+        raise HubError(409, "A measurement is already running.")
+    async with _profiling:
+        return await asyncio.to_thread(profiler.sample, max(3.0, min(seconds, 30.0)))
+
+
+@app.post("/api/admin/restart")
+async def admin_restart(request: Request):
+    who = _email(request)
+    hub = hub_of(request)
+    log.warning("%s restarted the hub", who)
+    asyncio.get_running_loop().call_later(1.0, hub.updater.restart_now)
+    return {"ok": True, "service": hub.updater.under_launchd()}
+
+
+@app.get("/api/admin/telemetry")
+async def admin_telemetry(request: Request):
+    hub = hub_of(request)
+    t = hub.telemetry
+    brands = []
+    statuses = await asyncio.gather(*(a.status() for a in hub.adapters), return_exceptions=True)
+    ops = t.ops_report()
+    for a, st in zip(hub.adapters, statuses):
+        entry = hub.device_cache.entry(a.brand)
+        brands.append({
+            "brand": a.brand, "label": a.label, "active": a.active,
+            "status": st if isinstance(st, dict) else {"error": str(st)},
+            "cache": None if entry is None else {"age_s": round(hub.device_cache.age(a.brand), 1),
+                                                 "stale": entry.stale, "error": entry.error, "devices": len(entry.value)},
+            "ops": ops.get(a.brand, {}),
+        })
+    jobs = dict(t.jobs)
+    try:
+        if hub.backups.active:
+            last = (hub.backups.history(1) or [None])[0]
+            if last:
+                jobs["nightly backup"] = {"runs": None, "ok": bool(last.get("ok")), "last_at": last.get("at"),
+                                          "detail": last.get("error") or last.get("key") or None}
+    except Exception:  # noqa: BLE001
+        pass
+    return {
+        "now": time.time(), "process": t.process(), "host": t.host(), "loop": t.loop(),
+        "backup": hub.backups.health(),
+        "in_use": hub.in_use(), "idle_for_s": None if hub.in_use() or hub.last_use == float("-inf") else round(time.monotonic() - hub.last_use),
+        "requests": {"per_min": t.requests_per_minute(), "routes": t.routes_report(), "slow": list(t.slow)[::-1]},
+        "brands": brands, "caches": [c.snapshot() for c in hub.caches.values()],
+        "jobs": jobs, "series": list(t.series), "activity": list(t.activity),
+        "logs": t.log_report("WARNING", 50),
+        "mcp": await hub.mcp_clients.report(),
+    }
+
+
+@app.get("/api/admin/logs")
+async def admin_logs(request: Request, level: str = "WARNING", limit: int = 200):
+    return hub_of(request).telemetry.log_report(level, max(1, min(limit, 200)))
+
+
+class RawRefreshIn(BaseModel):
+    brands: list[str] | None = None
+    collect: bool = False
+    backfill_days: int | None = Field(None, ge=1, le=28)
+
+
+@app.post("/api/admin/refresh/raw")
+async def admin_refresh_raw(request: Request, body: RawRefreshIn = Body(RawRefreshIn())):
+    who = _email(request)
+    hub = hub_of(request)
+    t0 = time.monotonic()
+    result = await hub.raw_refresh(body.brands, body.collect, body.backfill_days)
+    ms = (time.monotonic() - t0) * 1000
+    bad = [b for b, r in result["brands"].items() if not r["ok"]]
+    what = "Raw refresh: " + (", ".join(body.brands) if body.brands else "everything") + \
+        (f" + {body.backfill_days}-day history" if body.backfill_days else " + history" if body.collect else "")
+    summary = f"{len(result['brands']) - len(bad)} ok" + (f", failed: {', '.join(bad)}" if bad else "")
+    if "history" in result:
+        summary += "; history " + ("ok" if result["history"]["ok"] else "had problems")
+    hub.telemetry.add_activity(who, what, ms, summary, ok=not bad and result.get("history", {}).get("ok", True))
+    return {**result, "ms": round(ms)}
+
+
+class CacheRefreshIn(BaseModel):
+    cache: str | None = None
+    key: str | None = None
+    reload: bool = True
+
+
+@app.post("/api/admin/cache/refresh")
+async def admin_cache_refresh(request: Request, body: CacheRefreshIn = Body(CacheRefreshIn())):
+    who = _email(request)
+    hub = hub_of(request)
+    if body.cache and body.cache not in hub.caches:
+        raise HubError(404, f"Unknown cache {body.cache}")
+    targets = [hub.caches[body.cache]] if body.cache else list(hub.caches.values())
+    t0 = time.monotonic()
+    out = {}
+    for c in targets:
+        before = {"size": len(c), "hit_rate": c.snapshot()["hit_rate"]}
+        if body.key is not None:
+            c.invalidate(body.key)
+        else:
+            c.invalidate_all()
+        errors = []
+        if body.reload:
+            keys = ([body.key] if body.key is not None else [a.brand for a in hub.active_adapters()]) \
+                if c is hub.device_cache else [None]
+            results = await asyncio.gather(*(c.refresh(k, timeout=RAW_TIMEOUT) for k in keys), return_exceptions=True)
+            errors = [f"{k}: {'no answer in time' if isinstance(r, asyncio.TimeoutError) else r}"
+                      for k, r in zip(keys, results) if isinstance(r, BaseException)]
+        out[c.name] = {"before": before, "after": {"size": len(c)}, "errors": errors}
+    ms = (time.monotonic() - t0) * 1000
+    what = ("Reload" if body.reload else "Clear") + " cache: " + (body.cache or "all") + (f" [{body.key}]" if body.key else "")
+    errs = [e for v in out.values() for e in v["errors"]]
+    hub.telemetry.add_activity(who, what, ms, "ok" if not errs else "; ".join(errs)[:200], ok=not errs)
+    return {"caches": out, "ms": round(ms)}
+
+
+app.router.routes.insert(0, Route("/mcp", endpoint=McpApp(), methods=["GET", "POST", "DELETE"], name="mcp"))
 app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")

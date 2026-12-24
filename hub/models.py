@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -23,7 +23,8 @@ class Device(BaseModel):
     brand: str
     name: str
     model: str | None = None
-    kind: Literal["plug", "dimmer", "light", "speaker"]
+    model_id: str | None = None        # the maker's model code (Hue "LCA001"), when it differs from the display model
+    kind: Literal["plug", "dimmer", "light", "speaker", "tv", "appliance", "vacuum", "purifier", "pool", "lock", "meter", "sprinkler", "thermostat", "doorbell", "camera", "blind"]
     room_id: int | None = None
     online: bool = True
     on: bool | None = None
@@ -32,7 +33,26 @@ class Device(BaseModel):
     mirek: int | None = None
     mirek_min: int | None = None
     mirek_max: int | None = None
+    # Speakers and TVs
     volume: int | None = None
+    muted: bool | None = None
+    playing: bool | None = None
+    media: str | None = None           # what's playing, the TV's app, or an appliance's status
+    source: str | None = None          # current input / app id
+    sources: list[dict[str, str]] = []  # [{"id": ..., "label": ...}]
+    # Appliances and robots: buttons such as Start / Pause / Dock, [{"id": ..., "label": ...}]
+    actions: list[dict[str, str]] = []
+    ready: bool | None = None          # LG laundry: Remote Start is on at the machine
+    delay_max: int | None = None       # LG laundry: longest delayed start, in hours
+    battery: int | None = None
+    level: int | None = None           # fan speed and similar 1..level_max settings
+    level_max: int | None = None
+    details: list[dict[str, str]] = []  # read-only readings, [{"label": ..., "value": ...}]
+    zones: list[dict[str, Any]] = []   # sprinklers: [{"id", "label", "running"}]
+    rain_delay: int | None = None      # sprinklers: rain delay in days
+    # Thermostats: {"current", "humidity", "mode", "modes", "hvac", "heat", "cool", "eco", "fan"} in °F
+    thermostat: dict[str, Any] | None = None
+    watts: float | None = None        # power the device itself measures right now (energy-monitoring plugs, pool pump)
     capabilities: list[str] = []
 
 
@@ -42,7 +62,23 @@ class StateIn(BaseModel):
     color: str | None = Field(None, pattern=HEX)
     mirek: int | None = Field(None, ge=50, le=1000)
     volume: int | None = Field(None, ge=0, le=100)
-    favorite: str | None = Field(None, max_length=200)
+    muted: bool | None = None
+    playback: Literal["play", "pause", "next", "previous"] | None = None
+    source: str | None = Field(None, min_length=1, max_length=128)
+    action: str | None = Field(None, pattern=r"^[A-Za-z_]{2,24}$")
+    delay_start_hours: int | None = Field(None, ge=1, le=24)
+    level: int | None = Field(None, ge=1, le=10)
+    locked: bool | None = None         # locks: True locks, False unlocks
+    zone: int | None = Field(None, ge=1, le=64)            # sprinklers: zone to run
+    minutes: int | None = Field(None, ge=1, le=240)        # sprinklers: how long
+    rain_delay_days: int | None = Field(None, ge=0, le=14)  # sprinklers: 0 cancels
+    thermostat_mode: Literal["HEAT", "COOL", "HEATCOOL", "OFF"] | None = None
+    heat_f: float | None = Field(None, ge=45, le=90)       # thermostats: heat to (°F)
+    cool_f: float | None = Field(None, ge=50, le=95)       # thermostats: cool to (°F)
+    eco: bool | None = None
+    fan_minutes: int | None = Field(None, ge=0, le=720)    # thermostats: run the fan; 0 stops the timer
+    position: int | None = Field(None, ge=0, le=100)       # blinds: 0 closed, 100 open
+    favorite: str | None = Field(None, min_length=1, max_length=200)  # speakers: play a Sonos favorite
 
 
 class DevicePatch(BaseModel):
@@ -53,7 +89,7 @@ class DevicePatch(BaseModel):
 class Action(BaseModel):
     on: bool
     brightness: int | None = Field(None, ge=1, le=100)
-    volume: int | None = Field(None, ge=1, le=100)
+    volume: int | None = Field(None, ge=1, le=100)     # speakers: alarm / start volume
 
 
 class Trigger(BaseModel):
