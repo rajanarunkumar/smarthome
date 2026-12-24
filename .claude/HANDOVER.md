@@ -162,5 +162,5 @@ See `.claude/NEXT.md`.
 - UI in `hub/web/data.js`; the Data pill is in Admin.
 - Collector catch-up: `Hub.catch_up_days()` measures from the newest water_daily day and energy_interval slot,
   3 to 90 days. Used at start, every 4 h, and by /api/backfill.
-- Open decision: the user asked about Postgres with dumps on S3. Recommended staying on SQLite (WAL, NORMAL). Revisit
-  only if another machine or Home Assistant must read the same database.
+- Postgres: dropped (user's decision, Dec 24). Stay on on-disk SQLite (WAL, NORMAL) with the nightly encrypted S3
+  backup.
