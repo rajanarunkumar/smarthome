@@ -50,6 +50,7 @@ from . import backup as backup_mod
 from .chat import GEMINI_MODEL, Chat
 from .localai import JobQueue, Machines
 from .ollama_setup import OllamaSetup
+from .camera import Camera
 from .updater import Updater
 from .config import Secrets, data_dir
 from . import weather as weather_api
@@ -129,6 +130,7 @@ class Hub:
         self.jobs = JobQueue(self.store.db, self.machines, gates=lambda: {
             "chat_running": self.chat.running > 0, "collecting": self.collecting, "in_use": self.in_use()})
         self.chat = Chat(self)
+        self.camera = Camera(self.secrets, self.store.db, data_dir() / "camera", jobs=self.jobs)
         self.ha.on_change = lambda eid, old, new: self.device_cache.invalidate("ha")
         self.apply_migration()
         self.lennox.idle = lambda: not self.in_use()
@@ -387,6 +389,7 @@ class Hub:
         self.flowtests.start()
         self.backups.start()
         self.jobs.start()
+        self.camera.start()
         self.irrigation.start()
         self._collector = asyncio.create_task(self._collect_loop())
         self._recorder = asyncio.create_task(self._record_loop())
@@ -653,6 +656,7 @@ async def lifespan(app: FastAPI):
     hub.backups.close()
     hub.jobs.close()
     hub.ollama.close()
+    await hub.camera.aclose()
     await hub.machines.close()
     for task in (hub._collector, hub._recorder, hub._warmer, hub._meter_filler):
         if task:
@@ -1484,6 +1488,43 @@ async def ai_machines(request: Request, fresh: bool = False):
     return {"machines": machines, "roles": ["quick", "background", "both"]}
 
 
+# The DeepLens motion camera (deeplens/hubcam.py on the device)
+class CameraIn(BaseModel):
+    address: str = Field(min_length=4, max_length=120)
+    token: str = Field(min_length=24, max_length=128, pattern=r"^[A-Za-z0-9_\-]+$")
+
+
+@app.get("/api/camera")
+async def camera_status(request: Request, important: bool = False, limit: int = 50):
+    cam = hub_of(request).camera
+    return {"configured": cam.active, "url": cam.config.get("url"), **cam.status,
+            "events": cam.events(max(1, min(limit, 200)), important)}
+
+
+@app.put("/api/camera")
+async def camera_connect(request: Request, body: CameraIn):
+    _email(request)                      # the hub will call this address
+    return await hub_of(request).camera.connect(body.address, body.token)
+
+
+@app.delete("/api/camera")
+async def camera_disconnect(request: Request):
+    _email(request)
+    hub_of(request).camera.disconnect()
+    return {"ok": True}
+
+
+@app.get("/api/camera/snapshot.jpg")
+async def camera_snapshot(request: Request):
+    return Response(await hub_of(request).camera.snapshot(), media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/camera/events/{event_id}.jpg")
+async def camera_event_image(request: Request, event_id: int):
+    path = hub_of(request).camera.image(event_id)
+    return Response(path.read_bytes(), media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+
+
 class PullIn(BaseModel):
     model: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9][A-Za-z0-9._\-/:]*$")
 
@@ -2179,6 +2220,7 @@ STORED_SETTINGS = {
     "gemini": ("Google Gemini API key (Ask Home)", "key"),
     "openai": ("OpenAI API key and its chat models (Ask Home)", "key"),
     "ai_machines": ("Local AI machines (Ollama addresses, roles, models)", "config"),
+    "deeplens": ("DeepLens camera address and token", "key"),
     "chat": ("Ask Home: which models answer", "config"),
     "photo_model": ("Photo analysis: which Claude model", "config"),
     "lennox": ("Lennox iComfort email and password (or thermostat address)", "password"),
@@ -2202,6 +2244,7 @@ DATA_GROUPS = {
     "Zone photos": ["zone_photos"],
     "Backup log": ["backups"],
     "Local AI jobs": ["ai_jobs"],
+    "Camera events": ["camera_events"],
 }
 
 

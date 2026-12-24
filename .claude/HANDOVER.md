@@ -192,3 +192,17 @@ See `.claude/NEXT.md`.
 - Next (user asked, Dec 24): Admin → Dependencies. List vulnerabilities (OSV) for every installed package; the user
   picks what to upgrade and when; Upgrade opens a branch and runs the tests; a PR needs a GitHub token in Settings
   (repo-scoped, contents and pull-request write); merge, then Admin → Update brings it to the Mac. Nothing is automatic.
+
+## DeepLens camera (Dec 24)
+- `deeplens/hubcam.py` (Python 3.5, stdlib, cv2 and numpy) runs on the camera. Frames come from awscam.getLastFrame,
+  else /opt/awscam/out/ch2_out.mjpeg, else /dev/video0. Motion is detected at 2 fps on blurred 160x90 greyscale
+  against a running average. HTTP on :8085 with a bearer token: /health, /snapshot.jpg,
+  /events?after&wait (long-poll), /events/ID.jpg. It keeps 60 events in memory.
+- `deeplens/hubcam.service` and `scripts/install-deeplens.sh aws_cam@IP` (scp, systemd; makes config.json with a
+  token, prints the token once).
+- `hub/camera.py`: long-polls the camera, saves JPEGs to ~/.smarthome/camera (7 days, at most 2000), table
+  camera_events. Each new event queues a priority-2 "camera" job (the image handler) if any AI machine exists; the
+  done hook parses the JSON reply (people, vehicles, animals, package, important, summary).
+- Routes /api/camera (GET; PUT and DELETE need an email session), /api/camera/snapshot.jpg,
+  /api/camera/events/{id}.jpg. UI in hub/web/camera.js (Settings → Camera).
+- Not done: notifications for important events, a camera tab, and not checking every motion when nobody is home.

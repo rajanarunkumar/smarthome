@@ -226,6 +226,29 @@ installing remotely would need remote login on it.
 Each machine runs one job at a time. A job whose Mac drops off goes back in the queue and runs elsewhere (3 tries).
 If the quick Mac doesn't answer Ask Home, the next Mac with the same model does.
 
+## DeepLens camera (Settings → Camera)
+
+The AWS DeepLens still works as a camera after AWS ended its service in January 2024. The hub uses it as a motion
+camera: a small program on the camera, `deeplens/hubcam.py`, spots movement itself, and the hub sends each snapshot
+to your local AI (Settings → Local AI) to say whether it's a person, a vehicle, an animal or a package. Snapshots
+are kept for 7 days in `~/.smarthome/camera/`. Keep the camera's own Ubuntu 16.04: a newer one risks Secure Boot
+problems and losing the camera drivers. hubcam is written for its Python 3.5.
+
+1. **Find its address:** the Orbi app's device list, or on the DeepLens itself `hostname -I`.
+2. **Turn on SSH** (once): connect a monitor (micro-HDMI) and a USB keyboard, log in as `aws_cam` with the password
+   set when the device was first set up, and run `sudo systemctl enable --now ssh`.
+3. **Install hubcam** from the hub's Mac, in this folder: `scripts/install-deeplens.sh aws_cam@10.0.0.x`.
+   It copies the program, sets it up as a service that starts at boot, and prints a token.
+4. **Settings → Camera:** enter the address and the token.
+
+The hub connects to the camera, never the other way round, and the camera answers only requests that carry the
+token. It listens on port 8085 on the home network. If you move it to the Orbi's IoT network, check that the hub's
+Mac can still reach it there.
+
+Tuning (in `~/hubcam/config.json` on the camera, then `sudo systemctl restart hubcam`): `changed_fraction` (share
+of the picture that must change, default 0.02), `pixel_delta` (how much a spot must change, default 25), and
+`min_gap_s` (seconds between events, default 10).
+
 ## Reviewing the stored data (Admin → Data)
 
 Every table the hub keeps on the Mac, which is exactly what each backup contains, with row counts and date ranges.

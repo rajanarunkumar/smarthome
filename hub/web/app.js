@@ -937,6 +937,7 @@ function renderSettings() {
       `<button class="pill" id="rainbird-test">Test</button>`)}
     ${chatSettingsCard()}
     ${localAiCard()}
+    ${cameraCard()}
     <div class="section-title"><span>Photo analysis (optional)</span></div>
     <div class="card">${state.status?.claude?.connected ? `
       <div class="row"><div class="main"><span class="name">Claude is on</span>
