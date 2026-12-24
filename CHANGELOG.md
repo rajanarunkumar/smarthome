@@ -1,0 +1,70 @@
+# Changelog
+
+Each merge into `main` is a release with a tag (`v0.1.0`, `v0.2.0`, …) and a GitHub Release built from its
+section below. To move the hub to a release on the Mac: `git checkout v0.2.0` (or back to `main` for the latest),
+then `.venv/bin/pip install -r requirements.txt` and restart the hub (Admin → Restart).
+
+When opening a pull request to `main`, add a new section at the top. The version in its heading becomes the tag.
+
+## v0.2.0 — Local AI, DeepLens camera, Home Assistant groundwork
+
+### Highlights
+- **Local AI on your own Macs.** Settings → Local AI adds Macs running Ollama, each with a role: *Quick* (answers
+  Ask Home) or *Background* (takes queued work). Ask Home uses the local model for everyday commands by default,
+  and moves to the next Mac with the same model if one doesn't answer.
+- **AI job queue** (Admin → AI jobs) with three priorities: *now*, *soon* and *when idle*. Idle-time work waits
+  until nothing more urgent is running, the hub isn't collecting history, and, on the quick Mac, nobody is using
+  the app. One job per Mac; work from a Mac that drops off moves to another.
+- **DeepLens as a motion camera.** `deeplens/hubcam.py` runs on the camera and spots motion there. The hub keeps
+  each snapshot for 7 days and asks the local AI whether it shows a person, vehicle, animal or package.
+  Settings → Camera shows the live picture and the events.
+- **Admin → Data:** every stored table as a grid (sort, filter, group with sums and averages, hide columns, CSV
+  export), and a check that tonight's backup is complete and opens with this Mac's key.
+
+### Added
+- Find Macs running Ollama on the tailnet and, optionally, the home network.
+- Install Ollama on the hub's Mac from Settings (signature- and notarisation-checked) and download models onto
+  any Mac with progress.
+- Home Assistant connection and the "Move to Home Assistant" checklist for moving each brand's control to HA.
+- Nest: live thermostat events through Google Pub/Sub.
+- `scripts/install-deeplens.sh` to install the camera program as a service on the DeepLens.
+
+### Changed
+- After the hub was off, history collection catches up from where the stored water and electricity data stops
+  (up to 90 days), not a fixed 4 weeks.
+- A missed nightly backup runs as soon as the hub is back, rather than waiting for 3:30 AM; Admin warns when there
+  has been no good backup for more than a day.
+
+### Fixed
+- Intel Macs: `webauthn`, `cbor2` and `cryptography` are held at versions with Intel builds, so installing no
+  longer needs a Rust compiler. Apple-silicon Macs still get the newest versions. Same code, same branch.
+- Google sign-in works on python.org's macOS Python without running "Install Certificates" (uses certifi).
+
+### Upgrade notes
+- `pip install -r requirements.txt` adds `certifi`.
+- Nothing changes for existing data; new tables are created on start.
+
+## v0.1.0 — The hub (first merge to main, 26 Nov 2026)
+
+### Highlights
+- **One app for the whole home**, served by a hub on the Mac and reached over Tailscale, with Google sign-in and
+  Face ID passkeys.
+- **Ask Home:** a chat that controls the home and tidies names and schedules, on Gemini (free tier), Claude or
+  OpenAI, with models chosen per task.
+- **Insights:** watering (weather, smart programs, zone photos, flow tests), electricity (15-minute meter data,
+  per-device watts, always-on load, time-of-use and bill reconciliation), heating and cooling run time and cost,
+  and pool pump health.
+
+### Added
+- Devices: Kasa, Hue, Sonos, LG webOS TV and ThinQ laundry, Govee, Dyson, Ecovacs, Pentair Home, Schlage Encode
+  (with unlock safety rules), Rain Bird (with schedule editing), Ring, Nest, Lennox iComfort, Smart Life blinds.
+- Utilities: TXU through Smart Meter Texas, McKinney water through My Water Advisor, TXU bills.
+- Hub-run schedules and scenes.
+- Encrypted nightly backups to your own S3 bucket.
+- Admin: telemetry, log tail, update with branch switching, restart, CPU profiler, MCP clients.
+- MCP server at `/mcp` and a Claude Desktop extension.
+- Runs as a launchd login service (`scripts/install-service.sh`); iPhone app sign-in handoff.
+
+### Changed
+- Work follows use: when nobody is using the app, the hub does only what insights need.
+- Numbers shown in natural units everywhere.

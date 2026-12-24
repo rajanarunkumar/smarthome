@@ -1,0 +1,40 @@
+# Every merge into main becomes a release: the top "## vX.Y.Z" section of CHANGELOG.md names the tag, and its text
+# becomes the GitHub Release notes. A merge without a new section is left untagged.
+name: Tag and release merges to main
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Read the newest version and its notes from CHANGELOG.md
+        id: notes
+        run: |
+          version=$(grep -m1 -oE '^## v[0-9]+\.[0-9]+\.[0-9]+' CHANGELOG.md | cut -c4- || true)
+          if [ -z "$version" ]; then echo "No version heading in CHANGELOG.md"; exit 0; fi
+          if git rev-parse -q --verify "refs/tags/$version" >/dev/null; then echo "$version is already tagged"; exit 0; fi
+          title=$(grep -m1 -E "^## $version" CHANGELOG.md | sed -E 's/^## //')
+          awk -v v="## $version" 'index($0, v) == 1 {on=1; next} /^## v[0-9]/ {if (on) exit} on' CHANGELOG.md > notes.md
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "title=$title" >> "$GITHUB_OUTPUT"
+      - name: Tag the merge and publish the release
+        if: steps.notes.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.notes.outputs.version }}
+          TITLE: ${{ steps.notes.outputs.title }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$VERSION" -F notes.md "$GITHUB_SHA"
+          git push origin "$VERSION"
+          gh release create "$VERSION" --title "$TITLE" --notes-file notes.md --verify-tag
