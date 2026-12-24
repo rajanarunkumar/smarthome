@@ -203,6 +203,59 @@ class Machines:
             out.append((rank, self.inflight.get(m["id"], 0), st.get("ms") or 999, m))
         return [m for *_, m in sorted(out, key=lambda x: x[:3])]
 
+    # ---- finding Ollama on the tailnet and the home network ----
+    async def discover(self, lan: bool = False, runner: Callable[[], Awaitable[dict | None]] | None = None) -> dict:
+        """Look for Ollama (port 11434) on this Mac, every online machine in the tailnet, and optionally every address
+        on this Mac's home network (/24). Read-only: one GET /api/tags per address."""
+        targets: dict[str, dict] = {"127.0.0.1": {"name": "This Mac (the hub)", "source": "this Mac", "os": None}}
+        notes = []
+        status = await (runner or tailscale_status)()
+        if status is None:
+            notes.append("Tailscale isn't installed or isn't running on the hub's Mac, so only this Mac"
+                         + (" and the home network were" if lan else " was") + " searched.")
+        else:
+            for peer in [*(status.get("Peer") or {}).values()]:
+                ip = next((i for i in peer.get("TailscaleIPs") or [] if "." in i), None)
+                if ip and peer.get("Online", True):
+                    targets[ip] = {"name": peer.get("HostName") or (peer.get("DNSName") or ip).split(".")[0],
+                                   "source": "Tailscale", "os": peer.get("OS")}
+            me = status.get("Self") or {}
+            for ip in me.get("TailscaleIPs") or []:
+                if "." in ip:
+                    targets.pop(ip, None)            # this Mac is already 127.0.0.1
+        if lan:
+            net = home_network()
+            if net:
+                for i in range(1, 255):
+                    targets.setdefault(f"{net}.{i}", {"name": f"{net}.{i}", "source": "home network", "os": None})
+            else:
+                notes.append("Couldn't tell which home network the hub's Mac is on.")
+        added = {m["url"] for m in self.all()}
+        sem = asyncio.Semaphore(64)
+
+        async def probe(ip: str, info: dict) -> dict | None:
+            url = f"http://{ip}:11434"
+            async with sem:
+                try:
+                    tags = await self._fetch(url + "/api/tags", 2 if info["source"] == "home network" else 4)
+                except Exception:  # noqa: BLE001 - nothing there, or not Ollama
+                    return None
+            if not isinstance(tags, dict) or "models" not in tags:
+                return None
+            models = sorted(x.get("name") or x.get("model") for x in tags.get("models") or [] if x.get("name") or x.get("model"))
+            return {**info, "address": url, "models": models, "added": url in added,
+                    "suggested_role": "quick" if ip == "127.0.0.1" else "background"}
+
+        t0 = time.monotonic()
+        found = [r for r in await asyncio.gather(*(probe(ip, info) for ip, info in targets.items())) if r]
+        tailnet_names = {r["name"] for r in found if r["source"] == "Tailscale"}
+        searched_tailnet = sum(1 for t in targets.values() if t["source"] == "Tailscale")
+        if status is not None and searched_tailnet and not tailnet_names:
+            notes.append("No Mac in the tailnet answered on port 11434. On the other Mac, set OLLAMA_HOST to its "
+                         "Tailscale address (see below) and restart Ollama.")
+        return {"found": found, "searched": len(targets), "tailnet_machines": searched_tailnet,
+                "seconds": round(time.monotonic() - t0, 1), "notes": notes}
+
     def client(self, m: dict) -> Any:
         """An OpenAI-compatible client for this machine's Ollama (Ollama serves the same chat API at /v1)."""
         import openai
@@ -211,6 +264,44 @@ class Machines:
     async def close(self) -> None:
         if self._session is not None:
             await self._session.close()
+
+
+TAILSCALE_PATHS = ("tailscale", "/Applications/Tailscale.app/Contents/MacOS/Tailscale", "/usr/local/bin/tailscale",
+                   "/opt/homebrew/bin/tailscale")
+
+
+async def tailscale_status() -> dict | None:
+    """`tailscale status --json` on the hub's Mac: the tailnet's machines and their addresses. None if unavailable."""
+    import shutil
+    for exe in TAILSCALE_PATHS:
+        path = shutil.which(exe) or (exe if exe.startswith("/") and Path(exe).exists() else None)
+        if not path:
+            continue
+        try:
+            proc = await asyncio.create_subprocess_exec(path, "status", "--json", stdout=asyncio.subprocess.PIPE,
+                                                        stderr=asyncio.subprocess.DEVNULL)
+            out, _ = await asyncio.wait_for(proc.communicate(), 10)
+            if proc.returncode == 0:
+                return json.loads(out)
+        except (OSError, ValueError, asyncio.TimeoutError):
+            continue
+    return None
+
+
+def home_network() -> str | None:
+    """The first three parts of this Mac's private IPv4 address (e.g. "10.0.0"), from the route it would use to reach
+    the internet. Nothing is sent."""
+    import ipaddress
+    import socket
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("192.0.2.1", 9))         # TEST-NET address; UDP connect sends nothing
+            ip = sock.getsockname()[0]
+    except OSError:
+        return None
+    addr = ipaddress.ip_address(ip)
+    home = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+    return ip.rsplit(".", 1)[0] if any(addr in n for n in home) else None
 
 
 # ---------------------------------------------------------------------------------------------- the job queue

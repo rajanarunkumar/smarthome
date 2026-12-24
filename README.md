@@ -206,6 +206,10 @@ Setup on each Mac:
    `launchctl setenv OLLAMA_HOST 100.x.y.z:11434` (that Mac's Tailscale IP), restart Ollama, then add
    `100.x.y.z:11434` in the hub.
 
+**Find** (Settings → Local AI) looks for Ollama on the hub's Mac and every online machine in your tailnet (from
+`tailscale status` on the hub's Mac), and, if you tick *Home network too*, every address on your home network. Each
+one found is listed with its models, ready to add. It only asks each address for its model list.
+
 **Admin → AI jobs** shows the queue. Priorities:
 
 - **Now:** run first, on any machine that has the model.

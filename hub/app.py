@@ -1481,6 +1481,13 @@ async def ai_machines(request: Request, fresh: bool = False):
     return {"machines": machines, "roles": ["quick", "background", "both"]}
 
 
+@app.post("/api/ai/machines/discover")
+async def ai_machines_discover(request: Request, lan: bool = False):
+    """Look for Ollama on this Mac, the tailnet and (with lan=1) the home network."""
+    _email(request)
+    return await hub_of(request).machines.discover(lan=lan)
+
+
 @app.post("/api/ai/machines")
 async def ai_machine_add(request: Request, body: MachineIn):
     _email(request)                      # the hub will make requests to this address: a signed-in person only

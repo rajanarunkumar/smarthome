@@ -23,6 +23,11 @@ async function loadLocalAi(fresh = false) {
         </div><button class="pill danger small" data-machine-remove="${esc(m.id)}">Remove</button></div>`).join("") || `
       <div class="row"><span class="sub wrap">Run models on your own Macs with Ollama: free, and photos and questions stay in the house.
         Install Ollama, download a model (for example <span class="mono">ollama pull gemma4:12b</span>), then add the Mac here.</span></div>`}
+    <div class="row"><span class="main"><span class="name small">Find Macs running Ollama</span>
+        <span class="sub wrap">Checks this Mac and every machine in your tailnet. Tick the box to also check every address on your home network (takes a few seconds).</span></span>
+      <label class="inline" style="white-space:nowrap"><input type="checkbox" id="lai-lan"> <span class="sub">Home network too</span></label>
+      <button class="pill primary" id="lai-find">Find</button></div>
+    <div id="lai-found"></div>
     <div class="row key-row"><input id="lai-name" placeholder="Name (e.g. MacBook Pro)" autocomplete="off">
       <input id="lai-url" placeholder="Address, e.g. 127.0.0.1:11434" autocomplete="off" spellcheck="false">
       <select id="lai-role">${Object.entries(ROLE_LABELS).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join("")}</select>
@@ -44,6 +49,7 @@ async function loadLocalAi(fresh = false) {
     loadLocalAi();
   }));
   $("#lai-check", box).addEventListener("click", () => loadLocalAi(true));
+  $("#lai-find", box).addEventListener("click", findMachines);
   $("#lai-add", box).addEventListener("click", async (e) => {
     e.target.disabled = true; e.target.textContent = "Checking…";
     try {
@@ -52,6 +58,35 @@ async function loadLocalAi(fresh = false) {
       toast("Added"); refreshChatChoices();
     } catch (err) { toast(err.message); e.target.disabled = false; e.target.textContent = "Add"; }
   });
+}
+
+async function findMachines(e) {
+  const out = $("#lai-found");
+  const lan = $("#lai-lan").checked;
+  e.target.disabled = true; e.target.textContent = "Searching…";
+  try {
+    const r = await api("POST", `/api/ai/machines/discover${lan ? "?lan=1" : ""}`, undefined, { timeout: 60000 });
+    out.innerHTML = `
+      ${r.found.map((f, i) => `
+        <div class="row rec"><span class="status status-good">●</span>
+          <div class="main"><span class="name">${esc(f.name)} <span class="sub">${esc(f.source)}${f.os ? ` · ${esc(f.os)}` : ""}</span></span>
+            <span class="sub mono">${esc(f.address)}</span>
+            <span class="sub wrap">${f.models.length ? esc(f.models.join(", ")) : "Ollama is running but no model is downloaded yet (ollama pull gemma4:26b)"}</span></div>
+          ${f.added ? `<span class="sub">Added</span>` : `
+          <select data-found-role="${i}">${Object.entries(ROLE_LABELS).map(([k, v]) => `<option value="${k}" ${k === f.suggested_role ? "selected" : ""}>${esc(v)}</option>`).join("")}</select>
+          <button class="pill small primary" data-found-add="${i}" ${f.models.length ? "" : "disabled"}>Add</button>`}</div>`).join("")}
+      <div class="row"><span class="sub wrap">Searched ${r.searched} address${r.searched === 1 ? "" : "es"} (${r.tailnet_machines} in the tailnet) in ${r.seconds} s.
+        ${r.found.length ? "" : "No Ollama found."} ${r.notes.map(esc).join(" ")}</span></div>`;
+    out.querySelectorAll("[data-found-add]").forEach((b) => b.addEventListener("click", async () => {
+      const f = r.found[Number(b.dataset.foundAdd)];
+      b.disabled = true;
+      try {
+        await api("POST", "/api/ai/machines", { name: f.name, url: f.address, role: out.querySelector(`[data-found-role="${b.dataset.foundAdd}"]`).value });
+        toast(`Added ${f.name}`); refreshChatChoices();
+      } catch (err) { toast(err.message); b.disabled = false; }
+    }));
+  } catch (err) { out.innerHTML = `<div class="row"><span class="sub wrap">${esc(err.message)}</span></div>`; }
+  e.target.disabled = false; e.target.textContent = "Find again";
 }
 
 // A new machine or model changes the Ask Home model lists: reload them and redraw Settings.

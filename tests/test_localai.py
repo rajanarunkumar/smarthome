@@ -212,3 +212,45 @@ def test_ask_home_uses_the_local_model_first_and_falls_over_to_the_next_mac(tmp_
         assert jobs["status"] == "queued" and client.get("/api/ai/jobs").json()["counts"]["queued"] == 1
         listing = client.get("/api/ai/machines").json()["machines"]
         assert {m["name"] for m in listing} == {"M1", "Intel"}
+
+
+def test_find_looks_on_this_mac_and_the_tailnet_and_optionally_the_home_network(monkeypatch):
+    import hub.localai as la
+
+    async def go():
+        secrets = FakeSecrets()
+        asked = []
+        found_at = {"http://127.0.0.1:11434": ["gemma4:12b"], "http://100.64.0.2:11434": ["gemma4:26b"],
+                    "http://10.0.0.57:11434": ["gemma4:e4b"]}
+
+        async def fetch(url, timeout):
+            asked.append(url)
+            base = url.rsplit("/api/", 1)[0]
+            if base not in found_at:
+                raise ConnectionRefusedError()
+            return {"models": [{"name": m} for m in found_at[base]]}
+        machines = Machines(secrets, fetch=fetch)
+        await machines.save("MacBook Pro", "127.0.0.1", "quick")
+
+        async def ts():
+            return {"Self": {"TailscaleIPs": ["100.64.0.1", "fd7a::1"]},
+                    "Peer": {"a": {"HostName": "Intel-iMac", "TailscaleIPs": ["100.64.0.2"], "OS": "macOS", "Online": True},
+                             "b": {"HostName": "iPhone", "TailscaleIPs": ["100.64.0.3"], "OS": "iOS", "Online": True},
+                             "c": {"HostName": "old-laptop", "TailscaleIPs": ["100.64.0.4"], "Online": False}}}
+        r = await machines.discover(runner=ts)
+        by = {f["address"]: f for f in r["found"]}
+        assert set(by) == {"http://127.0.0.1:11434", "http://100.64.0.2:11434"}
+        assert by["http://100.64.0.2:11434"]["name"] == "Intel-iMac" and by["http://100.64.0.2:11434"]["suggested_role"] == "background"
+        assert by["http://127.0.0.1:11434"]["added"] and not by["http://100.64.0.2:11434"]["added"]
+        assert "http://100.64.0.4:11434/api/tags" not in asked and "http://100.64.0.1:11434/api/tags" not in asked  # offline peer; itself
+        assert r["tailnet_machines"] == 2 and not r["notes"]
+
+        monkeypatch.setattr(la, "home_network", lambda: "10.0.0")
+        asked.clear()
+
+        async def no_ts():
+            return None
+        r = await machines.discover(lan=True, runner=no_ts)
+        assert {f["address"] for f in r["found"]} == {"http://127.0.0.1:11434", "http://10.0.0.57:11434"}
+        assert len(asked) == 255 and "Tailscale isn't installed" in r["notes"][0]
+    asyncio.run(go())
