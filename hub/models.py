@@ -78,6 +78,7 @@ class StateIn(BaseModel):
     eco: bool | None = None
     fan_minutes: int | None = Field(None, ge=0, le=720)    # thermostats: run the fan; 0 stops the timer
     position: int | None = Field(None, ge=0, le=100)       # blinds: 0 closed, 100 open
+    favorite: str | None = Field(None, min_length=1, max_length=200)  # speakers: play a Sonos favorite
 
 
 class DevicePatch(BaseModel):
@@ -88,6 +89,7 @@ class DevicePatch(BaseModel):
 class Action(BaseModel):
     on: bool
     brightness: int | None = Field(None, ge=1, le=100)
+    volume: int | None = Field(None, ge=1, le=100)     # speakers: alarm / start volume
 
 
 class Trigger(BaseModel):

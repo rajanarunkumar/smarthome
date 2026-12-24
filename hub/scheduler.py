@@ -64,7 +64,8 @@ class HubScheduler(Adapter):
             self.db.execute("UPDATE hub_schedules SET last_run = ? WHERE id = ?", (stamp, row["id"]))
             self.db.commit()
             action = Action(**json.loads(row["action"]))
-            state = StateIn(on=action.on, brightness=action.brightness if action.on else None)
+            state = StateIn(on=action.on, brightness=action.brightness if action.on else None,
+                            volume=action.volume if action.on else None)
             for device_id in json.loads(row["device_ids"]):
                 try:
                     await self.apply(device_id, state)

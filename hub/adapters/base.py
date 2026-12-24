@@ -40,6 +40,10 @@ class Adapter:
     async def schedules(self) -> list[Schedule]:
         return []
 
+    def native_schedule(self, spec: ScheduleIn) -> bool:
+        """Whether this brand can store this schedule itself (for devices with the "schedule" capability)."""
+        return True
+
     async def create_schedule(self, spec: ScheduleIn, device_ids: list[str]) -> list[Schedule]:
         raise HubError(400, f"{self.label} devices don't support schedules yet")
 

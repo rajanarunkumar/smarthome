@@ -102,7 +102,7 @@ class Hub:
         self.auth = Auth(self.secrets, self.store.db)
         self.kasa = KasaAdapter()
         self.hue = HueAdapter(self.secrets)
-        self.sonos = SonosAdapter()
+        self.sonos = SonosAdapter(self.secrets)
         self.govee = GoveeAdapter(self.secrets)
         self.lgtv = LgTvAdapter(self.secrets)
         self.thinq = ThinQAdapter(self.secrets)
@@ -618,7 +618,7 @@ class Hub:
                 raise HubError(404, f"Unknown device {device_id}")
             if device.kind == "lock":
                 raise HubError(400, "Locks can't be scheduled.")
-            native = "schedule" in device.capabilities
+            native = "schedule" in device.capabilities and self.adapter_for(device_id).native_schedule(spec)
             by_adapter.setdefault(self.adapter_for(device_id) if native else self.scheduler, []).append(device_id)
         created: list[Schedule] = []
         for adapter, ids in by_adapter.items():
@@ -963,10 +963,11 @@ async def delete_room(request: Request, room_id: int):
 @app.post("/api/rooms/{room_id}/state")
 async def set_room_state(request: Request, room_id: int, state: StateIn):
     hub = hub_of(request)
-    # Locks and blinds are never part of "All on / All off" (turning the lights off shouldn't close the blinds).
-    blinds = {d.id for d in hub.last_devices.values() if d.kind == "blind"}
+    # Locks and blinds are never part of "All on / All off" (turning the lights off shouldn't close the blinds),
+    # and "All on" doesn't start the music.
+    skip = {d.id for d in hub.last_devices.values() if d.kind == "blind" or (state.on and d.kind == "speaker")}
     targets = [d for d, r in hub.store.room_map().items()
-               if r == room_id and not d.startswith("schlage:") and d not in blinds]
+               if r == room_id and not d.startswith("schlage:") and d not in skip]
     results = await asyncio.gather(
         *(hub.set_state(d, state) for d in targets), return_exceptions=True
     )
@@ -1005,6 +1006,13 @@ async def create_schedule(request: Request, spec: ScheduleIn):
 
 class EnabledIn(BaseModel):
     enabled: bool
+
+
+@app.get("/api/devices/{device_id}/favorites")
+async def device_favorites(request: Request, device_id: str):
+    """Sonos favorites a speaker can play (empty for other devices)."""
+    adapter = hub_of(request).adapter_for(device_id)
+    return await adapter.favorites(device_id) if hasattr(adapter, "favorites") else []
 
 
 @app.patch("/api/schedules/{schedule_id}")

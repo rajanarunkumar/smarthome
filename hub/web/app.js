@@ -440,6 +440,8 @@ function openDevice(id) {
       <input type="range" id="f-vol" min="0" max="100" value="${d.volume}"></label>` : ""}
     ${caps.has("mute") && d.muted != null ? `<label class="field inline"><span>Mute</span>
       <span class="switch"><input type="checkbox" id="f-mute" ${d.muted ? "checked" : ""}><span></span></span></label>` : ""}
+    ${caps.has("favorites") && d.online ? `<label class="field"><span>Play a Sonos favorite</span>
+      <select id="f-fav"><option value="">Loading…</option></select></label>` : ""}
     ${caps.has("source") && d.sources.length ? `<label class="field"><span>Input or app</span><select id="f-src">
       ${d.source ? "" : `<option value="">Choose…</option>`}${d.sources.map((x) => `<option value="${esc(x.id)}" ${x.id === d.source ? "selected" : ""}>${esc(x.label)}</option>`).join("")}</select></label>` : ""}
     ${caps.has("zones") ? `<div class="field"><span>${esc(d.media || "")}</span>
@@ -526,6 +528,18 @@ function openDevice(id) {
     send({ volume: Number(e.target.value) });
   });
   $("#f-mute", sheet)?.addEventListener("change", (e) => send({ muted: e.target.checked }));
+  const fav = $("#f-fav", sheet);
+  if (fav) {
+    api("GET", `/api/devices/${encodeURIComponent(id)}/favorites`).then((list) => {
+      fav.innerHTML = `<option value="">${list.length ? "Choose…" : "No favorites in the Sonos app"}</option>` +
+        list.map((f) => `<option>${esc(f)}</option>`).join("");
+    }).catch(() => { fav.innerHTML = `<option value="">Couldn't load favorites</option>`; });
+    fav.addEventListener("change", async () => {
+      if (!fav.value) return;
+      try { await api("POST", `/api/devices/${encodeURIComponent(id)}/state`, { favorite: fav.value }); toast(`Playing ${fav.value}`); }
+      catch (err) { toast(err.message); }
+    });
+  }
   $("#f-pos", sheet)?.addEventListener("input", (e) => { $("#f-pos-v", sheet).textContent = `${e.target.value}% open`; });
   $("#f-pos", sheet)?.addEventListener("change", (e) => send({ position: Number(e.target.value) }));
   $("#f-rev", sheet)?.addEventListener("change", async (e) => {
@@ -682,6 +696,7 @@ function fmtDays(days) {
 }
 function fmtAction(a) {
   if (!a) return "";
+  if (a.on && a.volume && !a.brightness) return `Play at volume ${a.volume}`;
   return a.on ? (a.brightness ? `On at ${a.brightness}%` : "Turn on") : "Turn off";
 }
 
@@ -735,14 +750,14 @@ function openNewSchedule() {
       <label class="chip"><input type="checkbox" name="s-dev" value="${esc(d.id)}"><span>${esc(d.name)}</span></label>`).join("")}</div></div>
     <div class="field"><span>Action</span><div class="inline">
       <select id="s-on"><option value="1">Turn on</option><option value="0">Turn off</option></select>
-      <input type="number" id="s-bri" min="1" max="100" placeholder="Brightness % (optional)"></div></div>
+      <input type="number" id="s-bri" min="1" max="100" placeholder="Brightness or volume % (optional)"></div></div>
     <div class="field"><span>When</span><div class="inline">
       <select id="s-type"><option value="time">At a time</option><option value="sunset">Sunset</option><option value="sunrise">Sunrise</option></select>
       <input type="time" id="s-time" value="07:00">
       <input type="number" id="s-offset" value="0" min="-180" max="180" title="Minutes after (negative for before)" hidden></div></div>
     <div class="field"><span>Days</span><div class="chips">${DAYS.map((d) => `
       <label class="chip"><input type="checkbox" name="s-day" value="${d}" checked><span>${DAY_LABEL[d]}</span></label>`).join("")}</div></div>
-    <p class="note">Kasa plugs support times, sunrise and sunset. The Hue Bridge supports set times. Other devices (pool pump, Govee, Dyson, Sonos…) use set times and run in the hub, so the Mac must be awake. Locks can't be scheduled.</p>
+    <p class="note">Kasa plugs support times, sunrise and sunset. The Hue Bridge supports set times. Sonos speakers get an alarm on the speaker for "Turn on" at a set time (plays the Sonos chime for an hour). Other devices (pool pump, Govee, Dyson, Sonos…) use set times and run in the hub, so the Mac must be awake. Locks can't be scheduled.</p>
     <button class="pill primary" id="s-save">Save schedule</button>`);
 
   const type = $("#s-type", sheet);
@@ -754,10 +769,12 @@ function openNewSchedule() {
     const checked = (name) => [...sheet.querySelectorAll(`input[name=${name}]:checked`)].map((i) => i.value);
     const on = $("#s-on", sheet).value === "1";
     const bri = Number($("#s-bri", sheet).value) || null;
+    const picked = checked("s-dev").map((id) => state.devices.find((d) => d.id === id)).filter(Boolean);
     const body = {
       name: $("#s-name", sheet).value.trim() || "Schedule",
       device_ids: checked("s-dev"),
-      action: { on, brightness: on ? bri : null },
+      action: { on, brightness: on && picked.some((d) => d.kind !== "speaker") ? bri : null,
+                volume: on && picked.some((d) => d.kind === "speaker") ? bri : null },
       trigger: type.value === "time"
         ? { type: "time", time: $("#s-time", sheet).value }
         : { type: type.value, offset_min: Number($("#s-offset", sheet).value) || 0 },

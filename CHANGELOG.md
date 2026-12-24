@@ -6,6 +6,18 @@ then `.venv/bin/pip install -r requirements.txt` and restart the hub (Admin → 
 
 When opening a pull request to `main`, add a new section at the top. The version in its heading becomes the tag.
 
+## v0.3.0 — Sonos alarms and favorites
+
+### Added
+- **Sonos alarms on the speakers.** A schedule that turns a Sonos speaker on at a set time is saved as a Sonos
+  alarm (Sonos chime, plays for an hour, at the volume you set), so it runs even when the Mac is off. Alarms made in
+  the Sonos app show up in Schedules and can be switched on or off or deleted. Turn-off and sunrise/sunset speaker
+  schedules still run in the hub.
+- **Play a Sonos favorite** from the speaker's panel.
+
+### Changed
+- A room's *All on* no longer starts the speakers playing; *All off* still pauses them.
+
 ## v0.2.0 — Local AI, DeepLens camera, Home Assistant groundwork
 
 ### Highlights

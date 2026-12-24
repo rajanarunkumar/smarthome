@@ -27,7 +27,7 @@ Decisions so far:
 |---|---|---|
 | Hue | ✅ Bridge schedules (hub-created); Hue app automations listed and can be switched on/off | Hue Bridge |
 | Kasa | ✅ Rules on the plug (verified on the HS103 and KP405) | The plug |
-| Sonos | ✅ Alarms (planned) | The speaker |
+| Sonos | ✅ Alarms for "Turn on" at a set time (Sonos chime, one hour); other speaker schedules run in the hub | The speaker |
 | Smart Life (Tuya) | ⚠️ Cloud timers, needs a free Tuya developer project | Tuya cloud |
 | Lennox E30 | ⚠️ Can switch between the thermostat's schedules | Thermostat |
 | Govee | ❌ Not in the public API; investigating the app's private API | Hub |
@@ -47,7 +47,7 @@ Decisions so far:
 | **LG** (ThinQ appliances, webOS TV) | `aiowebostv` for the TV (accept a prompt on the TV); ThinQ personal access token for appliances | TV ✅ / appliances ☁️ | Some newer ThinQ | Planned. |
 | **Sony** (Bravia TV) | Bravia IP control with a pre-shared key set on the TV | ✅ | – | Planned. Not seen in the scan; it was probably off. |
 | **Lennox** iComfort E30 thermostat | HomeKit (unpaired; code in the thermostat's settings) | ✅ | – | Planned. |
-| **Sonos** (Beam, Amp) | `soco`, local | ✅ | – | Planned. |
+| **Sonos** (Beam, Amp) | `soco`, local | ✅ | – | **Built.** Play/pause, volume, mute, Sonos favorites, alarms on the speaker. |
 | **Ring** (doorbells) | Unofficial `ring_doorbell` library (Ring login + 2FA once, refresh token kept on the hub) for events, snapshots, lights, siren, alarm modes | ☁️ | – | Planned. **Stays linked to Alexa** through the Ring skill for announcements and live view. |
 | **Nest** (thermostat, cams, doorbell, Protect) | Thermostat: Matter, shared from Google Home. Cams and doorbell: Google Device Access ($5 one-time). Protect: no API | ✅ / ☁️ | Thermostat | Planned. |
 | **Amazon Echo** | Voice front end. Hub reaches Alexa through its own private skill | ☁️ | Matter controller; two Echos are Thread border routers | Leviton Matter devices are paired here today. |
@@ -82,7 +82,7 @@ Scanned from a Mac on the home Wi-Fi on 2026-11-21 (two passes plus the ARP tabl
 |---|---|---|
 | Kasa | On/off, brightness, rename, schedules on the plug | None: found automatically |
 | Hue | On/off, brightness, color, white, rename, scenes, schedules on the bridge | Settings → Pair (press the bridge button first) |
-| Sonos | Play/pause, next/previous, volume, mute, rename. The switch on the Rooms tab means play/pause. Grouped speakers play and pause together. | None: found automatically |
+| Sonos | Play/pause, next/previous, volume, mute, rename, play a Sonos favorite. The switch on the Rooms tab means play/pause; a room's "All on" doesn't start the music. Grouped speakers play and pause together. Alarms set in the Sonos app appear in Schedules. | None: found automatically |
 | LG TV | On/off, volume, mute, input (HDMI…) or app, play/pause | Settings → LG TV → Connect, then **Accept** on the TV. For turning the TV *on*, enable **Turn on via Wi‑Fi** on the TV (Settings → General → Devices → TV Management / External Devices). Needs Python 3.12+. |
 | Govee | On/off, brightness, color, white | In the Govee app, turn on **LAN Control** for each light (device → settings). Not every model supports it. |
 | Govee account (optional) | Adds Govee lights without LAN Control, Govee plugs, and the device names from the Govee app. A light that answers on the LAN is still controlled locally. | In the Govee Home app: Profile → Settings → **Apply for API Key** (arrives by email). Paste it in hub **Settings → Govee account**. |
@@ -393,7 +393,7 @@ A controller without a Wi-Fi module (LNK or LNK2) or built-in Wi-Fi has no netwo
 
 ## Hub schedules
 
-Kasa and Hue schedules are saved on the plug or bridge and run even when the Mac is off. Every other device with an on/off (the Pentair pump, Govee, Dyson, Sonos, the LG TV, Ecovacs) can now be scheduled too, at set times. Those schedules run **in the hub**, so the Mac must be awake: System Settings → Energy → turn on "Prevent automatic sleeping when the display is off". The Schedules tab labels them **Hub (this Mac)**. Locks can't be scheduled.
+Kasa and Hue schedules are saved on the plug or bridge and run even when the Mac is off. A Sonos "Turn on" at a set time becomes an alarm on the speaker, which also runs with the Mac off. Every other device with an on/off (the Pentair pump, Govee, Dyson, Sonos turn-offs, the LG TV, Ecovacs) can now be scheduled too, at set times. Those schedules run **in the hub**, so the Mac must be awake: System Settings → Energy → turn on "Prevent automatic sleeping when the display is off". The Schedules tab labels them **Hub (this Mac)**. Locks can't be scheduled.
 
 ## Hooking up the accounts for water, electricity and sprinkler analytics
 
