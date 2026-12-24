@@ -505,3 +505,14 @@ details.card > summary { cursor: pointer; line-height: 1.5; }
 .data-grid .num { text-align: right; font-variant-numeric: tabular-nums; }
 .data-grid th.masked { cursor: default; color: var(--muted); }
 .data-grid tbody tr:hover { background: var(--bg); }
+/* Admin → Update: releases */
+details.release > summary { list-style: none; cursor: pointer; }
+details.release > summary::-webkit-details-marker { display: none; }
+details.release[open] > summary .name { font-weight: 650; }
+.release-notes { padding: 0 16px 8px; font-size: 14px; line-height: 1.45; }
+.release-notes h4 { margin: 12px 0 4px; font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+.release-notes ul { margin: 4px 0; padding-left: 18px; }
+.release-notes li { margin: 3px 0; }
+.release-notes code { font-size: 12.5px; background: var(--bg); padding: 1px 4px; border-radius: 4px; }
+details.release .inline { padding: 4px 16px 12px; }
+details.advanced > summary { cursor: pointer; }

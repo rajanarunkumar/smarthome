@@ -249,6 +249,18 @@ Tuning (in `~/hubcam/config.json` on the camera, then `sudo systemctl restart hu
 of the picture that must change, default 0.02), `pixel_delta` (how much a spot must change, default 25), and
 `min_gap_s` (seconds between events, default 10).
 
+## Releases and updating (Admin → Update)
+
+Every merge into `main` is a release, tagged `v0.1.0`, `v0.2.0`, … with notes from `CHANGELOG.md`, published by
+the *Tag and release merges to main* workflow. Admin → Update lists the releases with their notes, marks which one
+the Mac is running and which are newer, and installs any of them (newer or older) with a restart; packages are
+reinstalled when `requirements.txt` changed. The branch picker is still there for changes before a release.
+
+When opening a pull request to `main`, add a section at the top of `CHANGELOG.md`; its version becomes the tag.
+To tidy branches on GitHub: Actions → *Tag and release merges to main* → Run workflow, tick *clean up*. It deletes
+branches already merged into `main`; unmerged ones are kept unless you name them in *archive* (then kept as an
+`archive/<name>` tag and deleted).
+
 ## Reviewing the stored data (Admin → Data)
 
 Every table the hub keeps on the Mac, which is exactly what each backup contains, with row counts and date ranges.

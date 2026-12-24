@@ -2421,7 +2421,8 @@ async def pentair_disconnect(request: Request):
 # Admin: telemetry and manual refresh
 # Updating the hub: branch, pull, restart. A signed-in person only (not the scripts' API token).
 class UpdateIn(BaseModel):
-    branch: str = Field(min_length=1, max_length=120)
+    branch: str | None = Field(None, min_length=1, max_length=120)
+    tag: str | None = Field(None, pattern=r"^v\d+\.\d+\.\d+$")     # a release; takes precedence over branch
     restart: bool = True
 
 
@@ -2434,8 +2435,8 @@ async def admin_update_status(request: Request, fetch: bool = True):
 @app.post("/api/admin/update")
 async def admin_update(request: Request, body: UpdateIn):
     who = _email(request)
-    log.warning("%s started an update to %s", who, body.branch)
-    return hub_of(request).updater.start(body.branch, body.restart)
+    log.warning("%s started an update to %s", who, body.tag or body.branch)
+    return hub_of(request).updater.start(body.branch, body.restart, tag=body.tag)
 
 
 LOG_SECRETS = re.compile(r"(?i)((?:password|passwd|token|api[_-]?key|secret|authorization)[\"']?\s*[=:]\s*[\"']?(?:bearer\s+)?|bearer\s+)[^\s\"',&]+")

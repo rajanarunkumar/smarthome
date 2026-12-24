@@ -283,6 +283,46 @@ async function openUpdate() {
   drawUpdate(st);
 }
 
+// Release notes are small Markdown: headings, bullets, bold, italics and code.
+function mdNotes(text) {
+  const inline = (t) => esc(t).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/(^|[^*])\*([^*]+)\*/g, "$1<i>$2</i>").replace(/`([^`]+)`/g, "<code>$1</code>");
+  const out = [];
+  let list = false, item = null;
+  const flush = () => { if (item !== null) { out.push(`<li>${inline(item)}</li>`); item = null; } };
+  for (const raw of (text || "").split("\n")) {
+    const line = raw.trimEnd();
+    if (/^- /.test(line)) { if (!list) { out.push("<ul>"); list = true; } flush(); item = line.slice(2); continue; }
+    if (item !== null && /^\s+\S/.test(line)) { item += " " + line.trim(); continue; }
+    flush();
+    if (list) { out.push("</ul>"); list = false; }
+    const h = line.match(/^#{2,4}\s+(.*)/);
+    if (h) out.push(`<h4>${inline(h[1])}</h4>`);
+    else if (line.trim()) out.push(`<p>${inline(line)}</p>`);
+  }
+  flush();
+  if (list) out.push("</ul>");
+  return out.join("");
+}
+
+function releasesCard(st, running) {
+  const rels = st.releases || [];
+  if (!rels.length) return `<div class="card"><div class="row"><span class="sub wrap">No releases yet. Each merge into main becomes one (v0.1.0, v0.2.0, …) with notes.</span></div></div>`;
+  const newer = rels.filter((r) => r.newer);
+  return `
+    <div class="section-title"><span>Releases</span></div>
+    <div class="card">
+      <div class="row"><span class="sub wrap">${st.release ? `Running release <b>${esc(st.release)}</b>.` : `Running ${esc(st.branch)} at ${esc(st.commit)}${newer.length < rels.length ? ` (includes ${esc(rels.find((r) => !r.newer)?.tag || "")})` : ""}.`}
+        ${newer.length ? `${newer.length} newer release${newer.length === 1 ? "" : "s"}. Tap one to read its notes.` : "Nothing newer."}</span></div>
+      ${rels.map((r) => `
+        <details class="release" ${r === newer[newer.length - 1] || (r.running && !newer.length) ? "open" : ""}>
+          <summary class="row"><span class="main"><span class="name small">${esc(r.title)}</span><span class="sub">${esc(r.date)}</span></span>
+            <span class="sub-value">${r.running ? "running" : r.newer ? "<b>new</b>" : "older"}</span></summary>
+          <div class="release-notes">${mdNotes(r.notes)}</div>
+          ${r.running ? "" : `<div class="inline"><button class="pill ${r.newer ? "primary" : ""}" data-install="${esc(r.tag)}" ${running ? "disabled" : ""}>${r.newer ? "Install" : "Go back to"} ${esc(r.tag)} and restart</button></div>`}
+        </details>`).join("")}
+    </div>`;
+}
+
 function drawUpdate(st) {
   const body = $(".sheet-body", sheet);
   if (!body) return;
@@ -290,8 +330,10 @@ function drawUpdate(st) {
   const running = job && (job.state === "running" || job.state === "restarting");
   const opts = st.branches.map((b) => `<option value="${esc(b.name)}" ${b.name === st.branch ? "selected" : ""}>${esc(b.name)} · ${esc(b.updated)}</option>`).join("");
   body.innerHTML = `
+    ${releasesCard(st, running)}
+    <details class="advanced" ${st.detached ? "" : "open"}><summary class="section-title"><span>Branches (latest changes, before a release)</span></summary>
     <div class="card">
-      <div class="row"><div class="main"><span class="name small">Running ${esc(st.branch)} · ${esc(st.commit)}</span>
+      <div class="row"><div class="main"><span class="name small">Running ${esc(st.detached ? `release ${st.release || st.commit}` : st.branch)} · ${esc(st.commit)}</span>
         <span class="sub wrap">${esc(st.subject)} (${esc(st.when)})</span></div></div>
       <div class="row"><span class="sub wrap">${st.fetch_error ? `Couldn't check GitHub: ${esc(st.fetch_error)}`
         : st.behind ? `${st.behind} new change(s) on GitHub:` : "Up to date with GitHub."}${st.ahead ? ` This Mac has ${st.ahead} commit(s) GitHub doesn't.` : ""}</span></div>
@@ -304,6 +346,7 @@ function drawUpdate(st) {
       <button class="pill" id="upd-pull" ${running ? "disabled" : ""}>Pull only</button>
       <button class="pill danger" id="upd-restart" ${running ? "disabled" : ""}>Restart</button>
     </div>
+    </details>
     ${st.service ? "" : `<p class="note">The hub isn't running as the background service, so a restart replaces its process. Run scripts/install-service.sh once to make restarts and start-at-login automatic.</p>`}
     ${job ? `<div class="card update-log"><div class="row"><span class="name small">${{ running: "Updating…", restarting: "Restarting…", done: "Done", failed: "Didn't update" }[job.state] || job.state} · ${esc(job.branch)}</span></div>
       <pre>${esc(job.log.join("\n"))}</pre></div>` : ""}`;
@@ -313,6 +356,12 @@ function drawUpdate(st) {
     try { await api("POST", "/api/admin/update", { branch, restart }); pollUpdate(); }
     catch (err) { toast(err.message); }
   };
+  sheet.querySelectorAll("[data-install]").forEach((b) => b.addEventListener("click", async () => {
+    const tag = b.dataset.install;
+    if (!confirm(`Move the hub to ${tag} and restart? It's back in about 10 seconds.${(st.releases.find((r) => r.tag === tag) || {}).newer ? "" : " This goes back to an older release; newer data stays as it is."}`)) return;
+    try { await api("POST", "/api/admin/update", { tag, restart: true }); pollUpdate(); }
+    catch (err) { toast(err.message); }
+  }));
   $("#upd-go", sheet).addEventListener("click", () => start(true));
   $("#upd-pull", sheet).addEventListener("click", () => start(false));
   $("#upd-restart", sheet).addEventListener("click", async (e) => {

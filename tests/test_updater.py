@@ -219,3 +219,50 @@ def test_profiler_finds_the_busy_thread():
     names = {t["name"]: t for t in out["threads"]}
     assert names["spinner"]["busy_pct"] > 80 and "spin" in names["spinner"]["top"][0]["where"]
     assert "sleeper" not in names and out["cpu_pct"] > 50
+
+
+def release(work, version, title, notes, requirements=False):
+    """Commit a CHANGELOG section for `version`, push main, and tag it as the workflow does."""
+    old = (work / "CHANGELOG.md").read_text() if (work / "CHANGELOG.md").exists() else "# Changelog\n"
+    head, _, rest = old.partition("\n")
+    (work / "CHANGELOG.md").write_text(f"{head}\n\n## {version} — {title}\n\n{notes}\n{rest}")
+    (work / "app.txt").write_text(version + "\n")
+    if requirements:
+        (work / "requirements.txt").write_text(f"fastapi\npkg-{version}\n")
+    git(work, "add", ".")
+    git(work, "commit", "-qm", f"Release {version}")
+    git(work, "tag", "-a", version, "-m", f"{version} notes")
+    git(work, "push", "-q", "origin", "main", version)
+
+
+def test_releases_show_notes_and_which_is_running_and_install_one(repos):
+    from hub.updater import changelog_section
+    work, clone = repos
+    release(work, "v0.1.0", "The hub", "### Added\n- Rooms and devices")
+    git(clone, "pull", "-q")
+    release(work, "v0.2.0", "Local AI", "### Highlights\n- Ollama on your Macs", requirements=True)
+    u = FakePython(clone)
+    st = asyncio.run(u.status())
+    assert [r["tag"] for r in st["releases"]] == ["v0.2.0", "v0.1.0"]
+    newest, older = st["releases"]
+    assert newest["title"] == "v0.2.0 — Local AI" and "Ollama on your Macs" in newest["notes"] and "Rooms" not in newest["notes"]
+    assert newest["newer"] and not older["newer"]                  # on main at v0.1.0's commit: only v0.2.0 is new
+    assert st["release"] == "v0.1.0" and older["running"]
+
+    async def go(tag):
+        u.start(None, True, tag=tag)
+        await u._task
+        await asyncio.sleep(1.1)
+        return u.job
+    job = asyncio.run(go("v0.2.0"))
+    assert job["state"] == "restarting" and u.restarts == 1 and len(u.pip_calls) == 1      # new requirements installed
+    assert (clone / "app.txt").read_text() == "v0.2.0\n"
+    st = asyncio.run(u.status(fetch=False))
+    assert st["release"] == "v0.2.0" and st["detached"] and not any(r["newer"] for r in st["releases"])
+    # Back to an older release, and then back onto the branch.
+    job = asyncio.run(go("v0.1.0"))
+    assert (clone / "app.txt").read_text() == "v0.1.0\n" and u.restarts == 2
+    assert run_update(u, "main")["state"] in ("restarting", "done") and (clone / "app.txt").read_text() == "v0.2.0\n"
+    with pytest.raises(Exception):
+        u.start(None, True, tag="main; rm -rf /")
+    assert changelog_section("## v1.0.0 — X\n\nnotes\n## v0.9.0\nold", "v1.0.0") == ("v1.0.0 — X", "notes")

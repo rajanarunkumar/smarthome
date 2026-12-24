@@ -28,6 +28,9 @@ When opening a pull request to `main`, add a new section at the top. The version
 - Home Assistant connection and the "Move to Home Assistant" checklist for moving each brand's control to HA.
 - Nest: live thermostat events through Google Pub/Sub.
 - `scripts/install-deeplens.sh` to install the camera program as a service on the DeepLens.
+- **Admin → Update shows releases:** each version's notes, which one the Mac runs and which are newer, and
+  *Install vX and restart* (or go back to an older one). Branches are still there for changes before a release.
+- Every merge into `main` is tagged and published as a GitHub Release with its notes from this file.
 
 ### Changed
 - After the hub was off, history collection catches up from where the stored water and electricity data stops
