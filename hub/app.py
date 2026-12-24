@@ -49,6 +49,7 @@ from .mcp_clients import McpClients
 from . import backup as backup_mod
 from .chat import GEMINI_MODEL, Chat
 from .localai import JobQueue, Machines
+from .ollama_setup import OllamaSetup
 from .updater import Updater
 from .config import Secrets, data_dir
 from . import weather as weather_api
@@ -123,6 +124,7 @@ class Hub:
         self.adapters.append(self.scheduler)
         self.last_devices: dict[str, Device] = {}
         self.machines = Machines(self.secrets)
+        self.ollama = OllamaSetup(fetch_json=lambda url, timeout: self.machines._fetch(url, timeout))
         self.collecting = False
         self.jobs = JobQueue(self.store.db, self.machines, gates=lambda: {
             "chat_running": self.chat.running > 0, "collecting": self.collecting, "in_use": self.in_use()})
@@ -650,6 +652,7 @@ async def lifespan(app: FastAPI):
     hub.flowtests.close()
     hub.backups.close()
     hub.jobs.close()
+    hub.ollama.close()
     await hub.machines.close()
     for task in (hub._collector, hub._recorder, hub._warmer, hub._meter_filler):
         if task:
@@ -1479,6 +1482,32 @@ async def ai_machines(request: Request, fresh: bool = False):
     hub = hub_of(request)
     machines = await hub.machines.check_all() if fresh else [hub.machines.describe(m) for m in hub.machines.all()]
     return {"machines": machines, "roles": ["quick", "background", "both"]}
+
+
+class PullIn(BaseModel):
+    model: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9][A-Za-z0-9._\-/:]*$")
+
+
+@app.get("/api/ai/setup")
+async def ai_setup(request: Request):
+    """Is Ollama on the hub's Mac, is it running, and how installs and model downloads are going."""
+    return await hub_of(request).ollama.local_status()
+
+
+@app.post("/api/ai/setup/install")
+async def ai_setup_install(request: Request):
+    """Download the official Ollama app, check Apple's signature and notarisation, install and start it."""
+    _email(request)
+    return hub_of(request).ollama.start_install()
+
+
+@app.post("/api/ai/machines/{machine_id}/pull")
+async def ai_machine_pull(request: Request, machine_id: str, body: PullIn):
+    """Download a model onto that Mac with Ollama's own pull."""
+    _email(request)
+    hub = hub_of(request)
+    m = hub.machines.get(machine_id)
+    return hub.ollama.start_pull(m["url"], body.model, m["name"])
 
 
 @app.post("/api/ai/machines/discover")

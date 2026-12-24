@@ -2,6 +2,8 @@
 const ROLE_LABELS = { quick: "Quick: answers Ask Home", background: "Background: queued work", both: "Both" };
 const checkedAgo = (t) => { if (!t) return ""; const s = Math.round(Date.now() / 1000 - t); return s < 90 ? `${s}s ago` : `${Math.round(s / 60)} min ago`; };
 
+let localAiTimer = null;
+const seenPulls = new Set();
 function localAiCard() {
   queueMicrotask(loadLocalAi);
   return `<div class="section-title"><span>Local AI</span></div><div class="card" id="local-ai-card"><div class="row"><span class="sub">Loading…</span></div></div>`;
@@ -10,9 +12,27 @@ function localAiCard() {
 async function loadLocalAi(fresh = false) {
   const box = $("#local-ai-card");
   if (!box) return;
-  let r;
-  try { r = await api("GET", `/api/ai/machines${fresh ? "?fresh=1" : ""}`); } catch (err) { box.innerHTML = `<div class="row"><span class="sub">${esc(err.message)}</span></div>`; return; }
+  let r, setup;
+  try {
+    [r, setup] = await Promise.all([api("GET", `/api/ai/machines${fresh ? "?fresh=1" : ""}`), api("GET", "/api/ai/setup").catch(() => null)]);
+  } catch (err) { box.innerHTML = `<div class="row"><span class="sub">${esc(err.message)}</span></div>`; return; }
+  const inst = setup?.install || {};
+  const installing = ["downloading", "checking", "installing", "starting"].includes(inst.step);
+  const pulls = setup?.pulls || [];
+  const pct = (a, b) => (b ? Math.round((100 * a) / b) : 0);
+  const pullRow = (pl) => `<div class="sub wrap">${esc(pl.model)}: ${pl.step === "done" ? "downloaded ✓" : pl.step === "failed" ? `failed: ${esc(pl.error || "")}` : `${esc(pl.step)}${pl.total ? ` ${pct(pl.completed, pl.total)}% of ${(pl.total / 1e9).toFixed(1)} GB` : ""}`}</div>`;
+  const thisMacAdded = r.machines.some((m) => /\/\/(127\.0\.0\.1|localhost):/.test(m.url));
   box.innerHTML = `
+    ${setup?.mac && (!setup.installed || installing || inst.step === "failed") ? `
+      <div class="row rec"><span class="status ${inst.step === "failed" ? "status-warning" : ""}">${installing ? "…" : "!"}</span>
+        <div class="main"><span class="name">${installing ? "Installing Ollama on this Mac" : "Ollama isn't installed on this Mac"}</span>
+          <span class="sub wrap">${installing ? `${esc(inst.step)}${inst.step === "downloading" && inst.total ? ` ${pct(inst.bytes, inst.total)}% of ${(inst.total / 1e6).toFixed(0)} MB` : "…"}`
+            : inst.step === "failed" ? `The install failed: ${esc(inst.error || "")}`
+            : "The hub can download the official app from ollama.com, check Apple's signature and notarisation, install it in Applications and start it. Models are downloaded separately, below."}</span></div>
+        ${installing ? "" : `<button class="pill primary" id="lai-install">${inst.step === "failed" ? "Try again" : "Install Ollama"}</button>`}</div>` : ""}
+    ${setup?.installed && setup.running && !thisMacAdded ? `
+      <div class="row"><span class="sub wrap">Ollama ${esc(setup.version || "")} is running on this Mac.${inst.signed_by ? ` Signed by ${esc(inst.signed_by)}.` : ""}</span>
+        <button class="pill primary" id="lai-add-here">Use this Mac for Ask Home</button></div>` : ""}
     ${r.machines.map((m) => `
       <div class="row rec"><span class="status ${m.online ? "status-good" : m.online === false ? "status-warning" : ""}">${m.online ? "●" : "○"}</span>
         <div class="main"><span class="name">${esc(m.name)} <span class="sub">${esc(ROLE_LABELS[m.role] || m.role)}</span></span>
@@ -20,12 +40,16 @@ async function loadLocalAi(fresh = false) {
           <span class="sub wrap">${m.online ? `${m.models.length} model${m.models.length === 1 ? "" : "s"} · ${m.loaded.length ? `in memory: ${m.loaded.map((l) => `${esc(l.model)} ${l.memory_gb ?? "?"} GB`).join(", ")}` : "nothing in memory"}${m.busy ? " · working" : ""} · checked ${checkedAgo(m.checked)}` : m.online === false ? `Offline: ${esc(m.error || "")}` : "Not checked yet"}</span>
           ${m.models.length ? `<label class="inline"><span class="sub">Model</span><select data-machine-model="${esc(m.id)}">${m.models.map((x) => `<option ${x === m.model ? "selected" : ""}>${esc(x)}</option>`).join("")}</select></label>
           <label class="inline"><span class="sub">Role</span><select data-machine-role="${esc(m.id)}">${Object.entries(ROLE_LABELS).map(([k, v]) => `<option value="${k}" ${k === m.role ? "selected" : ""}>${esc(v)}</option>`).join("")}</select></label>` : ""}
-        </div><button class="pill danger small" data-machine-remove="${esc(m.id)}">Remove</button></div>`).join("") || `
+          ${m.online ? `<div class="inline"><select data-pull-pick="${esc(m.id)}">${(setup?.suggested || []).map((x) => `<option value="${esc(x.model)}" title="${esc(x.for)}" ${m.models.includes(x.model) ? "disabled" : ""}>${esc(x.model)}${m.models.includes(x.model) ? " (have it)" : ""}</option>`).join("")}<option value="">Other…</option></select>
+            <button class="pill small" data-pull="${esc(m.id)}">Download model</button></div>
+            <span class="sub wrap">${(setup?.suggested || []).map((x) => `<b>${esc(x.model)}</b>: ${esc(x.for)}`).join(" · ")}</span>` : ""}
+          ${pulls.filter((pl) => pl.url === m.url).map(pullRow).join("")}
+        </div><button class="pill danger small" data-machine-remove="${esc(m.id)}">Remove</button></div>`).join("") || (thisMacAdded || setup?.running ? "" : `
       <div class="row"><span class="sub wrap">Run models on your own Macs with Ollama: free, and photos and questions stay in the house.
-        Install Ollama, download a model (for example <span class="mono">ollama pull gemma4:12b</span>), then add the Mac here.</span></div>`}
+        Install Ollama, download a model (for example <span class="mono">ollama pull gemma4:12b</span>), then add the Mac here.</span></div>`)}
     <div class="row"><span class="main"><span class="name small">Find Macs running Ollama</span>
-        <span class="sub wrap">Checks this Mac and every machine in your tailnet. Tick the box to also check every address on your home network (takes a few seconds).</span></span>
-      <label class="inline" style="white-space:nowrap"><input type="checkbox" id="lai-lan"> <span class="sub">Home network too</span></label>
+        <span class="sub wrap">Checks this Mac and every machine in your tailnet.</span>
+        <label class="inline"><input type="checkbox" id="lai-lan"> <span class="sub">Also every address on the home network (a few seconds)</span></label></span>
       <button class="pill primary" id="lai-find">Find</button></div>
     <div id="lai-found"></div>
     <div class="row key-row"><input id="lai-name" placeholder="Name (e.g. MacBook Pro)" autocomplete="off">
@@ -50,6 +74,30 @@ async function loadLocalAi(fresh = false) {
   }));
   $("#lai-check", box).addEventListener("click", () => loadLocalAi(true));
   $("#lai-find", box).addEventListener("click", findMachines);
+  $("#lai-install", box)?.addEventListener("click", async (e) => {
+    e.target.disabled = true;
+    try { await api("POST", "/api/ai/setup/install"); } catch (err) { toast(err.message); }
+    loadLocalAi();
+  });
+  $("#lai-add-here", box)?.addEventListener("click", async (e) => {
+    e.target.disabled = true;
+    try { await api("POST", "/api/ai/machines", { name: "This Mac (the hub)", url: "127.0.0.1:11434", role: "quick" }); toast("Added"); refreshChatChoices(); }
+    catch (err) { toast(err.message); e.target.disabled = false; }
+  });
+  box.querySelectorAll("[data-pull]").forEach((b) => b.addEventListener("click", async () => {
+    let model = box.querySelector(`[data-pull-pick="${b.dataset.pull}"]`).value;
+    if (!model) model = (prompt("Model name from ollama.com/library, e.g. gemma4:12b") || "").trim();
+    if (!model) return;
+    try { await api("POST", `/api/ai/machines/${b.dataset.pull}/pull`, { model }); } catch (err) { toast(err.message); }
+    loadLocalAi();
+  }));
+  // Follow an install or downloads while they run; when a download finishes, re-check that Mac's models.
+  clearTimeout(localAiTimer);
+  const active = installing || pulls.some((pl) => !["done", "failed"].includes(pl.step));
+  const justFinished = pulls.some((pl) => pl.step === "done" && !seenPulls.has(pl.key));
+  pulls.filter((pl) => pl.step === "done").forEach((pl) => seenPulls.add(pl.key));
+  if (justFinished) { await api("GET", "/api/ai/machines?fresh=1").catch(() => {}); refreshChatChoices(); return; }
+  if (active || inst.step === "starting") localAiTimer = setTimeout(() => loadLocalAi(inst.step === "done"), 1500);
   $("#lai-add", box).addEventListener("click", async (e) => {
     e.target.disabled = true; e.target.textContent = "Checking…";
     try {

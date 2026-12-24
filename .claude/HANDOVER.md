@@ -181,3 +181,14 @@ See `.claude/NEXT.md`.
   frames on motion as priority-2 jobs.
 - User's hardware: M1 Pro 32 GB (quick, gemma4:12b) and an Intel 8-core, 64 GB (background, gemma4:26b).
   Recommended moving the HA VM to the Intel Mac.
+
+## Ollama install and model downloads (Dec 24)
+- `hub/ollama_setup.py`: installs Ollama on the hub's Mac. It downloads https://ollama.com/download/Ollama-darwin.zip,
+  unzips with ditto, requires `codesign --verify --deep --strict` and `spctl --assess` to pass (or installs nothing),
+  copies to /Applications (or ~/Applications), runs `launchctl setenv OLLAMA_KEEP_ALIVE 5m` and `open -g`, then waits
+  for /api/version. Model downloads use streamed POST /api/pull on any machine, with progress in `pulls`.
+- Routes: GET /api/ai/setup; POST /api/ai/setup/install; POST /api/ai/machines/{id}/pull. The POSTs need an email
+  session. UI in localai.js.
+- Next (user asked, Dec 24): Admin → Dependencies. List vulnerabilities (OSV) for every installed package; the user
+  picks what to upgrade and when; Upgrade opens a branch and runs the tests; a PR needs a GitHub token in Settings
+  (repo-scoped, contents and pull-request write); merge, then Admin → Update brings it to the Mac. Nothing is automatic.

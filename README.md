@@ -210,6 +210,12 @@ Setup on each Mac:
 `tailscale status` on the hub's Mac), and, if you tick *Home network too*, every address on your home network. Each
 one found is listed with its models, ready to add. It only asks each address for its model list.
 
+**Install Ollama** (Settings → Local AI, on the hub's Mac): the hub downloads the official app from ollama.com,
+installs it only if Apple's signature check and Gatekeeper's notarisation check pass, sets `OLLAMA_KEEP_ALIVE=5m`
+and starts it. **Download model** under each Mac uses Ollama's own pull, with progress, on any Mac already running
+Ollama, the Intel Mac included. The first install on another Mac has to be done there (ollama.com/download), since
+installing remotely would need remote login on it.
+
 **Admin → AI jobs** shows the queue. Priorities:
 
 - **Now:** run first, on any machine that has the model.
