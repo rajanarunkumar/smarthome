@@ -39,6 +39,8 @@ from .adapters.smt_adapter import SmartMeterTexasAdapter
 from .adapters.sonos_adapter import SonosAdapter
 from .adapters.thinq_adapter import ThinQAdapter
 from .adapters.tuya_adapter import TuyaAdapter
+from .adapters.ha_adapter import HomeAssistant
+from . import migration
 from .adapters.water_adapter import WaterAdvisorAdapter
 from .auth import SESSION_COOKIE, Auth
 from .cache import LoadingCache
@@ -46,6 +48,9 @@ from .telemetry import Telemetry
 from .mcp_clients import McpClients
 from . import backup as backup_mod
 from .chat import GEMINI_MODEL, Chat
+from .localai import JobQueue, Machines
+from .ollama_setup import OllamaSetup
+from .camera import Camera
 from .updater import Updater
 from .config import Secrets, data_dir
 from . import weather as weather_api
@@ -68,13 +73,15 @@ DEVICE_TIMEOUT = 4.0       # a request waits this long for one brand, then shows
 # Work follows use: while someone has used the app in the last IN_USE_SECONDS, screens are kept current;
 # otherwise the hub only records what insights need and collects data every COLLECT_SECONDS.
 IN_USE_SECONDS = 600
+FIRST_BACKFILL_DAYS = 28      # nothing stored yet: the 4-week backfill
+CATCH_UP_MAX_DAYS = 90        # after a long stop, fetch at most this far back in one go
 COLLECT_SECONDS = 4 * 3600
 RECORD_SECONDS = 120          # thermostats (in memory, no network) and, while in use, everything cached
 IDLE_RECORD_SECONDS = 600     # other brands that feed insights, while nobody uses the app
 CLOUD_BRANDS = {"thinq", "ecovacs", "pentair", "schlage", "smt", "water", "ring", "nest", "govee", "tuya"}
 CLOUD_WARM_SECONDS = 60
 INSIGHT_BRANDS = {"kasa", "hue", "govee", "thinq", "pentair", "dyson", "ecovacs", "lgtv", "lennox", "nest"}
-FREE_BRANDS = {"lennox"}      # state already in memory (Lennox keeps its own connection): reading it costs nothing
+FREE_BRANDS = {"lennox", "ha"}      # state already in memory (Lennox keeps its own connection): reading it costs nothing
 INSIGHT_TTL = {"/api/insights": COLLECT_SECONDS, "/api/energy": COLLECT_SECONDS, "/api/tou": COLLECT_SECONDS,
                "/api/reconcile": COLLECT_SECONDS, "/api/hvac": 120, "/api/pool": 120}
 LOAD_CAP = 60.0            # a brand's load is abandoned after this long
@@ -110,13 +117,22 @@ class Hub:
         self.nest = NestAdapter(self.secrets)
         self.lennox = LennoxAdapter(self.secrets)
         self.tuya = TuyaAdapter(self.secrets)
+        self.ha = HomeAssistant(self.secrets)
         self.adapters: list[Adapter] = [self.kasa, self.hue, self.sonos, self.govee, self.lgtv, self.thinq,
                                         self.dyson, self.ecovacs, self.pentair, self.schlage, self.smt, self.water,
-                                        self.rainbird, self.ring, self.nest, self.lennox, self.tuya]
+                                        self.rainbird, self.ring, self.nest, self.lennox, self.tuya, self.ha]
         self.scheduler = HubScheduler(self.store.db, self._apply)
         self.adapters.append(self.scheduler)
         self.last_devices: dict[str, Device] = {}
+        self.machines = Machines(self.secrets)
+        self.ollama = OllamaSetup(fetch_json=lambda url, timeout: self.machines._fetch(url, timeout))
+        self.collecting = False
+        self.jobs = JobQueue(self.store.db, self.machines, gates=lambda: {
+            "chat_running": self.chat.running > 0, "collecting": self.collecting, "in_use": self.in_use()})
         self.chat = Chat(self)
+        self.camera = Camera(self.secrets, self.store.db, data_dir() / "camera", jobs=self.jobs)
+        self.ha.on_change = lambda eid, old, new: self.device_cache.invalidate("ha")
+        self.apply_migration()
         self.lennox.idle = lambda: not self.in_use()
         self.rainbird.idle = lambda: not self.in_use()
         self.updater = Updater()
@@ -127,6 +143,9 @@ class Hub:
         self.pool = PoolStore(self.store.db)
         self.bills = BillStore(self.store.db)
         self.hvac = HvacStore(self.store.db)
+        # Nest events land in the HVAC samples the moment heating or cooling starts or stops.
+        from datetime import datetime
+        self.nest.on_update = lambda device_id, name, th: self.hvac.record(device_id, name, th, datetime.now())
         self.photos = PhotoStore(self.store.db, data_dir() / "photos")
         self.flowtests = FlowTests(self.store.db, self.rainbird)
         self.backups = backup_mod.Backups(self.secrets, self.store.db, data_dir(),
@@ -153,6 +172,19 @@ class Hub:
         self._raw_last: dict[str, float] = {}
         self._raw_task: asyncio.Task | None = None
         self._refresh_soon: dict[str, asyncio.Task] = {}
+
+    def catch_up_days(self) -> int:
+        """How far back the next collection must reach: from the day after the newest stored water and electricity
+        data (whichever is older) to today, so a hub that was off for weeks fills the whole gap. At least 3 days
+        (late corrections), at most CATCH_UP_MAX_DAYS; 28 when a source has nothing stored yet."""
+        from datetime import date
+        today = date.today()
+        gaps = []
+        for active, last in ((self.water.active, self.history.last_water_day), (self.smt.active, self.energy.last_interval_day)):
+            if active:
+                day = last()
+                gaps.append((today - day).days if day else FIRST_BACKFILL_DAYS)
+        return max(3, min(CATCH_UP_MAX_DAYS, max(gaps, default=3) + 1))
 
     async def collect_once(self, days: int = 3) -> dict:
         """Pull weather, water, electricity and past sprinkler runs into the database.
@@ -199,7 +231,7 @@ class Hub:
                 problems.append(f"Electricity: {exc}")
         if self.rainbird.active:
             try:
-                first, last = date.today() - timedelta(days=28), date.today() - timedelta(days=1)
+                first, last = date.today() - timedelta(days=max(days, 28)), date.today() - timedelta(days=1)
                 recorded = [r for r in self.history.runs(first) if r["source"] != "inferred"]
                 # Replay the controller's programs for every day the hub saw nothing: before it started watching,
                 # and any day the Mac was asleep or the hub restarting at watering time.
@@ -215,16 +247,24 @@ class Hub:
         return report
 
     async def _collect_loop(self) -> None:
-        days = 28  # first pass after start: the 4-week backfill
+        """Right after start, then every 4 hours: fetch from where the stored data stops (a hub that was off for a
+        month catches up the whole month), and at least the last 3 days."""
         while True:
             started, t0 = time.time(), time.monotonic()
             try:
-                report = await self.collect_once(days=days)
+                days = self.catch_up_days()
+                if days > 3:
+                    log.warning("History: catching up %d days of water and electricity data", days)
+                self.collecting = True
+                try:
+                    report = await self.collect_once(days=days)
+                finally:
+                    self.collecting = False
+                    self.jobs.poke()
                 for p in report["problems"]:
                     log.warning("History: %s", p)
                 self.telemetry.job("history collector", started, (time.monotonic() - t0) * 1000,
                                    not report["problems"], "; ".join(report["problems"]) or f"{days} days", COLLECT_SECONDS)
-                days = 3
                 self.data_version += 1
             except Exception as exc:  # noqa: BLE001
                 log.warning("History collector: %s", exc)
@@ -351,6 +391,8 @@ class Hub:
     def start_background(self) -> None:
         self.flowtests.start()
         self.backups.start()
+        self.jobs.start()
+        self.camera.start()
         self.irrigation.start()
         self._collector = asyncio.create_task(self._collect_loop())
         self._recorder = asyncio.create_task(self._record_loop())
@@ -478,7 +520,15 @@ class Hub:
         return adapter
 
     def active_adapters(self) -> list[Adapter]:
-        return [a for a in self.adapters if a.active]
+        """Connected brands; a brand moved to Home Assistant is served by the HA adapter instead of its own."""
+        return [a for a in self.adapters if a.active and a.brand not in self.ha.moved]
+
+    def apply_migration(self) -> None:
+        state = self.secrets.get("ha_migration") or {}
+        self.ha.moved = {b for b, st in state.items() if (st or {}).get("source") == "ha"}
+        if hasattr(self, "device_cache"):          # not yet during start-up
+            for b in list(self.ha.moved) + ["ha"]:
+                self.invalidate_brand(b)
 
     async def _load_brand_devices(self, brand: str) -> list[Device]:
         """Cache loader: ask one brand for its devices, timed for the Admin tab."""
@@ -607,6 +657,10 @@ async def lifespan(app: FastAPI):
     hub.irrigation.close()
     hub.flowtests.close()
     hub.backups.close()
+    hub.jobs.close()
+    hub.ollama.close()
+    await hub.camera.aclose()
+    await hub.machines.close()
     for task in (hub._collector, hub._recorder, hub._warmer, hub._meter_filler):
         if task:
             task.cancel()
@@ -1344,6 +1398,8 @@ class NestConfigIn(BaseModel):
     project_id: str = Field(min_length=8, max_length=80, pattern=r"^[A-Za-z0-9-]+$")
     client_id: str = Field(min_length=10, max_length=200, pattern=r"^[A-Za-z0-9._-]+$")
     client_secret: str = Field(min_length=8, max_length=200)
+    subscription: str | None = Field(default=None, max_length=300,
+                                     pattern=r"^(projects/[a-z][a-z0-9-]{4,29}/subscriptions/[A-Za-z][A-Za-z0-9._~%+-]{2,254})?$")
 
 
 class NestCodeIn(BaseModel):
@@ -1354,7 +1410,7 @@ class NestCodeIn(BaseModel):
 @app.put("/api/nest/config")
 async def nest_config(request: Request, body: NestConfigIn):
     hub = hub_of(request)
-    hub.nest.configure(body.project_id, body.client_id, body.client_secret)
+    hub.nest.configure(body.project_id, body.client_id, body.client_secret, body.subscription)
     return {"url": hub.nest.link_url(_origin(request))}
 
 
@@ -1366,6 +1422,11 @@ async def nest_link(request: Request):
 @app.post("/api/nest/code")
 async def nest_code(request: Request, body: NestCodeIn):
     return await hub_of(request).nest.finish_link(_origin(request), body.code, body.state)
+
+
+@app.get("/api/nest/events")
+async def nest_events(request: Request, limit: int = 50):
+    return {"events": hub_of(request).nest.recent_events(max(1, min(limit, 200)))}
 
 
 @app.delete("/api/nest/account")
@@ -1397,7 +1458,7 @@ class ChatIn(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
     conversation_id: str | None = Field(None, max_length=40)
     mode: Literal["auto", "quick", "thorough"] = "auto"
-    model: str | None = Field(None, max_length=60, pattern=r"^(gemini|claude|openai):[a-z0-9.\-]+$")   # this message only
+    model: str | None = Field(None, max_length=120, pattern=r"^((gemini|claude|openai):[a-z0-9.\-]+|local:[A-Za-z0-9.\-_:/]+)$")   # this message only
 
 
 class PlanApplyIn(BaseModel):
@@ -1412,6 +1473,155 @@ async def chat_send(request: Request, body: ChatIn):
 @app.post("/api/chat/plans/{plan_id}/apply")
 async def chat_apply(request: Request, plan_id: str, body: PlanApplyIn = Body(PlanApplyIn())):
     return await hub_of(request).chat.apply_plan(plan_id, body.only)
+
+
+# Local AI: the Macs running Ollama, and the job queue that spreads work across them
+class MachineIn(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+    url: str = Field(min_length=4, max_length=120)
+    role: Literal["quick", "background", "both"] = "both"
+    model: str | None = Field(None, max_length=100, pattern=r"^[A-Za-z0-9.\-_:/]+$")
+
+
+class JobIn(BaseModel):
+    prompt: str = Field(min_length=1, max_length=8000)
+    priority: Literal[1, 2, 3] = 1
+    model: str | None = Field(None, max_length=100, pattern=r"^[A-Za-z0-9.\-_:/]+$")
+    image_b64: str | None = Field(None, max_length=12_000_000)
+    label: str | None = Field(None, max_length=120)
+
+
+@app.get("/api/ai/machines")
+async def ai_machines(request: Request, fresh: bool = False):
+    hub = hub_of(request)
+    machines = await hub.machines.check_all() if fresh else [hub.machines.describe(m) for m in hub.machines.all()]
+    return {"machines": machines, "roles": ["quick", "background", "both"]}
+
+
+# The DeepLens motion camera (deeplens/hubcam.py on the device)
+class CameraIn(BaseModel):
+    address: str = Field(min_length=4, max_length=120)
+    token: str = Field(min_length=24, max_length=128, pattern=r"^[A-Za-z0-9_\-]+$")
+
+
+@app.get("/api/camera")
+async def camera_status(request: Request, important: bool = False, limit: int = 50):
+    cam = hub_of(request).camera
+    return {"configured": cam.active, "url": cam.config.get("url"), **cam.status,
+            "events": cam.events(max(1, min(limit, 200)), important)}
+
+
+@app.put("/api/camera")
+async def camera_connect(request: Request, body: CameraIn):
+    _email(request)                      # the hub will call this address
+    return await hub_of(request).camera.connect(body.address, body.token)
+
+
+@app.delete("/api/camera")
+async def camera_disconnect(request: Request):
+    _email(request)
+    hub_of(request).camera.disconnect()
+    return {"ok": True}
+
+
+@app.get("/api/camera/snapshot.jpg")
+async def camera_snapshot(request: Request):
+    return Response(await hub_of(request).camera.snapshot(), media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/camera/events/{event_id}.jpg")
+async def camera_event_image(request: Request, event_id: int):
+    path = hub_of(request).camera.image(event_id)
+    return Response(path.read_bytes(), media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+
+
+class PullIn(BaseModel):
+    model: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9][A-Za-z0-9._\-/:]*$")
+
+
+@app.get("/api/ai/setup")
+async def ai_setup(request: Request):
+    """Is Ollama on the hub's Mac, is it running, and how installs and model downloads are going."""
+    return await hub_of(request).ollama.local_status()
+
+
+@app.post("/api/ai/setup/install")
+async def ai_setup_install(request: Request):
+    """Download the official Ollama app, check Apple's signature and notarisation, install and start it."""
+    _email(request)
+    return hub_of(request).ollama.start_install()
+
+
+@app.post("/api/ai/machines/{machine_id}/pull")
+async def ai_machine_pull(request: Request, machine_id: str, body: PullIn):
+    """Download a model onto that Mac with Ollama's own pull."""
+    _email(request)
+    hub = hub_of(request)
+    m = hub.machines.get(machine_id)
+    return hub.ollama.start_pull(m["url"], body.model, m["name"])
+
+
+@app.post("/api/ai/machines/discover")
+async def ai_machines_discover(request: Request, lan: bool = False):
+    """Look for Ollama on this Mac, the tailnet and (with lan=1) the home network."""
+    _email(request)
+    return await hub_of(request).machines.discover(lan=lan)
+
+
+@app.post("/api/ai/machines")
+async def ai_machine_add(request: Request, body: MachineIn):
+    _email(request)                      # the hub will make requests to this address: a signed-in person only
+    hub = hub_of(request)
+    m = await hub.machines.save(body.name, body.url, body.role, body.model)
+    hub.jobs.poke()
+    return m
+
+
+@app.put("/api/ai/machines/{machine_id}")
+async def ai_machine_update(request: Request, machine_id: str, body: MachineIn):
+    _email(request)
+    hub = hub_of(request)
+    m = await hub.machines.save(body.name, body.url, body.role, body.model, machine_id=machine_id)
+    hub.jobs.poke()
+    return m
+
+
+@app.delete("/api/ai/machines/{machine_id}")
+async def ai_machine_remove(request: Request, machine_id: str):
+    _email(request)
+    hub_of(request).machines.remove(machine_id)
+    return {"ok": True}
+
+
+@app.get("/api/ai/jobs")
+async def ai_jobs(request: Request, status: str | None = None, limit: int = 100):
+    return hub_of(request).jobs.recent(max(1, min(limit, 500)), status)
+
+
+@app.post("/api/ai/jobs")
+async def ai_job_add(request: Request, body: JobIn):
+    """Queue a prompt (optionally with a photo). Used by the Test button; cameras and photo checks add their own."""
+    hub = hub_of(request)
+    payload = {"prompt": body.prompt, **({"image_b64": body.image_b64} if body.image_b64 else {})}
+    job_id = hub.jobs.add("image" if body.image_b64 else "prompt", payload, body.priority, body.label or body.prompt[:60], body.model)
+    return hub.jobs.get(job_id)
+
+
+@app.get("/api/ai/jobs/{job_id}")
+async def ai_job(request: Request, job_id: int):
+    return hub_of(request).jobs.get(job_id)
+
+
+@app.post("/api/ai/jobs/{job_id}/cancel")
+async def ai_job_cancel(request: Request, job_id: int):
+    hub_of(request).jobs.cancel(job_id)
+    return {"ok": True}
+
+
+@app.post("/api/ai/jobs/{job_id}/retry")
+async def ai_job_retry(request: Request, job_id: int):
+    hub_of(request).jobs.retry(job_id)
+    return {"ok": True}
 
 
 # Smart Life (Tuya): the owner's own Tuya IoT project, linked to their Smart Life account
@@ -1440,6 +1650,62 @@ class ReversedIn(BaseModel):
 async def tuya_reversed(request: Request, device_id: str, body: ReversedIn):
     hub_of(request).tuya.set_reversed(device_id, body.reversed)
     hub_of(request).invalidate_brand("tuya")
+    return {"ok": True}
+
+
+# Home Assistant: the device layer, and the move of each brand to it (docs/PLAN-HOME-ASSISTANT.md)
+class HaIn(BaseModel):
+    url: str = Field(min_length=8, max_length=200, pattern=r"^https?://[^\s/]+(:\d+)?/?$")
+    token: str = Field(min_length=20, max_length=600, pattern=r"^[A-Za-z0-9._\-]+$")
+
+
+@app.put("/api/ha/account")
+async def ha_connect(request: Request, body: HaIn):
+    return await hub_of(request).ha.connect(body.url, body.token)
+
+
+@app.delete("/api/ha/account")
+async def ha_disconnect(request: Request):
+    hub = hub_of(request)
+    await hub.ha.disconnect()
+    hub.secrets.set("ha_migration", None)
+    hub.apply_migration()
+    return {"ok": True}
+
+
+@app.get("/api/migration")
+async def migration_report(request: Request):
+    hub = hub_of(request)
+    if not hub.last_devices:
+        await hub.devices()
+    return migration.report(hub)
+
+
+class SourceIn(BaseModel):
+    source: Literal["hub", "ha"]
+
+
+@app.put("/api/migration/{brand}")
+async def migration_source(request: Request, brand: str, body: SourceIn):
+    hub = hub_of(request)
+    if brand not in migration.GUIDE or brand in migration.STAYS:
+        raise HubError(400, "That brand stays in the hub.")
+    if body.source == "ha" and not hub.ha.connected:
+        raise HubError(409, "Connect Home Assistant first.")
+    migration.set_source(hub, brand, body.source)
+    return {"ok": True}
+
+
+@app.post("/api/migration/{brand}/remove")
+async def migration_remove(request: Request, brand: str):
+    who = _email(request)          # deleting a stored login needs a person, not a script
+    hub = hub_of(request)
+    if brand not in migration.GUIDE or brand in migration.STAYS:
+        raise HubError(400, "That brand stays in the hub.")
+    if brand not in hub.ha.moved or not hub.ha.entities_for(brand):
+        raise HubError(409, "Switch this brand to Home Assistant, and check its devices there, before removing it from the hub.")
+    await migration.remove_from_hub(hub, brand)
+    log.warning("%s removed %s from the hub (now in Home Assistant)", who, brand)
     return {"ok": True}
 
 
@@ -1556,8 +1822,13 @@ async def refresh_insights(request: Request):
 
 @app.post("/api/backfill")
 async def backfill(request: Request):
-    """Fetch the last 4 weeks of water, electricity, weather and sprinkler history now."""
-    return await hub_of(request).collect_once(days=28)
+    """Fetch water, electricity, weather and sprinkler history now: the last 4 weeks, or further back to where the
+    stored data stops."""
+    hub = hub_of(request)
+    days = max(FIRST_BACKFILL_DAYS, hub.catch_up_days())
+    report = await hub.collect_once(days=days)
+    hub.data_version += 1
+    return {**report, "days": days}
 
 
 class WattsIn(BaseModel):
@@ -1846,8 +2117,8 @@ class ChatSettingsIn(BaseModel):
     gemini_key: str | None = None
     model: str | None = Field(None, min_length=3, max_length=60, pattern=r"^[a-z0-9.\-]+$")
     openai_key: str | None = None
-    quick: str | None = Field(None, max_length=60)      # "provider:model" for everyday commands
-    thorough: str | None = Field(None, max_length=60)   # "provider:model" for reviews and questions
+    quick: str | None = Field(None, max_length=120)      # "provider:model" for everyday commands
+    thorough: str | None = Field(None, max_length=120)   # "provider:model" for reviews and questions
     photo_model: str | None = Field(None, max_length=40)
 
     @field_validator("gemini_key", mode="before")
@@ -1958,10 +2229,14 @@ STORED_SETTINGS = {
     "ring": ("Ring sign-in token (not the password)", "key"),
     "gemini": ("Google Gemini API key (Ask Home)", "key"),
     "openai": ("OpenAI API key and its chat models (Ask Home)", "key"),
+    "ai_machines": ("Local AI machines (Ollama addresses, roles, models)", "config"),
+    "deeplens": ("DeepLens camera address and token", "key"),
     "chat": ("Ask Home: which models answer", "config"),
     "photo_model": ("Photo analysis: which Claude model", "config"),
     "lennox": ("Lennox iComfort email and password (or thermostat address)", "password"),
     "tuya": ("Smart Life (Tuya project) Access ID and Secret", "key"),
+    "home_assistant": ("Home Assistant address and long-lived access token", "key"),
+    "ha_migration": ("Which brands come from Home Assistant", "config"),
     "nest": ("Nest (Google Device Access) client secret and refresh token", "key"),
     "anthropic_api_key": ("Anthropic API key (photo analysis)", "key"),
     "s3_backup": ("S3 backup bucket and AWS access key", "password"),
@@ -1978,6 +2253,8 @@ DATA_GROUPS = {
     "Electricity bills": ["bills"],
     "Zone photos": ["zone_photos"],
     "Backup log": ["backups"],
+    "Local AI jobs": ["ai_jobs"],
+    "Camera events": ["camera_events"],
 }
 
 
@@ -1986,6 +2263,72 @@ def _size(path) -> int:
         return path.stat().st_size
     except OSError:
         return 0
+
+
+# Admin → Data: every table the hub keeps (what each backup contains), queried like a grid, and a backup check
+def _data_query(request: Request, table: str, export: bool = False) -> dict:
+    import json as _json
+    from . import databrowser
+    _email(request)
+    qp = request.query_params
+    try:
+        filters = _json.loads(qp.get("filters") or "{}")
+        aggs = _json.loads(qp.get("aggs") or "{}")
+    except ValueError as exc:
+        raise HubError(400, "filters and aggs must be JSON objects") from exc
+    if not isinstance(filters, dict) or not isinstance(aggs, dict):
+        raise HubError(400, "filters and aggs must be JSON objects")
+    db = _read_only_db()
+    try:
+        return databrowser.query(db, table, offset=max(0, int(qp.get("offset", 0) or 0)),
+                                 limit=int(qp.get("limit", 100) or 100), q=qp.get("q") or None, sort=qp.get("sort") or None,
+                                 direction=qp.get("dir", "desc"), filters=filters, group=qp.get("group") or None,
+                                 aggs=aggs, export=export)
+    finally:
+        db.close()
+
+
+def _read_only_db() -> sqlite3.Connection:
+    """A separate read-only connection: browsing can't block or change the hub's own writes."""
+    return sqlite3.connect(f"file:{data_dir() / 'hub.db'}?mode=ro", uri=True, timeout=15)
+
+
+@app.get("/api/admin/data")
+async def admin_data_tables(request: Request):
+    from . import databrowser
+    _email(request)
+    hub = hub_of(request)
+    def list_tables():
+        db = _read_only_db()
+        try:
+            return databrowser.tables(db, DATA_GROUPS)
+        finally:
+            db.close()
+    return {"tables": await asyncio.to_thread(list_tables),
+            "backups": hub.backups.history(5) if hub.backups.active else [], "backup_configured": hub.backups.active}
+
+
+@app.get("/api/admin/data/{table}.csv")
+async def admin_data_csv(request: Request, table: str):
+    from . import databrowser
+    result = await asyncio.to_thread(_data_query, request, table, True)
+    return Response(databrowser.to_csv(result), media_type="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="{table}.csv"', "Cache-Control": "no-store"})
+
+
+@app.get("/api/admin/data/{table}")
+async def admin_data_rows(request: Request, table: str):
+    return await asyncio.to_thread(_data_query, request, table)
+
+
+@app.post("/api/admin/data/verify")
+async def admin_data_verify(request: Request):
+    """Build tonight's backup, encrypt it, decrypt it with this Mac's key and compare it with the live database."""
+    from . import databrowser
+    _email(request)
+    hub = hub_of(request)
+    return await asyncio.to_thread(databrowser.verify_backup, data_dir(), hub.store.db,
+                                   (hub.backups.config or {}).get("include_photos", True))
 
 
 @app.get("/api/storage")
@@ -2026,7 +2369,7 @@ async def backup_status(request: Request):
         "configured": b.active, "bucket": cfg.get("bucket"), "region": cfg.get("region"), "prefix": cfg.get("prefix"),
         "include_photos": cfg.get("include_photos", True), "own_keys": bool(cfg.get("access_key_id")),
         "last_ok": next((h for h in history if h["ok"]), None), "last": history[0] if history else None,
-        "history": history, "runs_at": "3:30 AM",
+        "history": history, "runs_at": "3:30 AM", **b.health(),
     }
 
 
@@ -2078,7 +2421,8 @@ async def pentair_disconnect(request: Request):
 # Admin: telemetry and manual refresh
 # Updating the hub: branch, pull, restart. A signed-in person only (not the scripts' API token).
 class UpdateIn(BaseModel):
-    branch: str = Field(min_length=1, max_length=120)
+    branch: str | None = Field(None, min_length=1, max_length=120)
+    tag: str | None = Field(None, pattern=r"^v\d+\.\d+\.\d+$")     # a release; takes precedence over branch
     restart: bool = True
 
 
@@ -2091,8 +2435,8 @@ async def admin_update_status(request: Request, fetch: bool = True):
 @app.post("/api/admin/update")
 async def admin_update(request: Request, body: UpdateIn):
     who = _email(request)
-    log.warning("%s started an update to %s", who, body.branch)
-    return hub_of(request).updater.start(body.branch, body.restart)
+    log.warning("%s started an update to %s", who, body.tag or body.branch)
+    return hub_of(request).updater.start(body.branch, body.restart, tag=body.tag)
 
 
 LOG_SECRETS = re.compile(r"(?i)((?:password|passwd|token|api[_-]?key|secret|authorization)[\"']?\s*[=:]\s*[\"']?(?:bearer\s+)?|bearer\s+)[^\s\"',&]+")
@@ -2172,6 +2516,7 @@ async def admin_telemetry(request: Request):
         pass
     return {
         "now": time.time(), "process": t.process(), "host": t.host(), "loop": t.loop(),
+        "backup": hub.backups.health(),
         "in_use": hub.in_use(), "idle_for_s": None if hub.in_use() or hub.last_use == float("-inf") else round(time.monotonic() - hub.last_use),
         "requests": {"per_min": t.requests_per_minute(), "routes": t.routes_report(), "slow": list(t.slow)[::-1]},
         "brands": brands, "caches": [c.snapshot() for c in hub.caches.values()],

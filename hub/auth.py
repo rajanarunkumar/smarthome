@@ -22,10 +22,12 @@ import json
 import re
 import secrets
 import sqlite3
+import ssl
 import time
 from dataclasses import dataclass
 from urllib.parse import urlencode, urlparse
 
+import certifi
 import jwt
 from webauthn import (
     generate_authentication_options,
@@ -96,7 +98,10 @@ class Auth:
         )
         self.db.commit()
         self._pending: dict[str, Pending] = {}
-        self._jwks = jwt.PyJWKClient(GOOGLE_CERTS_URL, cache_keys=True, lifespan=3600)
+        self._jwks = jwt.PyJWKClient(
+            GOOGLE_CERTS_URL, cache_keys=True, lifespan=3600,
+            # certifi's CA list: python.org's macOS Python has none until "Install Certificates" is run
+            ssl_context=ssl.create_default_context(cafile=certifi.where()))
 
     # Config
     @property

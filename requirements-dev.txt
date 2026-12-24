@@ -1,1 +1,2 @@
 pytest>=8
+opencv-python-headless  # tests for deeplens/hubcam.py only; the hub itself never needs it

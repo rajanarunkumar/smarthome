@@ -146,3 +146,63 @@ See `.claude/NEXT.md`.
 - **Idle policy** (user: work only when the app is used; insights on demand or every 4 h): `Hub.in_use()` (any signed-in/API request in 10 min, set in the auth middleware); warmer skips when idle, cloud brands (CLOUD_BRANDS) 60 s when in use; recorder in use = cached devices only, idle = FREE_BRANDS+nest every 2 min, INSIGHT_BRANDS every 10 min, `EnergyStore.observe(scope=)` so unread brands aren't marked off; collector 4 h; Lennox 60 s / Rain Bird 60 s when idle (`.idle` hooks); insight GETs cached in middleware (`INSIGHT_TTL`, `data_version` bumped by collector and any successful non-GET; `?fresh=1` from the refresh button).
 - Gemini models are now learned from the key (`Chat.connect_gemini`, `gemini_chat_models`, `pick_gemini`): the guessed alias `gemini-flash-lite-latest` 404'd on the user's key. Old keys without a list are listed lazily on the next message; a 404 mid-use relists and retries once with the same tier, noting it in the reply.
 - **Smart Life / Tuya** (user's blinds): `hub/adapters/tuya_adapter.py` with tinytuya Cloud against the user's own Tuya IoT project (Access ID/Secret, region); deliberately not Home Assistant's QR client id. Kinds: blind (cl/clkg/mc: control open/stop/close, percent_control/percent_state, per-device reversed), plug, light. `StateIn.position`. Room all-on/off skips blinds. One list call per minute, cloud brand in idle policy. Untested against the real account.
+- Plan for moving devices to Home Assistant and keeping the hub for insights: docs/PLAN-HOME-ASSISTANT.md (proposal; user decisions pending on HA hardware, control app, Alexa/Google, chat).
+- **HA migration built (phase 3 start):** `HomeAssistant` adapter (brand `ha`, ids `ha:<entity_id>`, serves only brands in `ha.moved`), `hub/migration.py` (GUIDE per brand, STAYS, hints, report/set_source/remove_from_hub), routes `/api/ha/account`, `/api/migration*` (remove needs a signed-in person and HA entities present), `Hub.active_adapters` skips moved brands, UI `hub/web/ha.js`. Tested against a fake HA (aiohttp). Not yet against the user's real HA (VM not installed yet). Open: Rain Bird run log from HA events; carrying insight history across device id changes.
+
+## Admin → Data, backup check, overdue backups (Dec 24)
+- `hub/databrowser.py`: tables (counts, date range per time column), `query()` with sort, per-column filters
+  (contains, =, !=, >, >=, <, <=, empty, !empty), search, group by + sum/avg/min/max, CSV export (200k-row cap).
+  Sign-in tables are hidden; columns matching SECRET_COLUMN are masked and can't be sorted, filtered or grouped.
+  Routes `/api/admin/data`, `/api/admin/data/{table}`, `/api/admin/data/{table}.csv`, `POST /api/admin/data/verify`.
+  All need an email session and use their own read-only SQLite connection.
+- `verify_backup` builds the real archive, encrypts and decrypts it with backup.key, and compares row counts, the
+  settings file and the photos. S3 is never read: the hub key is PutObject only.
+- `backup.should_run`: runs at once when the last good backup is 24 h old or there is none (the Mac was off), else
+  03:30 daily; retries hourly after a failure. `Backups.health()` gives `overdue` (more than 26 h); Admin shows a banner.
+- UI in `hub/web/data.js`; the Data pill is in Admin.
+- Collector catch-up: `Hub.catch_up_days()` measures from the newest water_daily day and energy_interval slot,
+  3 to 90 days. Used at start, every 4 h, and by /api/backfill.
+- Postgres: dropped (user's decision, Dec 24). Stay on on-disk SQLite (WAL, NORMAL) with the nightly encrypted S3
+  backup.
+
+## Local AI machines and job queue (Dec 24)
+- `hub/localai.py`: `Machines` (secrets "ai_machines": id, name, url, role quick|background|both, model; health from
+  Ollama /api/tags and /api/ps, cached 120 s, re-checked every 5 min; `inflight` per machine) and `JobQueue`
+  (SQLite `ai_jobs`; priorities 1 now, 2 soon, 3 when idle; gates from Hub: chat.running, collecting, in_use; one job
+  per machine; a connection failure requeues up to 3 tries; running jobs are requeued at start; `model` is the
+  requested model, `used_model` what ran). Handlers: prompt, image (OpenAI-style image_url data URL). `done_hooks`
+  per kind, for the camera and photo-check producers to come.
+- Ask Home provider "local:<ollama model>" in chat.py: `_local_loop` tries candidates (quick, both, background) and
+  reuses `_openai_loop` with an Ollama /v1 client and no reasoning_effort. It is first in the quick order.
+- Routes `/api/ai/machines` (adding, changing or removing a machine needs an email session, because the hub will
+  call that address) and `/api/ai/jobs` (+ /{id}, /cancel, /retry). UI in hub/web/localai.js: the Settings card and
+  Admin → AI jobs.
+- Next: zone photo checks as queued "image" jobs on the local model; then the camera (confirm it's a DeepLens):
+  frames on motion as priority-2 jobs.
+- User's hardware: M1 Pro 32 GB (quick, gemma4:12b) and an Intel 8-core, 64 GB (background, gemma4:26b).
+  Recommended moving the HA VM to the Intel Mac.
+
+## Ollama install and model downloads (Dec 24)
+- `hub/ollama_setup.py`: installs Ollama on the hub's Mac. It downloads https://ollama.com/download/Ollama-darwin.zip,
+  unzips with ditto, requires `codesign --verify --deep --strict` and `spctl --assess` to pass (or installs nothing),
+  copies to /Applications (or ~/Applications), runs `launchctl setenv OLLAMA_KEEP_ALIVE 5m` and `open -g`, then waits
+  for /api/version. Model downloads use streamed POST /api/pull on any machine, with progress in `pulls`.
+- Routes: GET /api/ai/setup; POST /api/ai/setup/install; POST /api/ai/machines/{id}/pull. The POSTs need an email
+  session. UI in localai.js.
+- Next (user asked, Dec 24): Admin → Dependencies. List vulnerabilities (OSV) for every installed package; the user
+  picks what to upgrade and when; Upgrade opens a branch and runs the tests; a PR needs a GitHub token in Settings
+  (repo-scoped, contents and pull-request write); merge, then Admin → Update brings it to the Mac. Nothing is automatic.
+
+## DeepLens camera (Dec 24)
+- `deeplens/hubcam.py` (Python 3.5, stdlib, cv2 and numpy) runs on the camera. Frames come from awscam.getLastFrame,
+  else /opt/awscam/out/ch2_out.mjpeg, else /dev/video0. Motion is detected at 2 fps on blurred 160x90 greyscale
+  against a running average. HTTP on :8085 with a bearer token: /health, /snapshot.jpg,
+  /events?after&wait (long-poll), /events/ID.jpg. It keeps 60 events in memory.
+- `deeplens/hubcam.service` and `scripts/install-deeplens.sh aws_cam@IP` (scp, systemd; makes config.json with a
+  token, prints the token once).
+- `hub/camera.py`: long-polls the camera, saves JPEGs to ~/.smarthome/camera (7 days, at most 2000), table
+  camera_events. Each new event queues a priority-2 "camera" job (the image handler) if any AI machine exists; the
+  done hook parses the JSON reply (people, vehicles, animals, package, important, summary).
+- Routes /api/camera (GET; PUT and DELETE need an email session), /api/camera/snapshot.jpg,
+  /api/camera/events/{id}.jpg. UI in hub/web/camera.js (Settings → Camera).
+- Not done: notifications for important events, a camera tab, and not checking every motion when nobody is home.

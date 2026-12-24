@@ -185,6 +185,106 @@ The hub only ever needs a **token**, never your LG password, so there is nothing
 1. Open **connect-pat.lgthinq.com** and choose the same sign-in you use in the ThinQ app (for example **Continue with Google**) if it's offered.
 2. Community reports say that page may accept only an LG email-and-password account (LG doesn't confirm this either way). If so: create an ordinary LG account (email + password), **invite it as a member of your home in the ThinQ app** (the menu name varies by app version), and make the token with that account. I haven't verified that appliances shared this way show up in LG's API, so check the Settings card says how many appliances it found.
 
+## Local AI on your own Macs (Settings → Local AI)
+
+Ask Home, photo checks and (later) camera events can run on models on your own Macs with
+[Ollama](https://ollama.com): free, and nothing leaves the house. Each Mac has a role:
+
+- **Quick** (the Apple-silicon Mac): answers Ask Home. Once a quick Mac is added, its model is the default for
+  everyday commands; reviews still default to Claude if you have a key. Change either in Settings → Ask Home.
+- **Background** (a Mac with lots of memory, e.g. an Intel Mac with 64 GB): takes queued work.
+- **Both**.
+
+Setup on each Mac:
+
+1. Install Ollama and download a model, e.g. `ollama pull gemma4:12b` (Apple silicon, 32 GB) or
+   `ollama pull gemma4:26b` (64 GB, runs on the processor). Check the exact tags at ollama.com/library/gemma4.
+2. Memory is used only while there's work: Ollama frees a model a few minutes after its last request. Set the
+   time with `launchctl setenv OLLAMA_KEEP_ALIVE 5m` and restart Ollama.
+3. **The hub's own Mac:** add `127.0.0.1:11434`.
+   **Another Mac:** Ollama has no password, so let it listen only on its Tailscale address:
+   `launchctl setenv OLLAMA_HOST 100.x.y.z:11434` (that Mac's Tailscale IP), restart Ollama, then add
+   `100.x.y.z:11434` in the hub.
+
+**Find** (Settings → Local AI) looks for Ollama on the hub's Mac and every online machine in your tailnet (from
+`tailscale status` on the hub's Mac), and, if you tick *Home network too*, every address on your home network. Each
+one found is listed with its models, ready to add. It only asks each address for its model list.
+
+**Install Ollama** (Settings → Local AI, on the hub's Mac): the hub downloads the official app from ollama.com,
+installs it only if Apple's signature check and Gatekeeper's notarisation check pass, sets `OLLAMA_KEEP_ALIVE=5m`
+and starts it. **Download model** under each Mac uses Ollama's own pull, with progress, on any Mac already running
+Ollama, the Intel Mac included. The first install on another Mac has to be done there (ollama.com/download), since
+installing remotely would need remote login on it.
+
+**Admin → AI jobs** shows the queue. Priorities:
+
+- **Now:** run first, on any machine that has the model.
+- **Soon:** event checks; the background Mac, or the quick one when it isn't answering Ask Home.
+- **When idle:** reviews and summaries; only when nothing more urgent is waiting, the hub isn't collecting
+  history, and, on the quick Mac, nobody has used the app for 10 minutes.
+
+Each machine runs one job at a time. A job whose Mac drops off goes back in the queue and runs elsewhere (3 tries).
+If the quick Mac doesn't answer Ask Home, the next Mac with the same model does.
+
+## DeepLens camera (Settings → Camera)
+
+The AWS DeepLens still works as a camera after AWS ended its service in January 2024. The hub uses it as a motion
+camera: a small program on the camera, `deeplens/hubcam.py`, spots movement itself, and the hub sends each snapshot
+to your local AI (Settings → Local AI) to say whether it's a person, a vehicle, an animal or a package. Snapshots
+are kept for 7 days in `~/.smarthome/camera/`. Keep the camera's own Ubuntu 16.04: a newer one risks Secure Boot
+problems and losing the camera drivers. hubcam is written for its Python 3.5.
+
+1. **Find its address:** the Orbi app's device list, or on the DeepLens itself `hostname -I`.
+2. **Turn on SSH** (once): connect a monitor (micro-HDMI) and a USB keyboard, log in as `aws_cam` with the password
+   set when the device was first set up, and run `sudo systemctl enable --now ssh`.
+3. **Install hubcam** from the hub's Mac, in this folder: `scripts/install-deeplens.sh aws_cam@10.0.0.x`.
+   It copies the program, sets it up as a service that starts at boot, and prints a token.
+4. **Settings → Camera:** enter the address and the token.
+
+The hub connects to the camera, never the other way round, and the camera answers only requests that carry the
+token. It listens on port 8085 on the home network. If you move it to the Orbi's IoT network, check that the hub's
+Mac can still reach it there.
+
+Tuning (in `~/hubcam/config.json` on the camera, then `sudo systemctl restart hubcam`): `changed_fraction` (share
+of the picture that must change, default 0.02), `pixel_delta` (how much a spot must change, default 25), and
+`min_gap_s` (seconds between events, default 10).
+
+## Releases and updating (Admin → Update)
+
+Every merge into `main` is a release, tagged `v0.1.0`, `v0.2.0`, … with notes from `CHANGELOG.md`, published by
+the *Tag and release merges to main* workflow. Admin → Update lists the releases with their notes, marks which one
+the Mac is running and which are newer, and installs any of them (newer or older) with a restart; packages are
+reinstalled when `requirements.txt` changed. The branch picker is still there for changes before a release.
+
+When opening a pull request to `main`, add a section at the top of `CHANGELOG.md`; its version becomes the tag.
+To tidy branches on GitHub: Actions → *Tag and release merges to main* → Run workflow, tick *clean up*. It deletes
+branches already merged into `main`; unmerged ones are kept unless you name them in *archive* (then kept as an
+`archive/<name>` tag and deleted).
+
+## Reviewing the stored data (Admin → Data)
+
+Every table the hub keeps on the Mac, which is exactly what each backup contains, with row counts and date ranges.
+Tap a table for a grid: click a column to sort (again to reverse), type in the filter under a column (`dryer`
+contains, `=Dryer`, `!=Dryer`, `>1.5`, `<=0.2`, `empty`, `!empty`), search all columns, group by a column with a count
+plus sum/avg/min/max of number columns, hide columns, and download what you see as CSV. Queries run on the hub on a
+separate read-only connection, so big tables stay fast and browsing can't touch the data. Sign-in tables are counted
+but not shown, and columns that hold tokens or keys are masked.
+
+**Check the backup** builds tonight's backup exactly as it would be uploaded, encrypts it, opens it again with this
+Mac's key and compares every table, the settings file and the photos with the live data. (The hub's S3 key can only
+upload, so it can't read a backup back from S3.)
+
+Backups run nightly at 3:30, and at once whenever the last good one is more than a day old, for example when the Mac
+comes back after being off. Admin shows a warning when there has been no good backup for over a day.
+
+## After the hub was off
+
+When the hub starts, and on every 4-hourly collection, it fetches water and electricity from the day after its newest
+stored data, so a hub that was off for weeks fills the whole gap (up to 90 days in one go; more needs *Fetch last 4
+weeks* again). Weather always covers the last 92 days. Sprinkler runs the hub didn't see are rebuilt from the
+controller's programs and kept where the water meter confirms them. What can't be recovered: which devices were on
+(lights, AC, appliances) while the hub was off, because only the hub was recording that.
+
 ## What the hub does in the background
 
 Work follows use. *In use* means someone made a request in the last 10 minutes (the app open on any device, or a Shortcut).
@@ -260,6 +360,8 @@ Google only lets outside apps control a Nest through **Device Access**, which ne
 3. **OAuth client:** *APIs & Services → Credentials → Create credentials → OAuth client ID → Web application*. Under *Authorized redirect URIs* add the hub's address with a trailing slash, exactly as Settings → Nest shows it (for example `https://your-mac.your-tailnet.ts.net/`). Copy the **client ID** and **client secret**. On *OAuth consent screen*, set the app to **In production** (in Testing, Google expires the link after 7 days); you can skip verification for your own account.
 4. **Device Access project:** in the Device Access console, *Create project*, paste the OAuth client ID, skip events. Copy the **project ID** (a UUID).
 5. Hub: **Settings → Nest**, paste the project ID, client ID and client secret, tap **Save and link**. Google asks which home and thermostat to share; tick the thermostat. You come back to the hub and it appears in Rooms.
+
+6. **Live events (optional):** in the Device Access project enable **Pub/Sub** with a topic in your Cloud project (grant `sdm-publisher@googlegroups.com` the *Pub/Sub Publisher* role on it) and give the topic a pull subscription. Paste the subscription path (`projects/<cloud-project>/subscriptions/<name>`) in Settings → Nest before linking. The link then also asks for Pub/Sub access, and the hub pulls events with your own Google account (no service-account key). Each change (heating or cooling starting or stopping, temperature, humidity, mode, setpoints, Eco) updates the thermostat at once and is logged to the HVAC samples, so run times are exact to the minute. Recent events: `GET /api/nest/events`.
 
 The hub reads the thermostat at most once a minute (Google limits calls); temperature taps are sent once you stop tapping. "Google no longer accepts the hub's Nest link" means the link was removed or expired: tap **Link again**.
 

@@ -24,6 +24,26 @@ log = logging.getLogger(__name__)
 REPO = Path(__file__).resolve().parent.parent
 SERVICE_LABEL = "local.smarthome.hub"
 BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,120}$")
+TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
+
+
+def changelog_section(text: str, version: str) -> tuple[str | None, str]:
+    """The heading after "## <version>" and the notes under it, from a CHANGELOG.md."""
+    title, lines, on = None, [], False
+    for line in text.splitlines():
+        if line.startswith("## v"):
+            if on:
+                break
+            if line[3:].split(" ", 1)[0] == version:
+                on, title = True, line[3:].strip()
+                continue
+        elif on:
+            lines.append(line)
+    return title, "\n".join(lines).strip()
+
+
+def version_key(tag: str) -> tuple[int, ...]:
+    return tuple(int(x) for x in tag[1:].split("."))
 GIT_TIMEOUT = 90
 PIP_TIMEOUT = 900
 
@@ -59,9 +79,13 @@ class Updater:
         if fetch:
             try:
                 await self.git("fetch", "--prune", "origin")
+                await self.git("fetch", "--tags", "--force", "origin")
             except HubError as exc:
                 fetch_error = exc.message
         branch = await self.git("rev-parse", "--abbrev-ref", "HEAD")
+        releases = await self.releases()
+        running_release = await self.git("describe", "--tags", "--exact-match", "--match", "v*", "HEAD", check=False)
+        running_release = running_release if TAG_RE.match(running_release or "") else None
         head = await self.git("log", "-1", "--format=%h\x1f%s\x1f%cr")
         short, subject, when = (head.split("\x1f") + ["", "", ""])[:3]
         dirty = [line[3:] for line in (await self.git("status", "--porcelain", "--untracked-files=no")).splitlines() if line.strip()]
@@ -81,18 +105,88 @@ class Updater:
             ahead, behind = (int(x) for x in counts.split())
             if behind:
                 incoming = (await self.git("log", "--format=%h %s", "-n", "15", f"HEAD..origin/{branch}")).splitlines()
-        return {"branch": branch, "commit": short, "subject": subject, "when": when, "dirty": dirty,
+        current_key = version_key(running_release) if running_release else None
+        if current_key is None:          # on a branch: the newest release this commit already contains
+            for r in releases:
+                if await self._contains(r["tag"]):
+                    current_key = version_key(r["tag"])
+                    break
+        for r in releases:
+            r["running"] = r["tag"] == running_release
+            r["newer"] = current_key is None or version_key(r["tag"]) > current_key
+        return {"release": running_release, "releases": releases, "detached": branch == "HEAD",
+                "branch": branch, "commit": short, "subject": subject, "when": when, "dirty": dirty,
                 "ahead": ahead, "behind": behind, "incoming": incoming, "branches": branches[:40],
                 "fetch_error": fetch_error, "service": self.under_launchd(), "job": self.job}
 
-    def start(self, branch: str, restart: bool) -> dict:
-        if not BRANCH_RE.match(branch) or branch.startswith("-") or ".." in branch:
+    async def _contains(self, tag: str) -> bool:
+        proc = await asyncio.create_subprocess_exec("git", "merge-base", "--is-ancestor", tag, "HEAD", cwd=self.repo,
+                                                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        return await proc.wait() == 0
+
+    async def releases(self) -> list[dict]:
+        """Version tags, newest first, each with its title and notes from that version's own CHANGELOG.md."""
+        out = await self.git("for-each-ref", "--format=%(refname:short)\x1f%(creatordate:short)", "refs/tags/v*", check=False)
+        found = []
+        for line in out.splitlines():
+            tag, day = (line.split("\x1f") + [""])[:2]
+            if TAG_RE.match(tag):
+                found.append((tag, day))
+        found.sort(key=lambda t: version_key(t[0]), reverse=True)
+        result = []
+        for tag, day in found[:30]:
+            text = await self.git("show", f"{tag}:CHANGELOG.md", check=False)
+            title, notes = changelog_section(text, tag) if "## v" in text else (None, "")
+            if not notes:                 # older tags: fall back to the tag's own message
+                notes = await self.git("tag", "-l", "--format=%(contents)", tag, check=False)
+            result.append({"tag": tag, "date": day, "title": title or tag, "notes": notes[:20000]})
+        return result
+
+    def start(self, branch: str | None, restart: bool, tag: str | None = None) -> dict:
+        if tag is not None:
+            if not TAG_RE.match(tag):
+                raise HubError(400, "That isn't a release tag (like v0.2.0).")
+        elif not branch or not BRANCH_RE.match(branch) or branch.startswith("-") or ".." in branch:
             raise HubError(400, "That isn't a branch name.")
         if self._task and not self._task.done():
             raise HubError(409, "An update is already running.")
-        self.job = {"state": "running", "branch": branch, "log": [], "started": time.time(), "restart": restart}
-        self._task = asyncio.create_task(self._update(branch, restart))
+        self.job = {"state": "running", "branch": tag or branch, "log": [], "started": time.time(), "restart": restart}
+        self._task = asyncio.create_task(self._install_tag(tag, restart) if tag else self._update(branch, restart))
         return self.job
+
+    async def _install_tag(self, tag: str, restart: bool) -> None:
+        """Move the hub to exactly that release (git checkout of the tag), install changed packages, restart."""
+        job = self.job
+        try:
+            await self.git("fetch", "--tags", "--force", "origin")
+            if not await self.git("rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}", check=False):
+                raise HubError(404, f"There's no release {tag}.")
+            dirty = (await self.git("status", "--porcelain", "--untracked-files=no")).strip()
+            if dirty:
+                raise HubError(409, "The Mac's copy has changes of its own, so nothing was changed. Commit or discard them first:\n" + dirty[:400])
+            before = await self.git("rev-parse", "HEAD")
+            await self.git("checkout", "--detach", f"refs/tags/{tag}")
+            after = await self.git("rev-parse", "HEAD")
+            self._say(f"Now on release {tag}." if before != after else f"Already on {tag}.")
+            if before != after:
+                changed = (await self.git("diff", "--name-only", before, after)).splitlines()
+                if "requirements.txt" in changed:
+                    self._say("requirements.txt changed: installing (this can take a few minutes)…")
+                    out = await self._run(self.python, "-m", "pip", "install", "-q", "-r", "requirements.txt", timeout=PIP_TIMEOUT)
+                    self._say("Packages installed." + (f"\n{out[-600:]}" if out else ""))
+            job["state"], job["changed"] = "done", before != after
+            if restart and before != after:
+                self._say("Restarting the hub…")
+                job["state"] = "restarting"
+                asyncio.get_running_loop().call_later(1.0, self.restart_now)
+        except HubError as exc:
+            job["state"], job["error"] = "failed", exc.message
+            self._say(exc.message)
+        except Exception as exc:  # noqa: BLE001
+            job["state"], job["error"] = "failed", str(exc)
+            self._say(f"{type(exc).__name__}: {exc}")
+        finally:
+            job["finished"] = time.time()
 
     def _say(self, line: str) -> None:
         self.job["log"].append(line)

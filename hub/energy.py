@@ -72,6 +72,10 @@ class EnergyStore:
                             "ON CONFLICT(slot) DO UPDATE SET kwh = excluded.kwh", list(rows))
         self.db.commit()
 
+    def last_interval_day(self) -> date | None:
+        row = self.db.execute("SELECT max(substr(slot, 1, 10)) AS d FROM energy_interval").fetchone()
+        return date.fromisoformat(row["d"]) if row and row["d"] else None
+
     def interval_days(self, since: date) -> set[str]:
         rows = self.db.execute("SELECT DISTINCT substr(slot, 1, 10) AS d FROM energy_interval WHERE slot >= ?",
                                (since.isoformat(),))

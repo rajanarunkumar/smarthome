@@ -230,11 +230,20 @@ class Chat:
         self._openai_factory = openai_factory
         self._conversations: dict[str, dict] = {}
         self._plans: dict[str, dict] = {}
+        self.running = 0          # answers being worked on now; the local AI queue holds back idle-time work meanwhile
 
     def keys(self) -> dict[str, bool]:
         return {"gemini": bool((self.hub.secrets.get("gemini") or {}).get("api_key")),
                 "claude": bool(self.hub.secrets.get("anthropic_api_key")),
-                "openai": bool((self.hub.secrets.get("openai") or {}).get("api_key"))}
+                "openai": bool((self.hub.secrets.get("openai") or {}).get("api_key")),
+                "local": bool(self._local_models())}
+
+    def _machines(self) -> Any:
+        return getattr(self.hub, "machines", None)
+
+    def _local_models(self) -> dict[str, list[str]]:
+        m = self._machines()
+        return m.models() if m is not None else {}
 
     def _openai_models(self) -> list[str]:
         return list((self.hub.secrets.get("openai") or {}).get("models") or [])
@@ -257,6 +266,8 @@ class Chat:
         out.update({k: v for k, v in MODEL_CHOICES.items() if not k.startswith("gemini:")})
         for m in self._openai_models():
             out[f"openai:{m}"] = f"OpenAI {m} · paid"
+        for model, where in self._local_models().items():
+            out[f"local:{model}"] = f"{model} · local on {', '.join(where)}, free"
         return out
 
     async def connect_openai(self, key: str) -> list[str]:
@@ -312,6 +323,8 @@ class Chat:
         if not chosen and cfg.get("provider"):               # "use this provider": its quick or thorough model
             chosen = {("gemini", "quick"): "gemini:" + self._gemini_model(), ("gemini", "thorough"): "gemini:" + self._gemini_thorough(),
                       ("claude", "quick"): "claude:claude-haiku-5-5", ("claude", "thorough"): f"claude:{MODEL}"}.get((cfg["provider"], mode))
+        if chosen and chosen.startswith("local:") and chosen[6:] not in self._local_models():
+            chosen = None
         if chosen and keys.get(chosen.split(":", 1)[0]) and not (chosen.startswith("openai:") and chosen[7:] not in self._openai_models()) \
                 and not (chosen.startswith("gemini:") and not self._gemini_ok(chosen[7:])):
             return chosen
@@ -322,8 +335,10 @@ class Chat:
         oa = self._openai_models()
         oa_quick = next((m for m in oa if "mini" in m), oa[0] if oa else None)
         oa_thorough = next((m for m in oa if "mini" not in m and "nano" not in m), oa[0] if oa else None)
-        order = (["gemini:" + self._gemini_model(), "claude:claude-haiku-5-5", f"openai:{oa_quick}"] if mode == "quick"
-                 else [f"claude:{MODEL}", f"openai:{oa_thorough}", "gemini:" + self._gemini_thorough()])
+        machines = self._machines()
+        local = f"local:{machines.default_model('quick')}" if machines is not None and machines.default_model("quick") else "local:None"
+        order = ([local, "gemini:" + self._gemini_model(), "claude:claude-haiku-5-5", f"openai:{oa_quick}"] if mode == "quick"
+                 else [f"claude:{MODEL}", f"openai:{oa_thorough}", "gemini:" + self._gemini_thorough(), local])
         return next((m for m in order if keys[m.split(":", 1)[0]] and not m.endswith(":None")), None)
 
     def _gemini_model(self) -> str:
@@ -518,6 +533,8 @@ class Chat:
         if model:
             if model not in self.catalog() and not model.startswith("gemini:gemini-"):
                 raise HubError(400, f"Unknown model {model}")
+            if model.startswith("local:") and model[6:] not in self._local_models():
+                raise HubError(409, f"No local AI machine has {model[6:]} downloaded (Settings → Local AI).")
             if not self.keys().get(model.split(":", 1)[0]):
                 raise HubError(409, f"There's no {model.split(':', 1)[0].title()} key saved in Settings.")
         spec = model or self.model_for(mode)
@@ -543,14 +560,23 @@ class Chat:
         notes = "".join(f"\n[{n}]" for n in conv.pop("notes", []))
         prompt = f"[Now: {now}]{recap}{notes}\n{text.strip()}"
         turn: dict = {"done": [], "plan": None}
-        if provider == "gemini":
-            reply = await self._gemini_loop(conv["messages"], prompt, turn, model_id)
-            if turn.get("model_used"):
-                spec, model_id = "gemini:" + turn["model_used"], turn["model_used"]
-        elif provider == "openai":
-            reply = await self._openai_loop(conv["messages"], prompt, turn, model_id, EFFORT[mode])
-        else:
-            reply = await self._claude_loop(conv["messages"], prompt, turn, model_id, EFFORT[mode])
+        self.running += 1
+        try:
+            if provider == "gemini":
+                reply = await self._gemini_loop(conv["messages"], prompt, turn, model_id)
+                if turn.get("model_used"):
+                    spec, model_id = "gemini:" + turn["model_used"], turn["model_used"]
+            elif provider == "openai":
+                reply = await self._openai_loop(conv["messages"], prompt, turn, model_id, EFFORT[mode])
+            elif provider == "local":
+                reply = await self._local_loop(conv["messages"], prompt, turn, model_id)
+            else:
+                reply = await self._claude_loop(conv["messages"], prompt, turn, model_id, EFFORT[mode])
+        finally:
+            self.running -= 1
+            q = getattr(self.hub, "jobs", None)
+            if q is not None:
+                q.poke()
         reply = reply or "Done."
         conv["transcript"].append((text.strip()[:500], reply[:800]))
         if turn["plan"]:
@@ -558,8 +584,12 @@ class Chat:
         plan = turn["plan"]
         if turn.get("model_note"):
             reply += f"\n\n({turn['model_note']})"
+        if turn.get("machine"):
+            spec_label = f" on {turn['machine']}"
+        else:
+            spec_label = ""
         return {"conversation_id": conversation_id, "reply": reply, "done": turn["done"], "provider": provider,
-                "model": spec, "model_label": self.catalog().get(spec, model_id).split(" · ")[0], "mode": mode,
+                "model": spec, "model_label": self.catalog().get(spec, model_id).split(" · ")[0] + spec_label, "mode": mode,
                 "plan": {k: plan[k] for k in ("id", "summary", "changes", "problems")} if plan else None}
 
     async def _tool_result(self, name: str, args: dict, turn: dict) -> tuple[str, bool]:
@@ -679,21 +709,48 @@ class Chat:
             del contents[start:]
             raise HubError(*gemini_error(exc, model)) from exc
 
-    async def _openai_loop(self, messages: list, prompt: str, turn: dict, model: str, effort: str = "medium") -> str:
-        """The same tools through OpenAI's Chat Completions function calling."""
+    async def _local_loop(self, messages: list, prompt: str, turn: dict, model: str) -> str:
+        """Ask Home on a local Mac through Ollama's OpenAI-compatible API: the quick Mac first; if it has dropped
+        off, the next machine that has the model."""
         import openai
-        key = (self.hub.secrets.get("openai") or {}).get("api_key")
-        if not key:
-            raise HubError(409, "Add an OpenAI key in Settings → Ask Home first.")
-        client = self._openai_factory(key) if self._openai_factory else openai.AsyncOpenAI(api_key=key)
+        machines = self._machines()
+        tried = []
+        for m in machines.candidates(model, ("quick", "both", "background")):
+            machines.inflight[m["id"]] = machines.inflight.get(m["id"], 0) + 1
+            try:
+                client = self._openai_factory(m) if self._openai_factory else machines.client(m)
+                reply = await self._openai_loop(messages, prompt, turn, model, None, client=client, local=m["name"])
+                turn["machine"] = m["name"]
+                return reply
+            except HubError as exc:
+                if exc.status != 504:
+                    raise
+                machines.mark_offline(m["id"], "didn't answer Ask Home")
+                tried.append(m["name"])
+            finally:
+                machines.inflight[m["id"]] = max(0, machines.inflight.get(m["id"], 1) - 1)
+        raise HubError(504, f"No local AI machine with {model} answered" + (f" (tried {', '.join(tried)})." if tried else ".")
+                       + " Check that Ollama is running, or pick a cloud model.")
+
+    async def _openai_loop(self, messages: list, prompt: str, turn: dict, model: str, effort: str | None = "medium",
+                           client: Any = None, local: str | None = None) -> str:
+        """The same tools through OpenAI's Chat Completions function calling (also Ollama's, for local models)."""
+        import openai
+        if client is None:
+            key = (self.hub.secrets.get("openai") or {}).get("api_key")
+            if not key:
+                raise HubError(409, "Add an OpenAI key in Settings → Ask Home first.")
+            client = self._openai_factory(key) if self._openai_factory else openai.AsyncOpenAI(api_key=key)
+        name = local or "OpenAI"
         start = len(messages)
         if not messages:
             messages.append({"role": "system", "content": SYSTEM})
         messages.append({"role": "user", "content": prompt})
         try:
             for _ in range(MAX_ROUNDS):
+                kw = {"reasoning_effort": effort} if effort else {}
                 response = await _openai_create(client, model=model, messages=messages, tools=OPENAI_TOOLS,
-                                                reasoning_effort=effort, max_completion_tokens=16000)
+                                                max_completion_tokens=16000, **kw)
                 msg = response.choices[0].message
                 calls = list(msg.tool_calls or [])
                 entry: dict = {"role": "assistant", "content": msg.content}
@@ -722,13 +779,15 @@ class Chat:
             raise HubError(429, "OpenAI is limiting requests right now. Try again in a minute.") from exc
         except openai.NotFoundError as exc:
             del messages[start:]
+            if local:
+                raise HubError(400, f"{model} isn't downloaded on {local}. Run ollama pull {model} there.") from exc
             raise HubError(400, f"OpenAI model {model} isn't available to this key. Choose another in Settings → Ask Home.") from exc
         except openai.APIStatusError as exc:
             del messages[start:]
-            raise HubError(502, f"OpenAI couldn't answer ({exc.status_code}).") from exc
-        except openai.APIConnectionError as exc:
+            raise HubError(502, f"{name} couldn't answer ({exc.status_code}).") from exc
+        except (openai.APIConnectionError, openai.APITimeoutError) as exc:
             del messages[start:]
-            raise HubError(504, "Couldn't reach OpenAI. Check the Mac's internet connection.") from exc
+            raise HubError(504, f"Couldn't reach {local}." if local else "Couldn't reach OpenAI. Check the Mac's internet connection.") from exc
 
 
 OPENAI_TOOLS = [{"type": "function", "function": {"name": t["name"], "description": t["description"],

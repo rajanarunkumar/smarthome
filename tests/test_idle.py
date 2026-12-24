@@ -117,3 +117,30 @@ def test_lennox_and_rainbird_slow_down_when_idle():
     assert rb._watch_seconds() == rainbird_adapter.IDLE_WATCH_SECONDS
     assert lennox_adapter.IDLE_POLL_SECONDS > lennox_adapter.CLOUD_POLL_SECONDS
     assert app_module.COLLECT_SECONDS == 4 * 3600
+
+
+def test_a_hub_that_was_off_for_a_month_catches_up_the_whole_gap(env, monkeypatch):
+    from datetime import date, timedelta
+    hub, client, token = env
+    today = date.today()
+    monkeypatch.setattr(type(hub.water), "active", property(lambda self: True))
+    monkeypatch.setattr(type(hub.smt), "active", property(lambda self: True))
+    assert hub.catch_up_days() == app_module.FIRST_BACKFILL_DAYS + 1            # nothing stored yet
+    hub.history.put_water_daily([((today - timedelta(days=31)).isoformat(), 120.0)])
+    hub.energy.put_intervals([((today - timedelta(days=29)).isoformat() + "T23:45", 0.3)])
+    assert hub.catch_up_days() == 32                                           # the older of the two, plus today
+    hub.history.put_water_daily([((today - timedelta(days=1)).isoformat(), 90.0)])
+    hub.energy.put_intervals([((today - timedelta(days=1)).isoformat() + "T23:45", 0.3)])
+    assert hub.catch_up_days() == 3                                            # up to date: the usual 3 days
+    hub.history.db.execute("DELETE FROM water_daily")
+    hub.history.put_water_daily([((today - timedelta(days=400)).isoformat(), 1.0)])
+    assert hub.catch_up_days() == app_module.CATCH_UP_MAX_DAYS
+
+    asked = []
+
+    async def collect_once(days=3):
+        asked.append(days)
+        return {"problems": []}
+    monkeypatch.setattr(hub, "collect_once", collect_once)
+    r = client.post("/api/backfill", headers=token).json()
+    assert r["days"] == app_module.CATCH_UP_MAX_DAYS and asked == [app_module.CATCH_UP_MAX_DAYS]
