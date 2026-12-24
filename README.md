@@ -185,6 +185,37 @@ The hub only ever needs a **token**, never your LG password, so there is nothing
 1. Open **connect-pat.lgthinq.com** and choose the same sign-in you use in the ThinQ app (for example **Continue with Google**) if it's offered.
 2. Community reports say that page may accept only an LG email-and-password account (LG doesn't confirm this either way). If so: create an ordinary LG account (email + password), **invite it as a member of your home in the ThinQ app** (the menu name varies by app version), and make the token with that account. I haven't verified that appliances shared this way show up in LG's API, so check the Settings card says how many appliances it found.
 
+## Local AI on your own Macs (Settings → Local AI)
+
+Ask Home, photo checks and (later) camera events can run on models on your own Macs with
+[Ollama](https://ollama.com): free, and nothing leaves the house. Each Mac has a role:
+
+- **Quick** (the Apple-silicon Mac): answers Ask Home. Once a quick Mac is added, its model is the default for
+  everyday commands; reviews still default to Claude if you have a key. Change either in Settings → Ask Home.
+- **Background** (a Mac with lots of memory, e.g. an Intel Mac with 64 GB): takes queued work.
+- **Both**.
+
+Setup on each Mac:
+
+1. Install Ollama and download a model, e.g. `ollama pull gemma4:12b` (Apple silicon, 32 GB) or
+   `ollama pull gemma4:26b` (64 GB, runs on the processor). Check the exact tags at ollama.com/library/gemma4.
+2. Memory is used only while there's work: Ollama frees a model a few minutes after its last request. Set the
+   time with `launchctl setenv OLLAMA_KEEP_ALIVE 5m` and restart Ollama.
+3. **The hub's own Mac:** add `127.0.0.1:11434`.
+   **Another Mac:** Ollama has no password, so let it listen only on its Tailscale address:
+   `launchctl setenv OLLAMA_HOST 100.x.y.z:11434` (that Mac's Tailscale IP), restart Ollama, then add
+   `100.x.y.z:11434` in the hub.
+
+**Admin → AI jobs** shows the queue. Priorities:
+
+- **Now:** run first, on any machine that has the model.
+- **Soon:** event checks; the background Mac, or the quick one when it isn't answering Ask Home.
+- **When idle:** reviews and summaries; only when nothing more urgent is waiting, the hub isn't collecting
+  history, and, on the quick Mac, nobody has used the app for 10 minutes.
+
+Each machine runs one job at a time. A job whose Mac drops off goes back in the queue and runs elsewhere (3 tries).
+If the quick Mac doesn't answer Ask Home, the next Mac with the same model does.
+
 ## Reviewing the stored data (Admin → Data)
 
 Every table the hub keeps on the Mac, which is exactly what each backup contains, with row counts and date ranges.

@@ -48,6 +48,7 @@ from .telemetry import Telemetry
 from .mcp_clients import McpClients
 from . import backup as backup_mod
 from .chat import GEMINI_MODEL, Chat
+from .localai import JobQueue, Machines
 from .updater import Updater
 from .config import Secrets, data_dir
 from . import weather as weather_api
@@ -121,6 +122,10 @@ class Hub:
         self.scheduler = HubScheduler(self.store.db, self._apply)
         self.adapters.append(self.scheduler)
         self.last_devices: dict[str, Device] = {}
+        self.machines = Machines(self.secrets)
+        self.collecting = False
+        self.jobs = JobQueue(self.store.db, self.machines, gates=lambda: {
+            "chat_running": self.chat.running > 0, "collecting": self.collecting, "in_use": self.in_use()})
         self.chat = Chat(self)
         self.ha.on_change = lambda eid, old, new: self.device_cache.invalidate("ha")
         self.apply_migration()
@@ -243,7 +248,12 @@ class Hub:
                 days = self.catch_up_days()
                 if days > 3:
                     log.warning("History: catching up %d days of water and electricity data", days)
-                report = await self.collect_once(days=days)
+                self.collecting = True
+                try:
+                    report = await self.collect_once(days=days)
+                finally:
+                    self.collecting = False
+                    self.jobs.poke()
                 for p in report["problems"]:
                     log.warning("History: %s", p)
                 self.telemetry.job("history collector", started, (time.monotonic() - t0) * 1000,
@@ -374,6 +384,7 @@ class Hub:
     def start_background(self) -> None:
         self.flowtests.start()
         self.backups.start()
+        self.jobs.start()
         self.irrigation.start()
         self._collector = asyncio.create_task(self._collect_loop())
         self._recorder = asyncio.create_task(self._record_loop())
@@ -638,6 +649,8 @@ async def lifespan(app: FastAPI):
     hub.irrigation.close()
     hub.flowtests.close()
     hub.backups.close()
+    hub.jobs.close()
+    await hub.machines.close()
     for task in (hub._collector, hub._recorder, hub._warmer, hub._meter_filler):
         if task:
             task.cancel()
@@ -1428,7 +1441,7 @@ class ChatIn(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
     conversation_id: str | None = Field(None, max_length=40)
     mode: Literal["auto", "quick", "thorough"] = "auto"
-    model: str | None = Field(None, max_length=60, pattern=r"^(gemini|claude|openai):[a-z0-9.\-]+$")   # this message only
+    model: str | None = Field(None, max_length=120, pattern=r"^((gemini|claude|openai):[a-z0-9.\-]+|local:[A-Za-z0-9.\-_:/]+)$")   # this message only
 
 
 class PlanApplyIn(BaseModel):
@@ -1443,6 +1456,85 @@ async def chat_send(request: Request, body: ChatIn):
 @app.post("/api/chat/plans/{plan_id}/apply")
 async def chat_apply(request: Request, plan_id: str, body: PlanApplyIn = Body(PlanApplyIn())):
     return await hub_of(request).chat.apply_plan(plan_id, body.only)
+
+
+# Local AI: the Macs running Ollama, and the job queue that spreads work across them
+class MachineIn(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+    url: str = Field(min_length=4, max_length=120)
+    role: Literal["quick", "background", "both"] = "both"
+    model: str | None = Field(None, max_length=100, pattern=r"^[A-Za-z0-9.\-_:/]+$")
+
+
+class JobIn(BaseModel):
+    prompt: str = Field(min_length=1, max_length=8000)
+    priority: Literal[1, 2, 3] = 1
+    model: str | None = Field(None, max_length=100, pattern=r"^[A-Za-z0-9.\-_:/]+$")
+    image_b64: str | None = Field(None, max_length=12_000_000)
+    label: str | None = Field(None, max_length=120)
+
+
+@app.get("/api/ai/machines")
+async def ai_machines(request: Request, fresh: bool = False):
+    hub = hub_of(request)
+    machines = await hub.machines.check_all() if fresh else [hub.machines.describe(m) for m in hub.machines.all()]
+    return {"machines": machines, "roles": ["quick", "background", "both"]}
+
+
+@app.post("/api/ai/machines")
+async def ai_machine_add(request: Request, body: MachineIn):
+    _email(request)                      # the hub will make requests to this address: a signed-in person only
+    hub = hub_of(request)
+    m = await hub.machines.save(body.name, body.url, body.role, body.model)
+    hub.jobs.poke()
+    return m
+
+
+@app.put("/api/ai/machines/{machine_id}")
+async def ai_machine_update(request: Request, machine_id: str, body: MachineIn):
+    _email(request)
+    hub = hub_of(request)
+    m = await hub.machines.save(body.name, body.url, body.role, body.model, machine_id=machine_id)
+    hub.jobs.poke()
+    return m
+
+
+@app.delete("/api/ai/machines/{machine_id}")
+async def ai_machine_remove(request: Request, machine_id: str):
+    _email(request)
+    hub_of(request).machines.remove(machine_id)
+    return {"ok": True}
+
+
+@app.get("/api/ai/jobs")
+async def ai_jobs(request: Request, status: str | None = None, limit: int = 100):
+    return hub_of(request).jobs.recent(max(1, min(limit, 500)), status)
+
+
+@app.post("/api/ai/jobs")
+async def ai_job_add(request: Request, body: JobIn):
+    """Queue a prompt (optionally with a photo). Used by the Test button; cameras and photo checks add their own."""
+    hub = hub_of(request)
+    payload = {"prompt": body.prompt, **({"image_b64": body.image_b64} if body.image_b64 else {})}
+    job_id = hub.jobs.add("image" if body.image_b64 else "prompt", payload, body.priority, body.label or body.prompt[:60], body.model)
+    return hub.jobs.get(job_id)
+
+
+@app.get("/api/ai/jobs/{job_id}")
+async def ai_job(request: Request, job_id: int):
+    return hub_of(request).jobs.get(job_id)
+
+
+@app.post("/api/ai/jobs/{job_id}/cancel")
+async def ai_job_cancel(request: Request, job_id: int):
+    hub_of(request).jobs.cancel(job_id)
+    return {"ok": True}
+
+
+@app.post("/api/ai/jobs/{job_id}/retry")
+async def ai_job_retry(request: Request, job_id: int):
+    hub_of(request).jobs.retry(job_id)
+    return {"ok": True}
 
 
 # Smart Life (Tuya): the owner's own Tuya IoT project, linked to their Smart Life account
@@ -1938,8 +2030,8 @@ class ChatSettingsIn(BaseModel):
     gemini_key: str | None = None
     model: str | None = Field(None, min_length=3, max_length=60, pattern=r"^[a-z0-9.\-]+$")
     openai_key: str | None = None
-    quick: str | None = Field(None, max_length=60)      # "provider:model" for everyday commands
-    thorough: str | None = Field(None, max_length=60)   # "provider:model" for reviews and questions
+    quick: str | None = Field(None, max_length=120)      # "provider:model" for everyday commands
+    thorough: str | None = Field(None, max_length=120)   # "provider:model" for reviews and questions
     photo_model: str | None = Field(None, max_length=40)
 
     @field_validator("gemini_key", mode="before")
@@ -2050,6 +2142,7 @@ STORED_SETTINGS = {
     "ring": ("Ring sign-in token (not the password)", "key"),
     "gemini": ("Google Gemini API key (Ask Home)", "key"),
     "openai": ("OpenAI API key and its chat models (Ask Home)", "key"),
+    "ai_machines": ("Local AI machines (Ollama addresses, roles, models)", "config"),
     "chat": ("Ask Home: which models answer", "config"),
     "photo_model": ("Photo analysis: which Claude model", "config"),
     "lennox": ("Lennox iComfort email and password (or thermostat address)", "password"),
@@ -2072,6 +2165,7 @@ DATA_GROUPS = {
     "Electricity bills": ["bills"],
     "Zone photos": ["zone_photos"],
     "Backup log": ["backups"],
+    "Local AI jobs": ["ai_jobs"],
 }
 
 

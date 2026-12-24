@@ -108,6 +108,7 @@ function drawAdmin() {
       <button class="pill" data-update-open>Update…</button>
       <button class="pill" data-log-open>Log</button>
       <button class="pill" data-data-open>Data</button>
+      <button class="pill" data-jobs-open>AI jobs</button>
       <button class="pill" data-profile>What's using CPU?</button>
       <button class="pill danger" data-restart>Restart hub</button>
     </div>

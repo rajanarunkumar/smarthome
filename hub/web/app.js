@@ -936,6 +936,7 @@ function renderSettings() {
       `${rainbird.paused ? "Paused: " + esc(rainbird.watch_error || "") : `${esc(rainbird.host || "")} · ${rainbird.zones ?? 0} zone(s)`}`, "rainbird",
       `<button class="pill" id="rainbird-test">Test</button>`)}
     ${chatSettingsCard()}
+    ${localAiCard()}
     <div class="section-title"><span>Photo analysis (optional)</span></div>
     <div class="card">${state.status?.claude?.connected ? `
       <div class="row"><div class="main"><span class="name">Claude is on</span>

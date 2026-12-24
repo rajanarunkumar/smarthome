@@ -164,3 +164,20 @@ See `.claude/NEXT.md`.
   3 to 90 days. Used at start, every 4 h, and by /api/backfill.
 - Postgres: dropped (user's decision, Dec 24). Stay on on-disk SQLite (WAL, NORMAL) with the nightly encrypted S3
   backup.
+
+## Local AI machines and job queue (Dec 24)
+- `hub/localai.py`: `Machines` (secrets "ai_machines": id, name, url, role quick|background|both, model; health from
+  Ollama /api/tags and /api/ps, cached 120 s, re-checked every 5 min; `inflight` per machine) and `JobQueue`
+  (SQLite `ai_jobs`; priorities 1 now, 2 soon, 3 when idle; gates from Hub: chat.running, collecting, in_use; one job
+  per machine; a connection failure requeues up to 3 tries; running jobs are requeued at start; `model` is the
+  requested model, `used_model` what ran). Handlers: prompt, image (OpenAI-style image_url data URL). `done_hooks`
+  per kind, for the camera and photo-check producers to come.
+- Ask Home provider "local:<ollama model>" in chat.py: `_local_loop` tries candidates (quick, both, background) and
+  reuses `_openai_loop` with an Ollama /v1 client and no reasoning_effort. It is first in the quick order.
+- Routes `/api/ai/machines` (adding, changing or removing a machine needs an email session, because the hub will
+  call that address) and `/api/ai/jobs` (+ /{id}, /cancel, /retry). UI in hub/web/localai.js: the Settings card and
+  Admin → AI jobs.
+- Next: zone photo checks as queued "image" jobs on the local model; then the camera (confirm it's a DeepLens):
+  frames on motion as priority-2 jobs.
+- User's hardware: M1 Pro 32 GB (quick, gemma4:12b) and an Intel 8-core, 64 GB (background, gemma4:26b).
+  Recommended moving the HA VM to the Intel Mac.
