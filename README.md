@@ -185,6 +185,22 @@ The hub only ever needs a **token**, never your LG password, so there is nothing
 1. Open **connect-pat.lgthinq.com** and choose the same sign-in you use in the ThinQ app (for example **Continue with Google**) if it's offered.
 2. Community reports say that page may accept only an LG email-and-password account (LG doesn't confirm this either way). If so: create an ordinary LG account (email + password), **invite it as a member of your home in the ThinQ app** (the menu name varies by app version), and make the token with that account. I haven't verified that appliances shared this way show up in LG's API, so check the Settings card says how many appliances it found.
 
+## Reviewing the stored data (Admin → Data)
+
+Every table the hub keeps on the Mac, which is exactly what each backup contains, with row counts and date ranges.
+Tap a table for a grid: click a column to sort (again to reverse), type in the filter under a column (`dryer`
+contains, `=Dryer`, `!=Dryer`, `>1.5`, `<=0.2`, `empty`, `!empty`), search all columns, group by a column with a count
+plus sum/avg/min/max of number columns, hide columns, and download what you see as CSV. Queries run on the hub on a
+separate read-only connection, so big tables stay fast and browsing can't touch the data. Sign-in tables are counted
+but not shown, and columns that hold tokens or keys are masked.
+
+**Check the backup** builds tonight's backup exactly as it would be uploaded, encrypts it, opens it again with this
+Mac's key and compares every table, the settings file and the photos with the live data. (The hub's S3 key can only
+upload, so it can't read a backup back from S3.)
+
+Backups run nightly at 3:30, and at once whenever the last good one is more than a day old, for example when the Mac
+comes back after being off. Admin shows a warning when there has been no good backup for over a day.
+
 ## After the hub was off
 
 When the hub starts, and on every 4-hourly collection, it fetches water and electricity from the day after its newest

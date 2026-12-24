@@ -153,16 +153,26 @@ def explain(exc: Exception, cfg: dict) -> str:
     return f"S3 upload failed: {exc}"
 
 
+OVERDUE_HOURS = 24
+
+
 def should_run(now: datetime, last_ok: datetime | None, last_attempt: datetime | None) -> bool:
-    """Once a day after 03:30; after a failure, try again hourly until it works."""
+    """Once a day after 03:30. If the last good backup is more than a day old (the Mac was off or asleep, or there has
+    never been one), at once, whatever the time. After a failure, again hourly until it works."""
+    failed_recently = bool(last_attempt and (last_ok is None or last_attempt > last_ok)
+                           and (now - last_attempt).total_seconds() < RETRY_AFTER_FAILURE_MINUTES * 60)
+    if failed_recently:
+        return False
+    if last_ok is None or (now - last_ok).total_seconds() >= OVERDUE_HOURS * 3600:
+        return True
     if (now.hour, now.minute) < (RUN_HOUR, RUN_MINUTE):
         return False
-    if last_ok and last_ok.date() == now.date():
-        return False
-    if last_attempt and (now - last_attempt).total_seconds() < RETRY_AFTER_FAILURE_MINUTES * 60 \
-            and last_attempt.date() == now.date():
-        return False
-    return True
+    return last_ok.date() != now.date()
+
+
+def overdue(now: datetime, last_ok: datetime | None) -> bool:
+    """No good backup in the last 26 hours (a day plus slack for the 03:30 run)."""
+    return last_ok is None or (now - last_ok).total_seconds() > (OVERDUE_HOURS + 2) * 3600
 
 
 class Backups:
@@ -182,6 +192,12 @@ class Backups:
     @property
     def active(self) -> bool:
         return bool(self.config.get("bucket"))
+
+    def health(self, now: datetime | None = None) -> dict:
+        """For Admin and Settings: is there a recent good backup?"""
+        last_ok = self._last(ok=True)
+        return {"configured": self.active, "last_ok_at": last_ok.isoformat(timespec="minutes") if last_ok else None,
+                "overdue": self.active and overdue(now or datetime.now(), last_ok)}
 
     def history(self, limit: int = 10) -> list[dict]:
         return [dict(r) for r in self.db.execute("SELECT * FROM backups ORDER BY id DESC LIMIT ?", (limit,))]

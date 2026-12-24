@@ -2082,6 +2082,72 @@ def _size(path) -> int:
         return 0
 
 
+# Admin → Data: every table the hub keeps (what each backup contains), queried like a grid, and a backup check
+def _data_query(request: Request, table: str, export: bool = False) -> dict:
+    import json as _json
+    from . import databrowser
+    _email(request)
+    qp = request.query_params
+    try:
+        filters = _json.loads(qp.get("filters") or "{}")
+        aggs = _json.loads(qp.get("aggs") or "{}")
+    except ValueError as exc:
+        raise HubError(400, "filters and aggs must be JSON objects") from exc
+    if not isinstance(filters, dict) or not isinstance(aggs, dict):
+        raise HubError(400, "filters and aggs must be JSON objects")
+    db = _read_only_db()
+    try:
+        return databrowser.query(db, table, offset=max(0, int(qp.get("offset", 0) or 0)),
+                                 limit=int(qp.get("limit", 100) or 100), q=qp.get("q") or None, sort=qp.get("sort") or None,
+                                 direction=qp.get("dir", "desc"), filters=filters, group=qp.get("group") or None,
+                                 aggs=aggs, export=export)
+    finally:
+        db.close()
+
+
+def _read_only_db() -> sqlite3.Connection:
+    """A separate read-only connection: browsing can't block or change the hub's own writes."""
+    return sqlite3.connect(f"file:{data_dir() / 'hub.db'}?mode=ro", uri=True, timeout=15)
+
+
+@app.get("/api/admin/data")
+async def admin_data_tables(request: Request):
+    from . import databrowser
+    _email(request)
+    hub = hub_of(request)
+    def list_tables():
+        db = _read_only_db()
+        try:
+            return databrowser.tables(db, DATA_GROUPS)
+        finally:
+            db.close()
+    return {"tables": await asyncio.to_thread(list_tables),
+            "backups": hub.backups.history(5) if hub.backups.active else [], "backup_configured": hub.backups.active}
+
+
+@app.get("/api/admin/data/{table}.csv")
+async def admin_data_csv(request: Request, table: str):
+    from . import databrowser
+    result = await asyncio.to_thread(_data_query, request, table, True)
+    return Response(databrowser.to_csv(result), media_type="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="{table}.csv"', "Cache-Control": "no-store"})
+
+
+@app.get("/api/admin/data/{table}")
+async def admin_data_rows(request: Request, table: str):
+    return await asyncio.to_thread(_data_query, request, table)
+
+
+@app.post("/api/admin/data/verify")
+async def admin_data_verify(request: Request):
+    """Build tonight's backup, encrypt it, decrypt it with this Mac's key and compare it with the live database."""
+    from . import databrowser
+    _email(request)
+    hub = hub_of(request)
+    return await asyncio.to_thread(databrowser.verify_backup, data_dir(), hub.store.db,
+                                   (hub.backups.config or {}).get("include_photos", True))
+
+
 @app.get("/api/storage")
 async def storage(request: Request):
     hub = hub_of(request)
@@ -2120,7 +2186,7 @@ async def backup_status(request: Request):
         "configured": b.active, "bucket": cfg.get("bucket"), "region": cfg.get("region"), "prefix": cfg.get("prefix"),
         "include_photos": cfg.get("include_photos", True), "own_keys": bool(cfg.get("access_key_id")),
         "last_ok": next((h for h in history if h["ok"]), None), "last": history[0] if history else None,
-        "history": history, "runs_at": "3:30 AM",
+        "history": history, "runs_at": "3:30 AM", **b.health(),
     }
 
 
@@ -2266,6 +2332,7 @@ async def admin_telemetry(request: Request):
         pass
     return {
         "now": time.time(), "process": t.process(), "host": t.host(), "loop": t.loop(),
+        "backup": hub.backups.health(),
         "in_use": hub.in_use(), "idle_for_s": None if hub.in_use() or hub.last_use == float("-inf") else round(time.monotonic() - hub.last_use),
         "requests": {"per_min": t.requests_per_minute(), "routes": t.routes_report(), "slow": list(t.slow)[::-1]},
         "brands": brands, "caches": [c.snapshot() for c in hub.caches.values()],

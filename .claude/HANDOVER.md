@@ -148,3 +148,19 @@ See `.claude/NEXT.md`.
 - **Smart Life / Tuya** (user's blinds): `hub/adapters/tuya_adapter.py` with tinytuya Cloud against the user's own Tuya IoT project (Access ID/Secret, region); deliberately not Home Assistant's QR client id. Kinds: blind (cl/clkg/mc: control open/stop/close, percent_control/percent_state, per-device reversed), plug, light. `StateIn.position`. Room all-on/off skips blinds. One list call per minute, cloud brand in idle policy. Untested against the real account.
 - Plan for moving devices to Home Assistant and keeping the hub for insights: docs/PLAN-HOME-ASSISTANT.md (proposal; user decisions pending on HA hardware, control app, Alexa/Google, chat).
 - **HA migration built (phase 3 start):** `HomeAssistant` adapter (brand `ha`, ids `ha:<entity_id>`, serves only brands in `ha.moved`), `hub/migration.py` (GUIDE per brand, STAYS, hints, report/set_source/remove_from_hub), routes `/api/ha/account`, `/api/migration*` (remove needs a signed-in person and HA entities present), `Hub.active_adapters` skips moved brands, UI `hub/web/ha.js`. Tested against a fake HA (aiohttp). Not yet against the user's real HA (VM not installed yet). Open: Rain Bird run log from HA events; carrying insight history across device id changes.
+
+## Admin → Data, backup check, overdue backups (Dec 24)
+- `hub/databrowser.py`: tables (counts, date range per time column), `query()` with sort, per-column filters
+  (contains, =, !=, >, >=, <, <=, empty, !empty), search, group by + sum/avg/min/max, CSV export (200k-row cap).
+  Sign-in tables are hidden; columns matching SECRET_COLUMN are masked and can't be sorted, filtered or grouped.
+  Routes `/api/admin/data`, `/api/admin/data/{table}`, `/api/admin/data/{table}.csv`, `POST /api/admin/data/verify`.
+  All need an email session and use their own read-only SQLite connection.
+- `verify_backup` builds the real archive, encrypts and decrypts it with backup.key, and compares row counts, the
+  settings file and the photos. S3 is never read: the hub key is PutObject only.
+- `backup.should_run`: runs at once when the last good backup is 24 h old or there is none (the Mac was off), else
+  03:30 daily; retries hourly after a failure. `Backups.health()` gives `overdue` (more than 26 h); Admin shows a banner.
+- UI in `hub/web/data.js`; the Data pill is in Admin.
+- Collector catch-up: `Hub.catch_up_days()` measures from the newest water_daily day and energy_interval slot,
+  3 to 90 days. Used at start, every 4 h, and by /api/backfill.
+- Open decision: the user asked about Postgres with dumps on S3. Recommended staying on SQLite (WAL, NORMAL). Revisit
+  only if another machine or Home Assistant must read the same database.

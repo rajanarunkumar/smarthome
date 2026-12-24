@@ -139,12 +139,26 @@ def test_restore_refuses_nonempty_folders_and_unsafe_archives(tmp_path):
 def test_schedule_runs_once_a_day_after_0330_and_retries_hourly_after_failure():
     day = datetime(2026, 11, 22)
     at = lambda h, m: day.replace(hour=h, minute=m)
-    assert not should_run(at(3, 29), None, None)
-    assert should_run(at(3, 30), None, None)
-    assert not should_run(at(9, 0), at(3, 31), at(3, 31))                    # already succeeded today
-    assert should_run(at(3, 30), at(3, 31) - timedelta(days=1), None)        # yesterday's doesn't count
-    assert not should_run(at(4, 0), None, at(3, 40))                          # failed 20 minutes ago
-    assert should_run(at(4, 45), None, at(3, 40))                             # failed over an hour ago
+    yesterday = at(3, 31) - timedelta(days=1)
+    assert not should_run(at(3, 29), yesterday, yesterday)                    # yesterday's is under a day old: wait for 3:30
+    assert should_run(at(3, 31), yesterday, yesterday)                        # then once today
+    assert not should_run(at(9, 0), at(3, 31), at(3, 31))                     # already succeeded today
+    assert should_run(at(15, 0), yesterday, yesterday)                        # back online in the afternoon: at once
+    assert not should_run(at(4, 0), yesterday, at(3, 40))                     # failed 20 minutes ago
+    assert should_run(at(4, 45), yesterday, at(3, 40))                        # failed over an hour ago
+
+
+def test_a_missed_backup_runs_as_soon_as_the_hub_is_back():
+    from hub.backup import overdue
+    day = datetime(2026, 12, 24)
+    at = lambda h, m: day.replace(hour=h, minute=m)
+    month_ago = day - timedelta(days=30)
+    assert should_run(at(1, 10), month_ago, month_ago)                        # back at 1 AM after a month: don't wait for 3:30
+    assert should_run(at(1, 10), None, None)                                  # never backed up: at once
+    assert not should_run(at(1, 10), month_ago, at(0, 50))                    # but not again 20 minutes after a failure
+    assert should_run(at(2, 0), month_ago, at(0, 50))
+    assert overdue(at(12, 0), month_ago) and overdue(at(12, 0), None)
+    assert not overdue(at(12, 0), at(3, 31)) and not overdue(at(5, 0), at(3, 31) - timedelta(days=1))
 
 
 def test_api_never_returns_aws_secrets_and_the_script_token_cannot_read_the_key(tmp_path, monkeypatch):

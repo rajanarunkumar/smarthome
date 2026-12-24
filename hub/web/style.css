@@ -486,3 +486,22 @@ details.card > summary { cursor: pointer; line-height: 1.5; }
 .mig-help { display: block; padding: 10px 16px; border-top: 1px solid var(--line); }
 .mig-help summary { cursor: pointer; }
 .mig-help > div { margin-top: 6px; line-height: 1.45; }
+/* Admin → Data grid */
+.sheet.wide { max-width: min(1200px, 98vw); }
+.data-table { width: 100%; text-align: left; background: none; border: 0; color: inherit; font: inherit; }
+.data-table:disabled { opacity: .6; }
+.grid-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
+.grid-bar input[type=search] { flex: 1 1 160px; min-width: 0; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: inherit; }
+.g-cols { position: relative; }
+.g-cols summary { list-style: none; }
+.g-pop { position: absolute; z-index: 5; top: 110%; left: 0; max-height: 50vh; overflow: auto; padding: 8px 12px; border-radius: 12px;
+  background: var(--card); box-shadow: 0 6px 24px rgb(0 0 0 / .18); display: grid; gap: 4px; min-width: 200px; font-size: 13px; }
+.grid-wrap { overflow: auto; max-height: 60vh; border-radius: 12px; background: var(--card); }
+.data-grid { border-collapse: collapse; width: max-content; min-width: 100%; font-size: 12.5px; }
+.data-grid th, .data-grid td { padding: 6px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; max-width: 280px; overflow: hidden; text-overflow: ellipsis; text-align: left; }
+.data-grid thead th { position: sticky; top: 0; background: var(--card); cursor: pointer; user-select: none; font-weight: 600; z-index: 2; }
+.data-grid thead tr.g-filters th { top: 30px; cursor: default; padding: 4px 6px; }
+.data-grid .g-filters input { width: 100%; min-width: 70px; padding: 4px 6px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: inherit; font-size: 12px; }
+.data-grid .num { text-align: right; font-variant-numeric: tabular-nums; }
+.data-grid th.masked { cursor: default; color: var(--muted); }
+.data-grid tbody tr:hover { background: var(--bg); }

@@ -107,9 +107,12 @@ function drawAdmin() {
       ${busyButton("cache-clear", "Clear caches", 'data-adm="cache" data-reload="0"')}
       <button class="pill" data-update-open>Update…</button>
       <button class="pill" data-log-open>Log</button>
+      <button class="pill" data-data-open>Data</button>
       <button class="pill" data-profile>What's using CPU?</button>
       <button class="pill danger" data-restart>Restart hub</button>
     </div>
+    ${d.backup?.overdue ? `<div class="adm-result bad" role="alert">No good backup to S3 since ${d.backup.last_ok_at ? esc(new Date(d.backup.last_ok_at).toLocaleString()) : "it was set up"}.
+      The hub tries within a minute of starting and hourly after a failure; see Settings → Backup for the error, or tap Data → Check the backup.</div>` : ""}
     ${adminResult ? `<div class="adm-result ${adminResult.ok ? "" : "bad"}" role="status">${adminResult.html}</div>` : ""}
 
     <div class="adm-grid">
