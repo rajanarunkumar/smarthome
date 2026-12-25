@@ -734,3 +734,7 @@ details.advanced > summary { cursor: pointer; }
 .job-try > summary { cursor: pointer; }
 
 [hidden] { display: none !important; }
+
+.plan-big { font-size: 22px; margin-bottom: 4px; }
+.plan-big b { font-size: 28px; }
+.plan-changes { margin: 8px 0; border-top: 1px solid var(--line); }

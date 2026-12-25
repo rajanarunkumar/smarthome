@@ -25,6 +25,7 @@ Logging each fix gives before/after evidence of what actually worked.
 
 from __future__ import annotations
 
+import math
 import statistics
 from collections import defaultdict
 from datetime import date, datetime, timedelta
@@ -429,7 +430,7 @@ def flow_efficiency(samples: list[dict]) -> list[dict]:
 
 
 def build_pool(store: PoolStore, programs: list[dict], live: dict | None, tariff: dict, now: datetime,
-               days: int = 14) -> dict:
+               days: int = 14, gallons: float | None = None) -> dict:
     window = (int(tariff.get("free_start", 20)), int(tariff.get("free_end", 4)))
     samples = store.samples(now - timedelta(days=max(days, 30)))
     maint = store.maintenance(now - timedelta(days=90))
@@ -501,7 +502,10 @@ def build_pool(store: PoolStore, programs: list[dict], live: dict | None, tariff
     if priced and energy:
         cost = {"paid": round(total_paid * paid_rate / 100, 2), "free": round(total_free * free_rate / 100, 2),
                 "per_month": round((total_paid * paid_rate + total_free * free_rate) / 100 / ndays * 30, 2)}
-    return {"live": live, "health": health, "energy": energy, "programs": sched, "efficiency": eff,
+    plan = suggest_plan(programs, eff, window, gallons, (free_rate, paid_rate) if priced else None,
+                        cost["per_month"] if cost else None, energy)
+    return {"live": live, "health": health, "energy": energy, "programs": sched, "efficiency": eff, "plan": plan,
+            "gallons": gallons,
             "maintenance": effects or [{**m, "label": ACTIONS.get(m["action"], m["action"]), "effect": None} for m in maint[-10:]],
             "findings": findings, "window": {"start": window[0], "end": window[1]}, "cost": cost, "priced": priced,
             "samples": len(samples), "first_sample": samples[0]["t"] if samples else None,
@@ -512,3 +516,73 @@ def build_pool(store: PoolStore, programs: list[dict], live: dict | None, tariff
 def _clock(minutes: int) -> str:
     h, m = divmod(minutes % 1440, 60)
     return f"{(h % 12) or 12}{f':{m:02d}' if m else ''} {'AM' if h < 12 else 'PM'}"
+
+
+# ----- a schedule worked out from the readings -----
+def watts_at(gpm: float, eff: list[dict]) -> tuple[float, bool] | None:
+    """Power at a flow: from the measured flows around it, or (outside them) the cube law from the nearest one,
+    which is how a pump's power follows flow in the same plumbing. (watts, measured?)"""
+    if not eff:
+        return None
+    pts = sorted((e["gpm"], e["watts"]) for e in eff)
+    for (g0, w0), (g1, w1) in zip(pts, pts[1:]):
+        if g0 <= gpm <= g1:
+            return w0 + (w1 - w0) * (gpm - g0) / (g1 - g0 or 1), True
+    g, w = min(pts, key=lambda p: abs(p[0] - gpm))
+    return (w if g == gpm else w * (gpm / g) ** 3), g == gpm
+
+
+def suggest_plan(programs: list[dict], eff: list[dict], window: tuple[int, int], gallons: float | None,
+                 rates: tuple[float, float] | None, per_month: float | None, energy: list[dict]) -> dict | None:
+    """One turnover a day inside the free hours, set on the pump's own programs. Only when the readings show money
+    to save: the pump runs in paid hours, or moves well over one turnover a day."""
+    sched = [p for p in programs if p["type"] == "schedule"]
+    if not gallons or not sched or not eff:
+        return None
+    hours = (window[1] - window[0]) % 24 or 24
+    gpm = max(20, math.ceil(gallons / (hours * 60) / 5) * 5)
+    extra_min = 0
+    top = max(e["gpm"] for e in eff)
+    if gpm > top:                       # can't fit at a flow the pump has shown it reaches: run a little longer before
+        extra_min = math.ceil((gallons / top - hours * 60) / 15) * 15
+        gpm = int(top)
+    w = watts_at(gpm, eff)
+    if w is None:
+        return None
+    watts, measured = w
+    enabled = [p for p in sched if p["enabled"]]
+    paid_min = sum(minutes_outside(p["start_min"], p["end_min"], window) for p in enabled)
+    per_day = statistics.mean(d["gallons"] for d in energy) if energy else 0
+    if not paid_min and per_day < 1.5 * gallons:
+        return None
+    free_rate, paid_rate = rates or (None, None)
+    kwh_day = watts / 1000 * (hours + extra_min / 60)
+    month = None
+    if rates:
+        month = round((watts / 1000 * hours * free_rate + watts / 1000 * extra_min / 60 * paid_rate) * 30 / 100, 2)
+    start = (window[0] * 60 - extra_min) % 1440
+    keep = max(enabled or sched, key=lambda p: (p["end_min"] - p["start_min"]) % 1440 - minutes_outside(p["start_min"], p["end_min"], window))
+    changes = [{"number": keep["number"], "name": keep["name"], "enabled": True, "start_min": start, "end_min": window[1] * 60,
+                "target": gpm, "was": {k: keep[k] for k in ("enabled", "start_min", "end_min", "target")}}]
+    changes += [{"number": p["number"], "name": p["name"], "enabled": False, "was": {"enabled": True}}
+                for p in enabled if p["number"] != keep["number"]]
+    return {"gpm": gpm, "start_min": start, "end_min": window[1] * 60, "kwh_day": round(kwh_day, 1), "watts": round(watts),
+            "measured": measured, "gallons_day": round(gpm * (hours * 60 + extra_min)), "per_month": month,
+            "saves": round(per_month - month, 2) if per_month is not None and month is not None else None,
+            "now_gallons_day": round(per_day), "now_paid_minutes": paid_min, "changes": changes}
+
+
+def program_fields(change: dict) -> dict[str, str]:
+    """The pump fields for one program change (the same zpNeM fields parse_programs reads)."""
+    n = change["number"]
+    out = {f"zp{n}e10": "1" if change["enabled"] else "0"}
+    if change.get("target") is not None:
+        out.update({f"zp{n}e4": str(int(round(change["target"] * 10))), f"zp{n}e6": str(change["start_min"]),
+                    f"zp{n}e7": str(change["end_min"])})
+    return out
+
+
+def undo_fields(change: dict) -> dict[str, str]:
+    was = change["was"]
+    return program_fields({"number": change["number"], "enabled": was["enabled"], **(
+        {"target": was["target"], "start_min": was["start_min"], "end_min": was["end_min"]} if "target" in was else {})})

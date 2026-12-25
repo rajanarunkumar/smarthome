@@ -27,6 +27,11 @@ When opening a pull request to `main`, add a new section at the top. The version
   rest folded under System details.
 - New buttons throughout: filled and tinted, with a pressed state and a spinner while working. Confirmations and
   questions are in-app dialogs instead of the browser's pop-ups.
+- **Pool: a suggested schedule you can set in one tap.** Enter the pool's gallons once. The hub works out the flow
+  that filters it all once inside the free hours, prices it from what your pump actually drew at that flow, and
+  shows the saving against what it runs now. "Set on the pump" changes the pump's own programs (the one kept is
+  re-timed, the rest turned off), reads them back to confirm, and Undo restores them. Nothing is suggested
+  without the pool size, or when the pump already runs only in free hours at about one turnover.
 - **Leviton switches**: connect My Leviton in More → Utilities (email, password and the verification code if
   Leviton sends one). The hub reads each Decora Smart switch and dimmer's kWh, the figures the app's Energy Trends
   shows, about two months back and then every 30 minutes. Now shows today by hour and by switch; Electricity

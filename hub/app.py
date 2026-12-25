@@ -2321,8 +2321,70 @@ async def pool(request: Request, days: int = 14):
     pumps = hub.pentair.readings()
     pump = pumps[0] if pumps else None
     data = build_pool(hub.pool, pump["programs"] if pump else [], pump["reading"] if pump else None,
-                      tariff_of(hub), datetime.now(), max(7, min(days, 60)))
-    return {**data, "connected": hub.pentair.active, "pump": pump["name"] if pump else None}
+                      tariff_of(hub), datetime.now(), max(7, min(days, 60)), (hub.secrets.get("pool_setup") or {}).get("gallons"))
+    return {**data, "connected": hub.pentair.active, "pump": pump["name"] if pump else None,
+            "undo": bool((hub.secrets.get("pool_setup") or {}).get("undo"))}
+
+
+class PoolSetupIn(BaseModel):
+    gallons: int | None = Field(None, ge=1000, le=200000)
+
+
+@app.post("/api/pool/setup")
+async def pool_setup(request: Request, body: PoolSetupIn):
+    hub = hub_of(request)
+    hub.secrets.set("pool_setup", {**(hub.secrets.get("pool_setup") or {}), "gallons": body.gallons})
+    return {"ok": True}
+
+
+async def _pump_programs(hub, fresh: bool = True):
+    if fresh:
+        await hub.pentair.devices()
+    pumps = hub.pentair.readings()
+    if not pumps:
+        raise HubError(404, "No Pentair pump found")
+    return pumps[0]
+
+
+@app.post("/api/pool/plan/apply")
+async def pool_plan_apply(request: Request):
+    """Set the suggested schedule on the pump's programs, then read them back to check."""
+    from datetime import datetime
+    from .pool import program_fields, undo_fields
+    _email(request)
+    hub = hub_of(request)
+    pump = await _pump_programs(hub, fresh=False)
+    plan = build_pool(hub.pool, pump["programs"], pump["reading"], tariff_of(hub), datetime.now(), 14,
+                      (hub.secrets.get("pool_setup") or {}).get("gallons"))["plan"]
+    if not plan:
+        raise HubError(409, "There's no change to suggest right now")
+    payload, undo = {}, {}
+    for c in plan["changes"]:
+        payload.update(program_fields(c))
+        undo.update(undo_fields(c))
+    await hub.pentair.write_fields(pump["id"], payload)
+    hub.secrets.set("pool_setup", {**(hub.secrets.get("pool_setup") or {}), "undo": {"device": pump["id"], "fields": undo}})
+    await asyncio.sleep(3)
+    after = {p["number"]: p for p in (await _pump_programs(hub))["programs"]}
+    ok = all(after.get(c["number"], {}).get("enabled") == c["enabled"]
+             and (c.get("target") is None or (abs(after[c["number"]]["target"] - c["target"]) < 0.6
+                                             and after[c["number"]]["start_min"] == c["start_min"]))
+             for c in plan["changes"])
+    log.info("Pool plan applied (%s): %s", "verified" if ok else "not confirmed yet", payload)
+    return {"verified": ok, "changes": len(plan["changes"])}
+
+
+@app.post("/api/pool/plan/undo")
+async def pool_plan_undo(request: Request):
+    _email(request)
+    hub = hub_of(request)
+    setup = hub.secrets.get("pool_setup") or {}
+    undo = setup.get("undo")
+    if not undo:
+        raise HubError(409, "Nothing to undo")
+    await hub.pentair.write_fields(undo["device"], undo["fields"])
+    hub.secrets.set("pool_setup", {**setup, "undo": None})
+    return {"ok": True}
 
 
 class PoolLogIn(BaseModel):

@@ -186,6 +186,22 @@ class PentairAdapter(Adapter):
             raise HubError(502, f"Pentair didn't accept the command: {exc}") from exc
         self._at = float("-inf")  # never
 
+    async def write_fields(self, device_id: str, payload: dict[str, str]) -> None:
+        """Set pump fields (the pump's program fields). Pentair doesn't document these; the caller reads them back."""
+        dev_id = device_id.split(":", 1)[1]
+        if (self._devices.get(dev_id) or {}).get("deviceType") not in POWER_COMMAND:
+            raise HubError(400, "That isn't an IntelliFlo pump")
+
+        def send() -> None:
+            self._client()._Pentair__request("put", DEVICE_PATH, path_params={"device_id": dev_id}, json={"payload": payload})
+        try:
+            await asyncio.to_thread(send)
+        except PentairAuthenticationError as exc:
+            raise HubError(401, "Pentair sign-in expired. Connect again in Settings.") from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HubError(502, f"Pentair didn't accept the change: {exc}") from exc
+        self._at = float("-inf")
+
     def raw_fields(self) -> list[dict]:
         """Every field of every device, secrets removed: for working out the pump's schedule fields."""
         return [{"name": (d.get("productInfo") or {}).get("nickName"), "deviceType": d.get("deviceType"),
