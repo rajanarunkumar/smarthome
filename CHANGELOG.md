@@ -6,7 +6,7 @@ then `.venv/bin/pip install -r requirements.txt` and restart the hub (Admin → 
 
 When opening a pull request to `main`, add a new section at the top. The version in its heading becomes the tag.
 
-## v0.5.0 — Home Assistant runs the devices; Admin controls Home Assistant
+## v0.5.0 — Home Assistant runs the devices; replica hubs on two Macs
 
 ### Changed
 - **Hue, Kasa, Sonos and Schlage now come only from Home Assistant**, as do LG TV, Ecovacs and Smart Life. The hub's
@@ -19,6 +19,16 @@ When opening a pull request to `main`, add a new section at the top. The version
 - Hub schedules run at set times; for sunrise and sunset, use a Home Assistant automation.
 
 ### Added
+- **Replica hubs:** run the hub on two (or more) Macs that keep each other in step (Settings → Replica hubs).
+  Each Mac has a full copy of the data and answers the app on its own; one Mac, the leader, runs the schedules,
+  sprinkler programs, backup and data collection, and the other takes over by itself if it stops. A Tailscale
+  Service can put both behind one address. See README → Replica hubs.
+- **Set up in Home Assistant**, per brand, in Settings → Home Assistant → Move to Home Assistant. The hub runs Home
+  Assistant's own setup for that integration and shows its questions, help text, errors and QR codes in the hub.
+  Brands Home Assistant has already found on the network (Hue, Sonos, Kasa, LG TV, Govee) are one tap: *Add to Home
+  Assistant*. Sign-ins typed there go straight to Home Assistant; the hub doesn't keep or log them.
+- Each brand shows what's already set up in Home Assistant (and whether it loaded), and which ones still need
+  HACS first (Lennox S30, Dyson Local).
 - **Admin → Home Assistant:** start, stop and restart Home Assistant. Restart restarts Home Assistant itself (about a
   minute). Stop shuts it down cleanly and powers its UTM virtual machine off. Start boots the machine. If several
   UTM machines are named "Home Assistant", the running one is used, or the one you pick.
@@ -30,22 +40,10 @@ When opening a pull request to `main`, add a new section at the top. The version
   has been set up in Home Assistant.
 
 ### Fixed
-- Home Assistant's Hue rooms and zones, and settings toggles such as a plug's LED or Sonos crossfade, are no longer
-  shown as devices. They would have shown every bulb twice and counted its power twice.
-
-## v0.4.0 — Set up Home Assistant from the hub
-
-### Added
-- **Set up in Home Assistant**, per brand, in Settings → Home Assistant → Move to Home Assistant. The hub runs Home
-  Assistant's own setup for that integration and shows its questions, help text, errors and QR codes in the hub.
-  Brands Home Assistant has already found on the network (Hue, Sonos, Kasa, LG TV, Govee) are one tap: *Add to Home
-  Assistant*. Sign-ins typed there go straight to Home Assistant; the hub doesn't keep or log them.
-- Each brand shows what's already set up in Home Assistant (and whether it loaded), and which ones still need
-  HACS first (Lennox S30, Dyson Local).
-
-### Fixed
 - Devices from an integration added while the hub is running are matched to their brand straight away (the hub
   re-reads Home Assistant's device lists when they change), instead of after a restart.
+- Home Assistant's Hue rooms and zones, and settings toggles such as a plug's LED or Sonos crossfade, are no longer
+  shown as devices. They would have shown every bulb twice and counted its power twice.
 
 ## v0.3.0 — Sonos alarms and favorites
 

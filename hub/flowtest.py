@@ -16,6 +16,8 @@ import statistics
 from datetime import date, datetime, timedelta
 
 from .models import HubError
+from .ids import new_id
+from .sync import SOLO
 
 log = logging.getLogger(__name__)
 CHECK_SECONDS = 20
@@ -60,6 +62,7 @@ class FlowTests:
             status TEXT NOT NULL DEFAULT 'planned', gallons REAL, gpm REAL, note TEXT)""")
         db.commit()
         self._task: asyncio.Task | None = None
+        self.coord = SOLO  # with replica hubs: only the leader runs tests, and each once
 
     def start(self) -> None:
         self._task = asyncio.create_task(self._loop())
@@ -82,7 +85,8 @@ class FlowTests:
             raise HubError(409, "A flow test is already planned. Cancel it first.")
         first_night = now.date() + timedelta(days=1)  # tonight after midnight
         rows = plan(zones, minutes, first_night)
-        self.db.executemany("INSERT INTO flow_tests (zone, start, minutes) VALUES (:zone, :start, :minutes)", rows)
+        self.db.executemany("INSERT INTO flow_tests (id, zone, start, minutes) VALUES (:id, :zone, :start, :minutes)",
+                            [{**r, "id": new_id()} for r in rows])
         self.db.commit()
         return [t for t in self.tests() if t["status"] == "planned"]
 
@@ -91,6 +95,8 @@ class FlowTests:
         self.db.commit()
 
     async def run_due(self, now: datetime) -> list[int]:
+        if not self.coord.leader():
+            return []
         due = [dict(r) for r in self.db.execute(
             "SELECT * FROM flow_tests WHERE status = 'planned' AND start <= ?", (now.isoformat(timespec="minutes"),))]
         started = []
@@ -100,6 +106,8 @@ class FlowTests:
                 self.db.execute("UPDATE flow_tests SET status = 'failed', note = ? WHERE id = ?",
                                 ("Missed: the hub wasn't running at the start time", t["id"]))
                 continue
+            if not await self.coord.claim(f"flowtest/{t['id']}"):
+                continue  # another hub ran it
             try:
                 await self.rainbird.set_state("rainbird:controller", _run(t["zone"], t["minutes"]))
                 self.db.execute("UPDATE flow_tests SET status = 'ran' WHERE id = ?", (t["id"],))

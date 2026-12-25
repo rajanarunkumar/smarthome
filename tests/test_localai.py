@@ -209,7 +209,7 @@ def test_ask_home_uses_the_local_model_first_and_falls_over_to_the_next_mac(tmp_
         assert hub.chat.running == 0
 
         jobs = client.post("/api/ai/jobs", json={"prompt": "hello", "priority": 3}).json()
-        assert jobs["status"] == "queued" and client.get("/api/ai/jobs").json()["counts"]["queued"] == 1
+        assert jobs["status"] == "queued" and sum(client.get("/api/ai/jobs").json()["counts"].values()) == 1  # the worker may have picked it up already
         listing = client.get("/api/ai/machines").json()["machines"]
         assert {m["name"] for m in listing} == {"M1", "Intel"}
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import httpx
 import re
 import hmac
@@ -61,6 +62,7 @@ from .flowtest import FlowTests
 from .history import minutes_by_hour
 from .photos import PHOTO_MODELS, PhotoStore, assess_with_claude, zone_advice
 from .scheduler import HubScheduler
+from .sync import SECRETS, Gone, Sync
 from .models import DAYS, Device, DevicePatch, HubError, Schedule, ScheduleIn, StateIn
 
 log = logging.getLogger("hub")
@@ -128,7 +130,6 @@ class Hub:
         self.rainbird.idle = lambda: not self.in_use()
         self.updater = Updater()
         self.history = HistoryStore(self.store.db)
-        self.rainbird.on_run = self.history.log_run
         self.irrigation = SmartPrograms(self.store.db, self.history, self.rainbird)
         self.energy = EnergyStore(self.store.db)
         self.pool = PoolStore(self.store.db)
@@ -141,6 +142,14 @@ class Hub:
         self.flowtests = FlowTests(self.store.db, self.rainbird)
         self.backups = backup_mod.Backups(self.secrets, self.store.db, data_dir(),
                                           client_factory=lambda cfg: backup_mod.make_client(cfg))
+        # Replica hubs (hub/sync.py): every hub serves the app; only the leader runs automations and collectors.
+        self.sync = Sync(self.secrets, self.store.db, data_dir(), origins=lambda: self.auth.origins)
+        for part in (self.scheduler, self.irrigation, self.flowtests, self.backups):
+            part.coord = self.sync
+        self.sync.on_applied.append(self._synced)
+        self.sync.on_leader.append(self._catch_up)
+        self.rainbird.on_run = lambda *a: self.history.log_run(*a) if self.sync.leader() else None
+        self.smt.may_poll = self.sync.leader   # Smart Meter Texas allows ~2 reads an hour for both hubs together
         self._collector: asyncio.Task | None = None
         self._recorder: asyncio.Task | None = None
         self._meter_filler: asyncio.Task | None = None
@@ -241,6 +250,9 @@ class Hub:
         """Right after start, then every 4 hours: fetch from where the stored data stops (a hub that was off for a
         month catches up the whole month), and at least the last 3 days."""
         while True:
+            if not self.sync.leader():   # the leader collects; its data arrives here through sync
+                await asyncio.sleep(60)
+                continue
             started, t0 = time.time(), time.monotonic()
             try:
                 days = self.catch_up_days()
@@ -269,6 +281,9 @@ class Hub:
         from .reconcile import days_needed
         await asyncio.sleep(90)  # let the first collector pass go first
         while True:
+            if not self.sync.leader():
+                await asyncio.sleep(300)
+                continue
             started, t0 = time.time(), time.monotonic()
             fetched, ok, msg = 0, True, ""
             try:
@@ -307,6 +322,8 @@ class Hub:
         last_full = float("-inf")
         while True:
             await asyncio.sleep(RECORD_SECONDS)
+            if not self.sync.leader():
+                continue
             started, t0 = time.time(), time.monotonic()
             try:
                 active = {a.brand for a in self.active_adapters()}
@@ -378,6 +395,36 @@ class Hub:
             lines.append(f"Irrigation applied to this zone in the last 7 days: {z['week_in']} in; estimated need {data['need_week_in']} in")
         lines.append("Assess this zone's watering from the photo.")
         return "\n".join(lines)
+
+    def _synced(self, touched: set[str]) -> None:
+        """Another hub's changes arrived: drop what was computed from the old data."""
+        self.data_version += 1
+        self.insight_cache.clear()
+        self.schedule_cache.invalidate_all()
+        if touched & {"device_names", "rooms", "device_rooms"}:
+            self.device_cache.invalidate_all()
+        restart = {key.split(":", 1)[1] for key in touched if key.startswith(SECRETS + ":")}
+        brands = {"govee" if k == "govee_api_key" else k for k in restart}
+        for adapter in self.adapters:
+            if adapter.brand in brands:   # an account connected or changed on another hub
+                asyncio.get_running_loop().create_task(self._restart_adapter(adapter))
+
+    async def _restart_adapter(self, adapter: Adapter) -> None:
+        try:
+            await adapter.close()
+            await adapter.start()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("%s didn't restart with the synced settings: %s", adapter.label, exc)
+        self.device_cache.invalidate(adapter.brand)
+
+    async def _catch_up(self) -> None:
+        """Just became the leader: run what fell due in the last few minutes (the one-time locks stop doubles)."""
+        from datetime import datetime, timedelta
+        from .sync import CATCH_UP_MINUTES
+        now = datetime.now()
+        for minutes in range(CATCH_UP_MINUTES, 0, -1):
+            await self.scheduler.run_due(now - timedelta(minutes=minutes))
+            await self.irrigation.run_due(now - timedelta(minutes=minutes))
 
     def start_background(self) -> None:
         self.flowtests.start()
@@ -643,6 +690,7 @@ class Hub:
 async def lifespan(app: FastAPI):
     hub = Hub()
     app.state.hub = hub
+    await hub.sync.start()   # learn whether this hub leads before any schedule can run
     for adapter in hub.adapters:
         try:
             await adapter.start()
@@ -661,6 +709,7 @@ async def lifespan(app: FastAPI):
     for task in (hub._collector, hub._recorder, hub._warmer, hub._meter_filler):
         if task:
             task.cancel()
+    await hub.sync.close()
     hub.telemetry.stop()
     logging.getLogger().removeHandler(hub.telemetry.logs)
     for adapter in hub.adapters:
@@ -762,6 +811,11 @@ async def authenticate(request: Request, call_next):
         return await call_next(request)
     hub: Hub = request.app.state.hub
     request.state.user = None
+    if path.startswith("/api/sync/peer/"):   # another replica hub, with the token derived from the sync key
+        if not hub.sync.peer_ok(request.headers.get("x-sync-token")):
+            return _deny(401, "Wrong sync token")
+        request.state.user = {"email": None, "method": "sync-peer"}
+        return await call_next(request)
     if _is_mcp(path) and not request.headers.get("authorization", "").startswith("Bearer "):
         # MCP clients send the API token; a browser cookie alone is never enough here.
         return JSONResponse({"detail": "Send the hub's API token: Authorization: Bearer <token>"}, status_code=401,
@@ -793,7 +847,14 @@ async def authenticate(request: Request, call_next):
         hub.note_use()   # watching Admin (CPU, logs) doesn't count as using the app, or it would measure itself busy
     if request.method == "GET" and path in INSIGHT_TTL:
         return await _cached_insight(hub, request, call_next)
-    return await call_next(request)
+    response = await call_next(request)
+    if response.status_code < 400 and hub.sync.enabled:
+        if path.startswith("/api/auth/") and path != "/api/auth/me":
+            # A sign-in step: hand it to the other hubs before answering, so the next request can land on any of them.
+            await hub.sync.replicate()
+        elif request.method not in SAFE_METHODS:
+            hub.sync.note_change()
+    return response
 
 
 async def _cached_insight(hub: "Hub", request: Request, call_next):
@@ -2245,6 +2306,7 @@ STORED_SETTINGS = {
     "nest": ("Nest (Google Device Access) client secret and refresh token", "key"),
     "anthropic_api_key": ("Anthropic API key (photo analysis)", "key"),
     "s3_backup": ("S3 backup bucket and AWS access key", "password"),
+    "sync": ("Replica hubs: sync key and the other hubs' addresses", "password"),
     "tariff": ("Electricity plan: free hours and prices from your bill", "config"),
 }
 DATA_GROUPS = {
@@ -2405,6 +2467,121 @@ async def backup_key(request: Request):
     """The recovery key. Only a person signed in with Google or Face ID, never the script token."""
     _email(request)
     return {"key": hub_of(request).backups.recovery_key()}
+
+
+# Replica hubs (hub/sync.py). Setup needs a person signed in with Google or Face ID, never the script token.
+class SyncStartIn(BaseModel):
+    name: str = Field("", max_length=40)
+    address: str = Field("", max_length=200)
+    force: bool = False
+
+
+class SyncJoinIn(BaseModel):
+    peer: str = Field(max_length=200)
+    key: str = Field(max_length=100)
+    name: str = Field("", max_length=40)
+    address: str = Field("", max_length=200)
+
+
+class SyncPeerIn(BaseModel):
+    hub: str = Field(max_length=40)
+    name: str = Field("", max_length=40)
+    address: str = Field("", max_length=200)
+
+
+@app.get("/api/sync")
+async def sync_status(request: Request):
+    from .sync import device_address
+    hub = hub_of(request)
+    out = hub.sync.status()
+    if not out["enabled"]:
+        out["address"] = await device_address()
+    return out
+
+
+@app.post("/api/sync/start")
+async def sync_start(request: Request, body: SyncStartIn):
+    _email(request)
+    return await hub_of(request).sync.start_new(body.name or None, body.address or None, body.force)
+
+
+@app.post("/api/sync/join")
+async def sync_join(request: Request, body: SyncJoinIn):
+    _email(request)
+    return await hub_of(request).sync.join(body.peer, body.key, body.name or None, body.address or None)
+
+
+@app.post("/api/sync/now")
+async def sync_now(request: Request):
+    hub = hub_of(request)
+    if not hub.sync.enabled:
+        raise HubError(409, "Sync isn't on.")
+    return await hub.sync.cycle()
+
+
+@app.post("/api/sync/leader")
+async def sync_take_lead(request: Request):
+    _email(request)
+    hub = hub_of(request)
+    if not hub.sync.enabled:
+        raise HubError(409, "Sync isn't on.")
+    await hub.sync.take_over()
+    return hub.sync.status()
+
+
+@app.get("/api/sync/key")
+async def sync_key(request: Request):
+    _email(request)
+    return {"key": hub_of(request).sync.sync_key()}
+
+
+@app.delete("/api/sync")
+async def sync_leave(request: Request):
+    _email(request)
+    await hub_of(request).sync.leave()
+    return {"ok": True}
+
+
+@app.get("/api/sync/peer/log")
+async def sync_peer_log(request: Request, after: int = 0, hub: str = "", name: str = "", address: str = ""):
+    try:
+        return hub_of(request).sync.serve_log(after, hub[:40], name[:40], address[:200])
+    except Gone as exc:
+        raise HubError(410, str(exc)) from None
+
+
+@app.get("/api/sync/peer/snapshot")
+async def sync_peer_snapshot(request: Request):
+    import zlib
+    from fastapi.responses import Response as RawResponse
+    snap = hub_of(request).sync.build_snapshot()
+    data = await asyncio.to_thread(lambda: zlib.compress(json.dumps(snap, separators=(",", ":")).encode(), 6))
+    return RawResponse(data, media_type="application/x-sync-snapshot")
+
+
+@app.post("/api/sync/peer/poke")
+async def sync_peer_poke(request: Request, body: SyncPeerIn):
+    return await hub_of(request).sync.on_poke(body.hub)
+
+
+@app.post("/api/sync/peer/hello")
+async def sync_peer_hello(request: Request, body: SyncPeerIn):
+    return hub_of(request).sync.on_hello(body.model_dump())
+
+
+@app.post("/api/sync/peer/bye")
+async def sync_peer_bye(request: Request, body: SyncPeerIn):
+    hub_of(request).sync.on_bye(body.hub)
+    return {"ok": True}
+
+
+@app.get("/api/sync/peer/photo/{name}")
+async def sync_peer_photo(request: Request, name: str):
+    from fastapi.responses import FileResponse
+    path = hub_of(request).sync.photo_path(name)
+    if path is None:
+        raise HubError(404, "No such photo")
+    return FileResponse(path, media_type="image/jpeg")
 
 
 @app.get("/api/pentair/fields")

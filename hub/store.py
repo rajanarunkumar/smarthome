@@ -6,6 +6,8 @@ import os
 import sqlite3
 from pathlib import Path
 
+from .ids import new_id
+
 
 class Store:
     def __init__(self, path: Path | str) -> None:
@@ -53,9 +55,10 @@ class Store:
         return dict(row) if row else None
 
     def add_room(self, name: str) -> dict:
-        cur = self.db.execute("INSERT INTO rooms (name) VALUES (?)", (name.strip(),))
+        room_id = new_id()
+        self.db.execute("INSERT INTO rooms (id, name) VALUES (?, ?)", (room_id, name.strip()))
         self.db.commit()
-        return {"id": cur.lastrowid, "name": name.strip()}
+        return {"id": room_id, "name": name.strip()}
 
     def rename_room(self, room_id: int, name: str) -> None:
         self.db.execute("UPDATE rooms SET name = ? WHERE id = ?", (name.strip(), room_id))

@@ -153,11 +153,11 @@ def test_smart_program_runs_scaled_and_logs_decisions():
     s.put_weather([{"day": d, **v} for d, v in weather_days(et0=0.15).items()])
     rb = FakeRainBird()
     sp = SmartPrograms(s.db, s, rb)
-    sp.save({"name": "Lawn", "starts": ["05:00"], "days": ["mon"], "zones": [{"zone": 1, "minutes": 20},
-             {"zone": 2, "minutes": 10}], "enabled": True, "smart": True})
+    program = sp.save({"name": "Lawn", "starts": ["05:00"], "days": ["mon"], "zones": [{"zone": 1, "minutes": 20},
+                       {"zone": 2, "minutes": 10}], "enabled": True, "smart": True})
     monday_5 = datetime(2026, 7, 20, 5, 0)  # 2026-07-20 is a Monday
     import asyncio
-    assert asyncio.run(sp.run_due(monday_5)) == [1]
+    assert asyncio.run(sp.run_due(monday_5)) == [program["id"]]
     assert asyncio.run(sp.run_due(monday_5)) == []  # once per minute
     assert rb.sequences == [[(1, 12), (2, 6)]]  # 60% of 20 and 10 minutes
     assert sp.decisions()[0]["reason"].startswith("Ran at 60%")

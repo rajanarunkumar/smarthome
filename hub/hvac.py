@@ -21,6 +21,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 
 from .pool import in_free
+from .ids import new_id
 from .units import dur
 
 SAMPLE_MIN = 2              # the recorder's interval
@@ -79,8 +80,8 @@ class HvacStore:
         return [dict(zip(cols, r)) for r in cur.fetchall()]
 
     def log(self, action: str, at: datetime, device_id: str | None = None, note: str | None = None) -> dict:
-        cur = self.db.execute("INSERT INTO hvac_maintenance (at, action, device_id, note) VALUES (?, ?, ?, ?)",
-                              (at.isoformat(timespec="minutes"), action, device_id, note))
+        cur = self.db.execute("INSERT INTO hvac_maintenance (id, at, action, device_id, note) VALUES (?, ?, ?, ?, ?)",
+                              (new_id(), at.isoformat(timespec="minutes"), action, device_id, note))
         self.db.commit()
         return {"id": cur.lastrowid, "at": at.isoformat(timespec="minutes"), "action": action, "device_id": device_id, "note": note}
 
