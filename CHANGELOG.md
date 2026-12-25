@@ -47,6 +47,16 @@ When opening a pull request to `main`, add a new section at the top. The version
 - **The log** opens full screen, one entry per row with time, level and source; filter by Warnings or Errors, by
   source or by text; tracebacks fold under their entry; routine HTTP request lines are hidden unless asked for;
   a Latest button when you've scrolled up; Copy what's shown.
+- **Laptop layout.** From 1024 px wide the tabs become a sidebar and content widens to 1240 px. Home's
+  readings wrap instead of scrolling sideways and the tiles use more columns. Each Insights summary sits beside its
+  "What to do", and More's groups flow into two or three columns.
+- **Home tiles are consistent.** Every device tile is the same height with one type scale (name, value, detail),
+  however long the name is; "46 %" reads "46%".
+- **Water: sprinklers are read from the meter.** The share used to count only zones whose gallons per minute
+  were known, and only runs the hub had recorded, so it could show 1% when most water went to the lawn. Now
+  hours of the day that jump far above their usual use on several days count as watering (with the hour before
+  and after when a program spans two), even without a recorded run. The summary says when the meter shows
+  watering. Replayed program runs longer than 3 hours are ignored as misreads.
 - **Pool: priming isn't a fault.** The pump reports when it changes speed, which is when it primes (full speed, no
   flow for a few minutes), so hourly readings caught it often. A priming reading now counts for 5 minutes and the
   rest of the hour at the flow the pump settles into; the "full speed with no flow" warning is gone, and how often

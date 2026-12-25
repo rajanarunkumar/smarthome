@@ -220,6 +220,47 @@ def missing_runs(replayed: list[dict], recorded: list[dict]) -> list[dict]:
 
 
 MAX_ZONE_GPM = 40.0  # a residential zone doesn't flow more than this; a bigger fit means bad data
+MAX_RUN_MIN = 180.0  # no zone runs longer than this in one go; a longer replayed run is a misread program
+WATERING_EXTRA_GAL = 60.0   # an hour this far above its usual household use is watering, if it recurs
+WATERING_EDGE_GAL = 25.0    # the hour before or after such an hour, the same day, holds the start or the end of it
+WATERING_MIN_DAYS = 3       # an hour of the day needs this many such days to be a watering slot, not a one-off
+
+
+def meter_watering(hourly: dict[str, float], run_hours: set[str] | None = None) -> dict:
+    """Sprinkler water read from the meter alone, without needing each zone's gallons per minute.
+
+    Watering shows as the same hours of the day jumping far above that hour's usual household use, on
+    several days (programs repeat). Usual use for an hour of the day is its 25th percentile, so a program
+    that waters every other day doesn't raise it. A jump that doesn't recur (filling a pool, a hose) isn't
+    counted unless the controller recorded watering in that hour. The hour before and after a watering hour
+    the same day count too when they're clearly above normal: a program starts and ends mid-hour.
+    Returns gallons per day, the watering slots (meter clock hours) and the hours used."""
+    run_hours = run_hours or set()
+    by_hod: dict[int, list[float]] = defaultdict(list)
+    for h, g in hourly.items():
+        by_hod[int(h[11:13])].append(g)
+    base = {h: sorted(v)[len(v) // 4] for h, v in by_hod.items()}
+    extra = {h: g - base[int(h[11:13])] for h, g in hourly.items()}
+    big = [h for h, e in extra.items() if e >= WATERING_EXTRA_GAL]
+    days_by_hod: dict[int, set[str]] = defaultdict(set)
+    for h in big:
+        days_by_hod[int(h[11:13])].add(h[:10])
+    slots = sorted(hod for hod, d in days_by_hod.items() if len(d) >= WATERING_MIN_DAYS)
+    hit = {h for h in big if int(h[11:13]) in slots} | {h for h in run_hours if extra.get(h, 0) >= 10}
+    for h in list(hit):
+        t = datetime.fromisoformat(h)
+        for n in (t - timedelta(hours=1), t + timedelta(hours=1)):
+            k = n.strftime("%Y-%m-%dT%H")
+            if k[:10] == h[:10] and extra.get(k, 0) >= WATERING_EDGE_GAL:
+                hit.add(k)
+    per_day: dict[str, float] = defaultdict(float)
+    for h in hit:
+        per_day[h[:10]] += max(extra[h], 0)
+    # Shown as when watering happens: a slot next to a bigger one is that program's start or end, not its own
+    size = {hod: sum(max(extra[h], 0) for h in hit if int(h[11:13]) == hod) for hod in slots}
+    shown = [hod for hod in slots if not any(size.get((hod + d) % 24, 0) > size[hod] for d in (-1, 1))]
+    return {"per_day": dict(per_day), "slots": shown, "hours": sorted(hit)}
+
 
 
 def baseline_by_hour_of_day(hourly: dict[str, float], busy: set[str], strict: bool = False) -> dict[int, float | None]:
@@ -349,15 +390,18 @@ def confirm_with_meter(runs: list[dict], hourly: dict[str, float], min_extra_gal
 
 
 def daily_series(days: list[str], runs: list[dict], water_daily: dict[str, float], weather: dict[str, dict],
-                 flow: dict[int, dict]) -> list[dict]:
-    """One row per day: total water, estimated sprinkler water, the rest, minutes, rain, ET."""
+                 flow: dict[int, dict], metered: dict[str, float] | None = None) -> list[dict]:
+    """One row per day: total water, estimated sprinkler water, the rest, minutes, rain, ET.
+    Sprinkler water is the larger of minutes × each zone's flow and what the meter shows (`metered`): both
+    measure the same water, and the flow estimate counts nothing for a zone whose flow isn't known yet."""
+    metered = metered or {}
     minutes: dict[str, dict[int, float]] = defaultdict(lambda: defaultdict(float))
     for run in runs:
         minutes[run["started"][:10]][run["zone"]] += run["minutes"]
     out = []
     for day in days:
         zone_minutes = minutes.get(day, {})
-        sprinkler = sum(m * flow[z]["gpm"] for z, m in zone_minutes.items() if z in flow)
+        sprinkler = max(sum(m * flow[z]["gpm"] for z, m in zone_minutes.items() if z in flow), metered.get(day, 0.0))
         total = water_daily.get(day)
         w = weather.get(day, {})
         out.append({
@@ -538,7 +582,7 @@ def build_insights(store: HistoryStore, zone_label, areas: dict[int, float], day
     today = today or date.today()
     since = today - timedelta(days=days - 1)
     learn_since = today - timedelta(days=90)  # flow estimates use more history than the chart shows
-    runs_all = store.runs(learn_since)
+    runs_all = [r for r in store.runs(learn_since) if r["minutes"] <= MAX_RUN_MIN]
     hourly_all, align = store.aligned_hourly(learn_since, runs_all, tz_name)
     estimated = zone_flow(runs_all, hourly_all)
     measured = measured or {}
@@ -548,7 +592,8 @@ def build_insights(store: HistoryStore, zone_label, areas: dict[int, float], day
     weather = store.weather(since)
     day_list = sorted({(since + timedelta(days=n)).isoformat() for n in range(days)}
                       | {d for d in weather if d > today.isoformat()})
-    series = daily_series(day_list, runs, store.water_daily(since), weather, flow)
+    metered = meter_watering({h: g for h, g in hourly_all.items() if h[:10] >= since.isoformat()}, set(minutes_by_hour(runs)))
+    series = daily_series(day_list, runs, store.water_daily(since), weather, flow, metered["per_day"])
     week_start = (today - timedelta(days=6)).isoformat()
     week_minutes: dict[int, float] = defaultdict(float)
     zone_totals: dict[int, dict] = defaultdict(lambda: {"minutes": 0.0, "runs": 0})
@@ -591,6 +636,7 @@ def build_insights(store: HistoryStore, zone_label, areas: dict[int, float], day
             "rain_in": round(sum(r["rain_in"] or 0 for r in past), 2),
             "et0_in": round(sum(r["et0_in"] or 0 for r in past), 2),
             "minutes": round(sum(r["minutes"] for r in past)),
+            "watering_slots": metered["slots"], "metered_gal": round(sum(metered["per_day"].values())),
         },
         "series": series, "zones": zones, "leak": leak,
         "recommendations": recommendations(series, flow, dict(week_minutes), areas, zone_label, leak, today.isoformat()),

@@ -764,3 +764,40 @@ details.ev > summary { cursor: pointer; padding: 12px 16px; font-weight: 650; }
 details.ev > .ev-body { padding: 0 12px 12px; }
 details.ev > .ev-body > .section-title:first-child { margin-top: 0; }
 .row.act .name { white-space: normal; overflow: visible; }
+
+/* Device tiles: one height, one type scale (name 14.5, value 17, detail 12.5), whatever the name's length */
+.dtile { height: 80px; min-height: 0; }
+.tile-body { display: flex; flex-direction: column; justify-content: center; gap: 2px; height: 100%; padding: 0; }
+.tile-name { font-size: 14.5px; line-height: 1.2; font-weight: 600; }
+.tile-val { margin-top: 0; line-height: 1.2; }
+.tile-val b { font-size: 17px; }
+.tile-val span, .tile-status { font-size: 12.5px; }
+.stile-name { font-size: 14.5px; }
+
+/* Laptop: the tabs become a sidebar, content gets wider and readings wrap instead of scrolling */
+@media (min-width: 1024px) {
+  body { padding-bottom: 24px; padding-left: 216px; }
+  .tabs { top: 0; bottom: 0; right: auto; width: 216px; display: flex; flex-direction: column; gap: 2px;
+    padding: calc(76px + env(safe-area-inset-top)) 12px 16px; border-top: 0; border-right: 1px solid var(--line); }
+  .tabs button { flex-direction: row; justify-content: flex-start; gap: 12px; padding: 10px 12px; font-size: 15px; }
+  .tabs button svg { width: 22px; height: 22px; margin: 0; }
+  .tabs button span { font-size: 15px; }
+  .tabs button.active { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+  .tabs button:hover:not(.active) { background: color-mix(in srgb, var(--muted) 10%, transparent); }
+  .top { padding-left: 28px; padding-right: 28px; }
+  .view { max-width: 1240px; padding: 4px 28px 32px; }
+  .glance { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); overflow: visible; margin: 10px 0 0; padding: 2px 0 6px; }
+  .gcard { min-width: 0; }
+  .gcard .g-sub { max-width: 100%; }
+  .tile-grid { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
+  .now-tiles { grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); }
+  .toast { left: calc(50% + 108px); }
+  /* More: the groups sit side by side */
+  .set-cols { columns: 2; column-gap: 24px; }
+  .set-group { break-inside: avoid; display: flow-root; }
+  /* Insights: the summary and what to do side by side, evidence below */
+  .brief-wrap { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); grid-template-rows: auto 1fr; gap: 0 24px; align-items: start; }
+  .brief-wrap > .brief { grid-row: 1 / span 2; margin-top: 12px; }
+  .brief-wrap > .brief .brief-nums { grid-template-columns: repeat(2, 1fr); }
+}
+@media (min-width: 1440px) { .set-cols { columns: 3; } }

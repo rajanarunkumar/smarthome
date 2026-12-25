@@ -378,7 +378,7 @@ function deviceTile(d) {
       ${iconHtml}
       <button class="tile-body" data-open="${esc(d.id)}" aria-label="${esc(d.name)}, ${esc([v.big, v.small].filter(Boolean).join(", "))}. Open controls">
         <span class="tile-name">${esc(d.name)}</span>
-        <span class="tile-val">${v.big ? `<b>${esc(v.big)}</b>` : ""}${v.small ? `<span>${esc(v.small)}</span>` : ""}</span>
+        <span class="tile-val">${v.big ? `<b>${esc(String(v.big).replace(/\s+%$/, "%"))}</b>` : ""}${v.small ? `<span>${esc(v.small)}</span>` : ""}</span>
       </button>
       ${d.kind === "sprinkler" && d.on ? `<button class="pill danger tile-act" data-stop="${esc(d.id)}">Stop</button>` : ""}
       ${unlocked ? `<button class="pill primary tile-act" data-lock="${esc(d.id)}">Lock</button>` : ""}
@@ -1395,16 +1395,16 @@ function panelizeSettings() {
   };
   const index = document.createElement("div");
   index.className = "set-index";
-  index.innerHTML = groups.filter(([, t]) => t.length).map(([g, titles]) => `
+  index.innerHTML = `<div class="set-cols">` + groups.filter(([, t]) => t.length).map(([g, titles]) => `<div class="set-group">
     <div class="section-title"><span>${esc(g)}</span></div>
-    <div class="card">${titles.map((t) => row(g, t)).join("")}</div>`).join("") + `
-    <div class="section-title"><span>Hub</span></div>
+    <div class="card">${titles.map((t) => row(g, t)).join("")}</div></div>`).join("") + `
+    <div class="set-group"><div class="section-title"><span>Hub</span></div>
     <div class="card">
       <button class="row set-row" data-go-admin><span class="set-ic" style="--h:0" aria-hidden="true">${icon("heart", "ic")}</span>
         <span class="main"><span class="name">Health and tools</span><span class="sub">Status, refresh, logs, restart</span></span>${icon("chevron", "ic chev")}</button>
       <button class="row set-row" data-update-open><span class="set-ic" style="--h:0" aria-hidden="true">${icon("upload", "ic")}</span>
         <span class="main"><span class="name">Update the hub</span><span class="sub">Releases and branches</span></span>${icon("chevron", "ic chev")}</button>
-    </div>`;
+    </div</div></div>`;
   view.prepend(index);
   showSettingsPanel(panels.has(settingsPanel) ? settingsPanel : null);
 }

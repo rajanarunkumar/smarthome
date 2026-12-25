@@ -234,7 +234,8 @@ function waterBrief(ins) {
   return briefHtml({
     level: worstLevel(acts.map((a) => a.level)),
     headline: `${compact(s.total_gal)} gallons in ${ins.days} days${share != null ? `, ${share}% on sprinklers` : ""}`,
-    sub: `${fmtNum(s.rain_in, 2)} in of rain, ${fmtNum(s.et0_in, 2)} in of evaporation${ins.need_week_in != null ? `. The lawn needed ${fmtNum(ins.need_week_in, 2)} in last week.` : "."}`,
+    sub: `${s.watering_slots?.length ? `The meter shows watering at ${s.watering_slots.map((h) => `${h % 12 || 12} ${h < 12 ? "AM" : "PM"}`).join(" and ")}. ` : ""}`
+      + `${fmtNum(s.rain_in, 2)} in of rain, ${fmtNum(s.et0_in, 2)} in of evaporation${ins.need_week_in != null ? `. The lawn needed ${fmtNum(ins.need_week_in, 2)} in last week.` : "."}`,
     numbers: [["Per day", `${compact(s.total_gal / Math.max(ins.days, 1))} gal`], ["Sprinklers", share == null ? "–" : `${share}%`, `${compact(s.sprinkler_gal)} gal, ${fmtDuration(s.minutes)}`],
       ["Rain", `${fmtNum(s.rain_in, 2)} in`], ["Evaporation", `${fmtNum(s.et0_in, 2)} in`, "lawn loses about 70%"]],
     actions: acts,
@@ -582,7 +583,7 @@ function worstLevel(levels) { return levels.reduce((a, l) => (LEVEL_RANK[l] ?? 0
 function sortActions(acts) { return acts.slice().sort((a, b) => (LEVEL_RANK[b.level] ?? 0) - (LEVEL_RANK[a.level] ?? 0) || (b.usd || 0) - (a.usd || 0)); }
 
 function briefHtml({ level = "good", headline, sub, numbers = [], actions = [] }) {
-  return `<div class="brief brief-${level}">
+  return `<div class="brief-wrap"><div class="brief brief-${level}">
       <div class="brief-head"><span class="status status-${level}" aria-hidden="true">${STATUS_ICON[level] || "i"}</span>
         <div class="main"><div class="brief-title">${esc(headline)}</div>${sub ? `<div class="sub wrap">${esc(sub)}</div>` : ""}</div></div>
       ${numbers.length ? `<div class="brief-nums">${numbers.map(([l, v, s]) => `<div><span class="tile-label">${esc(l)}</span><b>${v}</b>${s ? `<span class="tile-sub">${s}</span>` : ""}</div>`).join("")}</div>` : ""}
@@ -594,7 +595,7 @@ function briefHtml({ level = "good", headline, sub, numbers = [], actions = [] }
           ${a.text || a.why_html ? `<details class="why"><summary>Why</summary>${a.why_html || `<p class="note">${esc(a.text)}</p>`}</details>` : ""}
           ${a.button ? `<div class="act-btns">${a.button}</div>` : ""}</div>
         ${a.usd ? `<span class="act-usd">saves ~$${Math.round(a.usd)}/mo</span>` : ""}</div>`).join("")}</div>`
-      : `<div class="card"><div class="row"><span class="sub">Nothing to do. The readings don't point to any change.</span></div></div>`}`;
+      : `<div class="card"><div class="row"><span class="sub">Nothing to do. The readings don't point to any change.</span></div></div>`}</div>`;
 }
 
 function evidenceHtml(findings, parts) {
