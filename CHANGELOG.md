@@ -10,7 +10,7 @@ When opening a pull request to `main`, add a new section at the top. The version
 
 ### Added
 - **Rooms go to Home Assistant.** Setting or approving a room also sets the device's area in Home Assistant, creating
-  it when needed. Undo puts both back.
+  it when needed. Undo after "Approve all" puts both back.
 - **Rooms go to the Hue app, once you approve.** More → Rooms (or the note on Home) lists every light whose Hue room
   differs, with where it moves. Approve all or some; Undo puts the Hue rooms back. If the bridge refuses a step,
   nothing is changed. Kasa, Govee and other brands don't let the hub change rooms, so theirs stay in their own apps.
