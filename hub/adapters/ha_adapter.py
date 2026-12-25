@@ -42,6 +42,21 @@ BINARY = {"door": ("Open", "Closed"), "window": ("Open", "Closed"), "opening": (
           "connectivity": ("Connected", "Disconnected"), "plug": ("Plugged in", "Unplugged"), "battery": ("Low", "OK"),
           "problem": ("Problem", "OK"), "running": ("Running", "Not running"), "power": ("On", "Off")}
 ENTITY_ID = r"^[a-z_]+\.[a-z0-9_]+$"
+SIZES = {"B": 1, "kB": 1e3, "KB": 1e3, "MB": 1e6, "GB": 1e9, "TB": 1e12}
+
+
+def tidy(value: str, unit: str) -> tuple[str, str]:
+    """A sensor reading for people: 628.77443019 → 629, 3431611043 B → 3.4 GB."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return value, unit
+    if unit in SIZES:
+        v *= SIZES[unit]
+        unit = next(u for u in ("TB", "GB", "MB", "kB", "B") if v >= SIZES[u] or u == "B")
+        v /= SIZES[unit]
+    text = f"{v:.0f}" if abs(v) >= 100 or v == int(v) else f"{v:.1f}" if abs(v) >= 10 else f"{v:.2f}".rstrip("0").rstrip(".")
+    return text, unit
 HVAC_TO_HUB = {"heat": "HEAT", "cool": "COOL", "heat_cool": "HEATCOOL", "auto": "HEATCOOL", "off": "OFF"}
 HUB_TO_HVAC = {"HEAT": "heat", "COOL": "cool", "HEATCOOL": "heat_cool", "OFF": "off"}
 BACKOFF_MAX = 300
@@ -284,8 +299,11 @@ class HomeAssistant(Adapter):
         a = (self.states.get(entity_id) or {}).get("attributes") or {}
         if a.get("is_hue_group") or isinstance(a.get("entity_id"), list):
             return False
+        return True
+
+    def _shown_here(self, entity_id: str) -> bool:
         brand = self._brand_of(entity_id)
-        return brand is None or brand in self.moved
+        return self._shown(entity_id) and (brand is None or brand in self.moved)
 
     def is_device(self, entity_id: str) -> bool:
         """A thing a person controls, shown as a device of its own."""
@@ -299,11 +317,19 @@ class HomeAssistant(Adapter):
         """Hub device id → the HA entities it shows: its main entity first, then the device's sensors, selects, buttons…
         A device with no control of its own (a printer, the router) becomes a sensor device."""
         by_dev: dict[str, list[str]] = {}
+        groups = set()                       # HA devices that are Hue rooms or zones: none of their entities are devices
+        for eid, st in self.states.items():
+            a = st.get("attributes") or {}
+            if a.get("is_hue_group") or isinstance(a.get("entity_id"), list):
+                groups.add((self.entities.get(eid) or {}).get("device_id"))
+        groups.discard(None)
         for eid in sorted(self.states):
             dom = eid.split(".", 1)[0]
-            if dom not in CONTROL_DOMAINS and dom not in AUX_DOMAINS or not self._shown(eid):
+            if dom not in CONTROL_DOMAINS and dom not in AUX_DOMAINS or not self._shown_here(eid):
                 continue
             dev = (self.entities.get(eid) or {}).get("device_id") or f"entity:{eid}"
+            if dev in groups:
+                continue
             by_dev.setdefault(dev, []).append(eid)
         out: dict[str, list[str]] = {}
         for eids in by_dev.values():
@@ -323,7 +349,8 @@ class HomeAssistant(Adapter):
         return reg.get("name_by_user") or reg.get("name") or self.name(eid)
 
     async def devices(self) -> list[Device]:
-        return [self._to_device(eids) for eids in self._groups().values()]
+        out = [self._to_device(eids) for eids in self._groups().values()]
+        return [d for d in out if d.kind != "sensor" or d.details or d.controls]
 
     # Scenes (Hue scenes and any other HA scene of a brand served from HA)
     async def scenes(self) -> list[Scene]:
@@ -353,8 +380,13 @@ class HomeAssistant(Adapter):
         return d
 
     def _label(self, eid: str, device_name: str) -> str:
+        """'Router Download speed' on device 'Router' → 'Download speed'; leading words shared with the device are dropped."""
         name = self.name(eid)
-        return name[len(device_name):].strip(" -·:") or name if name.lower().startswith(device_name.lower()) else name
+        words, dev = name.split(), device_name.lower().split()
+        n = 0
+        while n < min(len(words), len(dev)) and words[n].lower() == dev[n]:
+            n += 1
+        return " ".join(words[n:]).strip(" -·:") or name
 
     def _attach(self, d: Device, aux: list[str]) -> None:
         """Readings (sensors) and controls (selects, numbers, buttons, a TV's remote) of the same HA device."""
@@ -379,6 +411,8 @@ class HomeAssistant(Adapter):
                         pass
                 if dc == "timestamp":
                     value = value[:16].replace("T", " ")
+                else:
+                    value, unit = tidy(value, unit)
                 d.details.append({"label": label, "value": f"{value} {unit}".strip()})
             elif dom == "binary_sensor":
                 on, off = BINARY.get(a.get("device_class") or "", ("On", "Off"))
@@ -394,7 +428,8 @@ class HomeAssistant(Adapter):
             elif dom == "button":
                 d.controls.append({"id": eid, "type": "button", "label": label})
             elif dom in ("remote", "input_boolean"):
-                d.controls.append({"id": eid, "type": "switch", "label": label, "value": value == "on"})
+                d.controls.append({"id": eid, "type": "switch", "label": "Remote" if dom == "remote" and label == d.name else label,
+                                   "value": value == "on"})
         if d.kind == "sensor":
             d.media = " · ".join(x["value"] for x in d.details[:2]) or None
 

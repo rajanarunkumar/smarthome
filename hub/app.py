@@ -37,6 +37,7 @@ from .adapters.ha_adapter import HomeAssistant
 from . import carryover, migration
 from .adapters.ha_adapter import HA_ONLY_BRANDS
 from .ha_control import HaControl
+from .ha_energy import HaEnergy
 from .ha_setup import HaSetup
 from .adapters.water_adapter import WaterAdvisorAdapter
 from .auth import SESSION_COOKIE, Auth
@@ -124,6 +125,7 @@ class Hub:
         self.camera = Camera(self.secrets, self.store.db, data_dir() / "camera", jobs=self.jobs)
         self.ha_setup = HaSetup(self.ha)
         self.ha_control = HaControl(self.ha, self.secrets)
+        self.ha_energy = HaEnergy(self.ha, self.store.db, self.secrets)
         self.ha.on_change = lambda eid, old, new: self.device_cache.invalidate("ha")
         self.apply_migration()
         self.lennox.idle = lambda: not self.in_use()
@@ -153,6 +155,7 @@ class Hub:
         self._collector: asyncio.Task | None = None
         self._recorder: asyncio.Task | None = None
         self._meter_filler: asyncio.Task | None = None
+        self._ha_energy_task: asyncio.Task | None = None
         self._warmer: asyncio.Task | None = None
         self._by_brand = {a.brand: a for a in self.adapters}
         self.telemetry = Telemetry(data_dir())
@@ -246,6 +249,21 @@ class Hub:
                 problems.append(f"Sprinkler history: {exc}")
         return report
 
+    async def _ha_energy_loop(self) -> None:
+        """Hourly, and soon after new meter data: send electricity and water to Home Assistant's Energy dashboard.
+        Only the leader sends; a replica gets the same data through sync."""
+        await asyncio.sleep(30)
+        while True:
+            try:
+                if self.sync.leader() and self.ha.connected and self.ha_energy.due():
+                    await self.ha_energy.sync()
+            except Exception as exc:  # noqa: BLE001 - keep trying; the status shows the error
+                from datetime import datetime
+                self.ha_energy.last = {"ok": False, "error": str(getattr(exc, "message", exc))[:300],
+                                       "at": datetime.now().isoformat(timespec="seconds")}
+                log.warning("Home Assistant Energy: %s", exc)
+            await asyncio.sleep(600)
+
     async def _collect_loop(self) -> None:
         """Right after start, then every 4 hours: fetch from where the stored data stops (a hub that was off for a
         month catches up the whole month), and at least the last 3 days."""
@@ -264,6 +282,7 @@ class Hub:
                 finally:
                     self.collecting = False
                     self.jobs.poke()
+                self.ha_energy.last = {}      # new meter data: send it to Home Assistant on the next pass
                 for p in report["problems"]:
                     log.warning("History: %s", p)
                 self.telemetry.job("history collector", started, (time.monotonic() - t0) * 1000,
@@ -436,6 +455,7 @@ class Hub:
         self._recorder = asyncio.create_task(self._record_loop())
         self._meter_filler = asyncio.create_task(self._meter_backfill_loop())
         self._warmer = asyncio.create_task(self._warm_loop())
+        self._ha_energy_task = asyncio.create_task(self._ha_energy_loop())
         self.telemetry.start()
         logging.getLogger().addHandler(self.telemetry.logs)
         self._by_prefix = {p: a for a in self.adapters for p in a.prefixes}
@@ -706,7 +726,7 @@ async def lifespan(app: FastAPI):
     hub.ollama.close()
     await hub.camera.aclose()
     await hub.machines.close()
-    for task in (hub._collector, hub._recorder, hub._warmer, hub._meter_filler):
+    for task in (hub._collector, hub._recorder, hub._warmer, hub._meter_filler, hub._ha_energy_task):
         if task:
             task.cancel()
     await hub.sync.close()
@@ -1711,6 +1731,18 @@ async def ha_flow_submit(request: Request, flow_id: str, body: FlowIn):
 async def ha_flow_poll(request: Request, flow_id: str):
     _email(request)
     return await hub_of(request).ha_setup.poll(flow_id)
+
+
+# Home Assistant's Energy dashboard: electricity and water from the hub (hub/ha_energy.py).
+@app.get("/api/ha/energy")
+async def ha_energy_status(request: Request):
+    return hub_of(request).ha_energy.last or {}
+
+
+@app.post("/api/ha/energy/sync")
+async def ha_energy_sync(request: Request):
+    _email(request)
+    return await hub_of(request).ha_energy.sync()
 
 
 # Admin → Home Assistant: start, stop, restart (hub/ha_control.py). A signed-in person only.
