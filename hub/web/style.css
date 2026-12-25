@@ -953,3 +953,4 @@ svg.viz.now-bars { display: block; width: 100%; max-width: 620px !important; }
 .pick-room summary::-webkit-details-marker { display: none; }
 .pick-room summary .sub { margin-left: auto; color: var(--accent); font-weight: 600; }
 .pick-room .chips { padding-top: 8px; }
+#sheet .adm-fold > summary.section-title { justify-content: flex-start; align-items: center; }

@@ -336,23 +336,26 @@ function mdNotes(text) {
   return out.join("");
 }
 
+// A section of the Update sheet that folds; which ones are folded is remembered.
+const updFold = (key, title, count, html) => `<details class="adm-fold" data-upd-fold="${key}" ${localStorage.getItem(`upd-fold-${key}`) === "closed" ? "" : "open"}>
+  <summary class="adm-section section-title"><span>${title}${count ? ` (${count})` : ""}</span></summary>${html}</details>`;
+
 function releasesCard(st, running) {
   const rels = st.releases || [];
   if (!rels.length) return `<div class="card"><div class="row"><span class="sub wrap">No releases yet. Each merge into main becomes one (v0.1.0, v0.2.0, …) with notes.</span></div></div>`;
   const newer = rels.filter((r) => r.newer);
-  return `
-    <div class="section-title"><span>Releases</span></div>
+  return updFold("releases", "Releases", 0, `
     <div class="card">
       <div class="row"><span class="sub wrap">${st.release ? `Running release <b>${esc(st.release)}</b>.` : `Running ${esc(versionFull(st))} from ${esc(st.branch)}${newer.length < rels.length ? ` (includes ${esc(rels.find((r) => !r.newer)?.tag || "")})` : ""}.`}
         ${newer.length ? `${newer.length} newer release${newer.length === 1 ? "" : "s"}. Tap one to read its notes.` : "Nothing newer."}</span></div>
       ${rels.map((r) => `
-        <details class="release" ${r === newer[newer.length - 1] || (r.running && !newer.length) ? "open" : ""}>
+        <details class="release" data-release="${esc(r.tag)}">
           <summary class="row"><span class="main"><span class="name small">${esc(r.title)}</span><span class="sub">${esc(r.date)}</span></span>
-            <span class="sub-value">${r.running ? "running" : r.newer ? "<b>new</b>" : "older"}</span></summary>
+            <span class="sub-value">${r.running ? "running" : r.newer ? "<b>new</b>" : "older"}</span>${icon("chevron", "ic chev")}</summary>
           <div class="release-notes">${mdNotes(r.notes)}</div>
           ${r.running ? "" : `<div class="inline"><button class="pill ${r.newer ? "primary" : ""}" data-install="${esc(r.tag)}" ${running ? "disabled" : ""}>${r.newer ? "Install" : "Go back to"} ${esc(r.tag)} and restart</button></div>`}
         </details>`).join("")}
-    </div>`;
+    </div>`);
 }
 
 // Branches read like releases: tap one for its notes, its changes and what installing it means.
@@ -364,7 +367,7 @@ function branchesCard(st, running, list = st.branches) {
     const on = b.name === st.branch;
     return `<details class="release" data-branch="${esc(b.name)}">
       <summary class="row"><span class="main"><span class="name small">${esc(isPreview(b) && b.version ? b.version : b.name)}</span><span class="sub wrap">${isPreview(b) && b.version ? `${esc(b.name)}<br>` : ""}${esc(b.subject)} · ${esc(b.updated)}</span></span>
-        <span class="sub-value">${b.new ? `<b>${b.new} new</b>` : on ? "running" : ""}</span></summary>
+        <span class="sub-value">${b.new ? `<b>${b.new} new</b>` : on ? "running" : ""}</span>${icon("chevron", "ic chev")}</summary>
       <div data-branch-body>${branchInfo[b.name] ? branchHtml(branchInfo[b.name], st, running) : `<p class="note">Loading…</p>`}</div></details>`;
   }).join("")}</div>`;
 }
@@ -437,22 +440,21 @@ function drawUpdate(st) {
   if (!body) return;
   const job = st.job;
   const running = job && (job.state === "running" || job.state === "restarting");
-  const opened = new Set([...body.querySelectorAll("details[data-branch][open]")].map((d) => d.dataset.branch));
+  const opened = new Set([...body.querySelectorAll("details.release[open]")].map((d) => d.dataset.branch || d.dataset.release));
   body.innerHTML = `
     ${liveCard(st)}
     ${lastUpdateHtml(st.last)}
-    ${st.branches.some(isPreview) ? `<div class="section-title"><span>Previews to try</span></div>
+    ${st.branches.some(isPreview) ? updFold("previews", "Previews to try", st.branches.filter(isPreview).length, `
       ${branchesCard(st, running, st.branches.filter(isPreview))}
-      <p class="note">Newer than what's running, and not released yet. Tap one for its notes and to switch to it.</p>` : ""}
+      <p class="note">Newer than what's running, and not released yet. Tap one to read its notes or switch to it.</p>`) : ""}
     ${releasesCard(st, running)}
-    <div class="section-title"><span>Branches</span></div>
-    <div class="card">
+    ${updFold("branches", "Branches", 0, `<div class="card">
       <div class="row"><span class="sub wrap">${st.fetch_error ? `Couldn't check GitHub: ${esc(st.fetch_error)}`
         : st.detached ? "Running a release, not a branch." : st.behind ? `${st.behind} new change(s) on GitHub:` : "Up to date with GitHub."}${st.ahead ? ` This Mac has ${st.ahead} commit(s) GitHub doesn't.` : ""}</span></div>
       ${st.incoming.length ? `<div class="row"><ul class="update-list">${st.incoming.map((l) => `<li>${esc(l)}</li>`).join("")}</ul></div>` : ""}
       ${st.dirty.length ? `<div class="row"><span class="sub wrap">Edited on this Mac (updating will stop until these are committed or discarded): ${esc(st.dirty.join(", "))}</span></div>` : ""}
     </div>
-    ${branchesCard(st, running, st.branches.filter((b) => !isPreview(b)))}
+    ${branchesCard(st, running, st.branches.filter((b) => !isPreview(b)))}`)}
     <p class="note">An update is tried first as a second copy beside the running hub, with a copy of your data. The hub switches only if that copy answers, and goes back by itself if the new version then can't start.</p>
     <div class="inline">
       <button class="pill danger" id="upd-restart" ${running ? "disabled" : ""}>Restart</button>
@@ -483,8 +485,9 @@ function drawUpdate(st) {
       try { branchInfo[name] = await api("GET", `/api/admin/update/branch?name=${encodeURIComponent(name)}`); into.innerHTML = branchHtml(branchInfo[name], st, running); wire(into); }
       catch (err) { into.innerHTML = `<p class="note">${esc(err.message)}</p>`; }
     });
-    if (opened.has(name) || (name === st.branch && st.behind && !opened.size)) d.open = true;
   });
+  body.querySelectorAll("details.release").forEach((d) => { if (opened.has(d.dataset.branch || d.dataset.release)) d.open = true; });
+  body.querySelectorAll("[data-upd-fold]").forEach((d) => d.addEventListener("toggle", () => localStorage.setItem(`upd-fold-${d.dataset.updFold}`, d.open ? "open" : "closed")));
   $("#upd-restart", sheet).addEventListener("click", async (e) => {
     if (!(await ask("Restart the hub now? It's back in a few seconds.", { ok: "Restart", danger: true }))) return;
     e.target.disabled = true;
