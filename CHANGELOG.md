@@ -6,7 +6,7 @@ then `.venv/bin/pip install -r requirements.txt` and restart the hub (Admin → 
 
 When opening a pull request to `main`, add a new section at the top. The version in its heading becomes the tag.
 
-## v0.6.0 — Everything in Home Assistant on the hub; electricity and water in its Energy dashboard
+## v0.6.0 — Everything in Home Assistant on the hub; electricity, water and cost in its Energy dashboard
 
 ### Added
 - **Every Home Assistant device shows on the hub**, from every integration, not just the brands that moved:
@@ -24,6 +24,14 @@ When opening a pull request to `main`, add a new section at the top. The version
   and `smarthome:water`, and sets them as the dashboard's grid and water sources if none are set. Home Assistant
   doesn't read the meters again (Smart Meter Texas allows about two reads an hour). Settings → Home Assistant
   shows when it last sent, with **Send now**.
+- **Electricity cost in the Energy dashboard**, from your TXU bills: each 15-minute reading priced with the bill
+  that covers its day (energy plus delivery in paid hours, delivery only in the free-night window, fees, taxes and
+  the base charge), sent as `smarthome:electricity_cost`. Over the last three bills it comes within about 3% of what
+  TXU charged; a newly imported bill reprices its period.
+
+### Changed
+- Community integrations (Lennox S30, Dyson Local, Govee cloud) come from Home Assistant's built-in **Marketplace**
+  (Settings → Marketplace). HACS doesn't run on Home Assistant 2026.11 and newer.
 
 ## v0.5.0 — Home Assistant runs the devices; replica hubs on two Macs
 
