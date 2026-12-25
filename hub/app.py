@@ -1019,7 +1019,7 @@ async def status(request: Request):
 async def list_devices(request: Request, fresh: bool = False):
     hub = hub_of(request)
     devices, errors = await hub.devices(fresh=fresh)
-    return {"devices": devices, "rooms": hub.store.rooms(), "errors": errors}
+    return {"devices": devices, "rooms": hub.store.rooms(), "favorites": hub.store.favorites(), "errors": errors}
 
 
 @app.post("/api/devices/{device_id}/state")
@@ -1040,7 +1040,26 @@ async def patch_device(request: Request, device_id: str, patch: DevicePatch):
         if patch.room_id is not None and hub.store.room(patch.room_id) is None:
             raise HubError(404, "Unknown room")
         hub.store.set_device_room(device_id, patch.room_id)
+    if patch.favorite is not None:
+        hub.store.set_favorite(device_id, patch.favorite)
     return {"ok": True}
+
+
+# "All off" on Home's Lights and Media pages. Only these kinds: never locks, thermostats, pumps or appliances.
+OFF_GROUPS = {"lights": ("light", "dimmer"), "media": ("speaker", "tv")}
+
+
+@app.post("/api/groups/{group}/off")
+async def group_off(request: Request, group: str):
+    if group not in OFF_GROUPS:
+        raise HubError(404, "Unknown group")
+    hub = hub_of(request)
+    devices, _ = await hub.devices()
+    targets = [d.id for d in devices if d.kind in OFF_GROUPS[group] and d.online and "onoff" in d.capabilities
+               and (d.playing if d.kind == "speaker" else d.on)]
+    results = await asyncio.gather(*(hub.set_state(i, StateIn(on=False)) for i in targets), return_exceptions=True)
+    failed = [i for i, r in zip(targets, results) if isinstance(r, BaseException)]
+    return {"ok": not failed, "off": [i for i in targets if i not in failed], "failed": failed}
 
 
 # Rooms
@@ -2844,7 +2863,7 @@ STORED_SETTINGS = {
     "tariff": ("Electricity plan: free hours and prices from your bill", "config"),
 }
 DATA_GROUPS = {
-    "Rooms and names": ["rooms", "device_rooms", "device_names"],
+    "Rooms and names": ["rooms", "device_rooms", "device_names", "favorites"],
     "Sign-in": ["sessions", "passkeys", "app_tokens"],
     "Schedules and programs": ["hub_schedules", "irrigation_programs", "irrigation_decisions", "flow_tests", "trials"],
     "Water, sprinklers and weather history": ["watering", "water_hourly", "water_daily", "weather"],

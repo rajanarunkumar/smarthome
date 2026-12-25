@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 
 from .ids import new_id
@@ -36,6 +37,10 @@ class Store:
             CREATE TABLE IF NOT EXISTS device_names (
                 device_id TEXT PRIMARY KEY,
                 name      TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS favorites (
+                device_id TEXT PRIMARY KEY,
+                added     TEXT NOT NULL
             );
             """
         )
@@ -82,6 +87,17 @@ class Store:
                 "ON CONFLICT(device_id) DO UPDATE SET room_id = excluded.room_id",
                 (device_id, room_id),
             )
+        self.db.commit()
+
+    # Favorites, at the top of Home in the order they were added
+    def favorites(self) -> list[str]:
+        return [r["device_id"] for r in self.db.execute("SELECT device_id FROM favorites ORDER BY added, device_id")]
+
+    def set_favorite(self, device_id: str, on: bool) -> None:
+        if on:
+            self.db.execute("INSERT OR IGNORE INTO favorites (device_id, added) VALUES (?, ?)", (device_id, datetime.now().isoformat()))
+        else:
+            self.db.execute("DELETE FROM favorites WHERE device_id = ?", (device_id,))
         self.db.commit()
 
     # Names for brands that can't store a name themselves (Govee LAN, LG TV)

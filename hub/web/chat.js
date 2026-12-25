@@ -141,8 +141,4 @@ async function openChat() {
   if (matchMedia("(hover: hover)").matches) input.focus();
 }
 
-// Laptop: ⌘K or Ctrl+K opens Ask Home from anywhere
-document.addEventListener("keydown", (e) => {
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k" && !sheet.open) { e.preventDefault(); openChat(); }
-});
 $("#chat-open")?.addEventListener("click", openChat);

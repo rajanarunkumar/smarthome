@@ -19,6 +19,15 @@ When opening a pull request to `main`, add a new section at the top. The version
 - **Tiles show the value that matters** (68°, 80%, 42 W) large. Meters and sensors get their own icons and group.
 - **Tile gestures**: tap a tile to turn it on or off, hold it for its controls, slide across a light or blind to set
   its brightness or position. Turning something on or off offers **Undo**.
+- **Favorites** at the top of Home: hold a device (or right-click) and turn on "Show in Favorites".
+- **Lights, Climate, Security and Media** at the top of Home, each with its state. Tap one for all its devices by
+  room. Lights and Media have **All off** with Undo; Security has **Lock all** when a door is unlocked.
+- **Search** (⌘K, Ctrl+K or the magnifier): devices, rooms, scenes, pages, settings and actions such as "turn off
+  reading lamp". Anything else can go straight to Ask Home. Search never unlocks a door.
+
+### Security
+- The hub no longer loads **orjson**, which has critical holes and no fixed release. Libraries that would pick it up
+  use Python's own JSON instead.
 
 ### Changed
 - Five tabs instead of six: Home, Now, Insights, Schedules, More. Settings and Admin live under **More**: a short

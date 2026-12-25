@@ -132,12 +132,13 @@ function debounce(fn, ms) {
 function setSync(text) { $("#sync").textContent = text; }
 
 // ---------- state ----------
-const state = { tab: "rooms", devices: [], rooms: [], scenes: [], schedules: [], errors: [], hue: null, status: null, signedIn: false, me: null, passkeys: [] };
+const state = { tab: "rooms", group: "lights", devices: [], favorites: [], rooms: [], scenes: [], schedules: [], errors: [], hue: null, status: null, signedIn: false, me: null, passkeys: [] };
 
 async function loadDevices({ fresh = false, signal } = {}) {
   const data = await api("GET", "/api/devices" + (fresh ? "?fresh=1" : ""), undefined, { signal, timeout: fresh ? 30000 : 12000 });
   state.devices = data.devices;
   state.rooms = data.rooms;
+  state.favorites = data.favorites || [];
   state.errors = data.errors;
   setSync("Updated " + new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }));
 }
@@ -146,8 +147,8 @@ async function loadDevices({ fresh = false, signal } = {}) {
 document.querySelectorAll(".tabs button").forEach((btn) =>
   btn.addEventListener("click", () => switchTab(btn.dataset.tab)));
 
-const TITLES = { rooms: "Home", now: "Now", scenes: "Scenes", schedules: "Schedules", insights: "Insights", settings: "More", admin: "Hub health" };
-const NAV_TAB = { scenes: "rooms", admin: "settings" };   // pages reached from another tab keep that tab lit
+const TITLES = { rooms: "Home", now: "Now", scenes: "Scenes", group: "Devices", schedules: "Schedules", insights: "Insights", settings: "More", admin: "Hub health" };
+const NAV_TAB = { scenes: "rooms", group: "rooms", admin: "settings" };   // pages reached from another tab keep that tab lit
 let tabAbort = new AbortController();
 let renderSeq = 0;
 let shown = { tab: null, html: null };
@@ -195,6 +196,10 @@ async function render(fetch = false, { fresh = false } = {}) {
         await Promise.all([loadDevices({ fresh, signal }), loadGlance(signal).then(() => { if (live() && state.devices.length) renderRooms(); })]);
         if (live()) renderRooms();
       }
+    }
+    if (tab === "group") {
+      state.devices.length ? renderGroup() : setView(skeleton());
+      if (fetch || fresh || !state.devices.length) { await loadDevices({ fresh, signal }); if (live()) renderGroup(); }
     }
     if (tab === "scenes") {
       state.scenes.length ? renderScenes() : setView(skeleton(4));
@@ -390,18 +395,6 @@ function tileStatus(d) {
   return deviceSub(d).split(" · ").slice(1).join(" · ") || (d.on ? "On" : "Off");
 }
 
-function homeSummary() {
-  const on = state.devices.filter((d) => d.online && ["light", "dimmer"].includes(d.kind) && d.on).length;
-  const playing = state.devices.filter((d) => d.kind === "speaker" && d.playing).map((d) => d.name);
-  const unlocked = state.devices.filter((d) => d.kind === "lock" && d.online && !d.on).length;
-  const offline = state.devices.filter((d) => !d.online).length;
-  const bits = [on ? `${on} light${on > 1 ? "s" : ""} on` : "Lights off"];
-  if (playing.length) bits.push(`${playing.join(", ")} playing`);
-  if (unlocked) bits.push(`${unlocked} unlocked`);
-  if (offline) bits.push(`${offline} not responding`);
-  return bits.join(" · ");
-}
-
 let glance = null;
 async function loadGlance(signal) {
   try { glance = await api("GET", "/api/home", undefined, { signal }); } catch (err) { if (err.name === "AbortError") throw err; }
@@ -422,24 +415,18 @@ function glanceHtml() {
   for (const a of glance?.alerts || []) alerts.push(a);
 
   const cards = [];
-  const th = state.devices.filter((d) => d.online && d.kind === "thermostat" && d.thermostat?.current != null);
-  if (th.length) {
-    const avg = th.reduce((s, d) => s + d.thermostat.current, 0) / th.length;
-    const heat = th.filter((d) => d.thermostat.hvac === "HEATING").length, cool = th.filter((d) => d.thermostat.hvac === "COOLING").length;
-    cards.push({ label: "Inside", value: `${Math.round(avg)}°`, sub: heat ? `${heat} heating` : cool ? `${cool} cooling` : `${th.length} thermostat${th.length > 1 ? "s" : ""}`, go: "insights:hvac" });
-  }
   const w = state.devices.filter((d) => d.online && d.watts > 0 && isActive(d)).reduce((s, d) => s + d.watts, 0);
   if (w) cards.push({ label: "Using now", value: w >= 1000 ? `${(w / 1000).toFixed(1)} kW` : `${Math.round(w)} W`, sub: "devices that report it", go: "now" });
   for (const r of glance?.readings || []) cards.push(r);
   const lvlIcon = { good: "✓", warning: "!", serious: "!" };
-  return `${alerts.length ? `<div class="card attention">${alerts.slice(0, 5).map((a) => `
+  return { alerts: alerts.length ? `<div class="card attention">${alerts.slice(0, 5).map((a) => `
       <div class="row rec" ${a.go ? `data-go="${esc(a.go)}"` : a.open ? `data-open="${esc(a.open)}"` : ""}>
         <span class="status status-${a.level}" aria-hidden="true">${lvlIcon[a.level] || "!"}</span>
         <div class="main"><span class="name">${esc(a.title)}</span>${a.text ? `<span class="sub">${esc(a.text)}</span>` : ""}</div>
-        ${a.act || (a.go || a.open ? icon("chevron", "ic chev") : "")}</div>`).join("")}</div>` : ""}
-    ${cards.length ? `<div class="glance">${cards.map((c) => `
+        ${a.act || (a.go || a.open ? icon("chevron", "ic chev") : "")}</div>`).join("")}</div>` : "",
+    cards: cards.length ? `<div class="glance">${cards.map((c) => `
       <button class="gcard" ${c.go ? `data-go="${esc(c.go)}"` : ""}><span class="g-label">${esc(c.label)}</span>
-        <span class="g-value">${esc(c.value)}</span><span class="g-sub">${esc(c.sub || "")}</span></button>`).join("")}</div>` : ""}`;
+        <span class="g-value">${esc(c.value)}</span><span class="g-sub">${esc(c.sub || "")}</span></button>`).join("")}</div>` : "" };
 }
 
 function sceneStripHtml() {
@@ -450,7 +437,9 @@ function sceneStripHtml() {
       <button class="fchip" data-go="scenes">All scenes ${icon("chevron", "ic chev")}</button></div>`;
 }
 
+const onTiles = () => state.tab === "rooms" || state.tab === "group";
 function renderRooms() {
+  if (state.tab === "group") return renderGroup();
   const groups = state.rooms.map((r) => ({ room: r, devices: state.devices.filter((d) => d.room_id === r.id) }));
   const readouts = state.devices.filter((d) => d.room_id == null && isReadout(d));
   const unassigned = state.devices.filter((d) => d.room_id == null && !isReadout(d));
@@ -458,7 +447,7 @@ function renderRooms() {
     const on = devices.filter(isActive).length;
     const canPower = devices.some((d) => d.capabilities.includes("onoff"));
     return `
-      <section class="room">
+      <section class="room" ${roomId != null ? `data-room="${roomId}"` : ""}>
         <div class="room-head">
           <h2>${esc(title)}</h2>
           <span class="room-count">${on ? `${on} on` : ""}</span>
@@ -471,9 +460,13 @@ function renderRooms() {
         <div class="tile-grid">${devices.map(deviceTile).join("")}</div>
       </section>`;
   };
-  let html = `<p class="summary">${esc(homeSummary())}</p>${glanceHtml()}${sceneStripHtml()}`;
+  const favs = state.favorites.map((id) => state.devices.find((d) => d.id === id)).filter(Boolean);
+  const g = glanceHtml();
+  let html = `${groupChipsHtml()}${g.alerts}
+    ${favs.length ? `<section class="room favs"><div class="room-head"><h2>Favorites</h2></div><div class="tile-grid">${favs.map(deviceTile).join("")}</div></section>` : ""}
+    ${g.cards}${sceneStripHtml()}`;
   for (const { room, devices } of groups) if (devices.length) html += section(room.name, devices, room.id);
-  if (unassigned.length) html += section("No room yet", unassigned, null) + `<p class="note">Hold a device to rename it or put it in a room.</p>`;
+  if (unassigned.length) html += section("No room yet", unassigned, null) + `<p class="note">Hold a device to rename it, put it in a room or add it to Favorites.</p>`;
   if (readouts.length) html += section("Meters and sensors", readouts, null);
   if (!state.devices.length) html = `<p class="empty">Looking for devices… Hue, Kasa, Sonos and Schlage come from Home Assistant (Settings → Home Assistant); Govee appears on its own.</p>`;
   setView(html + errorsHtml());
@@ -481,13 +474,15 @@ function renderRooms() {
 
 // Redraw one tile (and the counts) in place, instead of the whole page.
 function patchTile(d) {
-  const tile = view.querySelector(`.dtile[data-id="${CSS.escape(d.id)}"]`);
-  if (!tile) return renderRooms();
-  const tmp = document.createElement("div");
-  tmp.innerHTML = deviceTile(d).trim();
-  tile.replaceWith(tmp.firstElementChild);
-  const summary = view.querySelector(".summary");
-  if (summary) summary.textContent = homeSummary();
+  const tiles = view.querySelectorAll(`.dtile[data-id="${CSS.escape(d.id)}"]`);      // a favorite shows twice
+  if (!tiles.length) return renderRooms();
+  for (const tile of tiles) {
+    const tmp = document.createElement("div");
+    tmp.innerHTML = deviceTile(d).trim();
+    tile.replaceWith(tmp.firstElementChild);
+  }
+  const chips = view.querySelector(".group-chips");
+  if (chips) chips.outerHTML = groupChipsHtml();
   const att = view.querySelector(".attention, .glance");
   if (att && (d.kind === "lock" || d.watts)) return renderRooms();
   shown = { tab: null, html: null };  // the page no longer matches the last full draw
@@ -512,7 +507,7 @@ view.addEventListener("click", async (e) => {
     await api("POST", `/api/devices/${encodeURIComponent(d.id)}/state`, { on: turnOn });
     if (pendingToggle.get(d.id) === tap) toastUndo(`${d.name} ${d.kind === "speaker" ? (turnOn ? "playing" : "paused") : turnOn ? "on" : "off"}`, () => btn.isConnected ? btn.click() : view.querySelector(`[data-toggle="${CSS.escape(d.id)}"]`)?.click());
   } catch (err) {
-    if (pendingToggle.get(d.id) === tap) { setDeviceOn(d, was); if (state.tab === "rooms") patchTile(d); }
+    if (pendingToggle.get(d.id) === tap) { setDeviceOn(d, was); if (onTiles()) patchTile(d); }
     toast(`${d.name}: ${err.message}`);
   }
 });
@@ -563,7 +558,7 @@ async function endGesture(e) {
   patchTile(d);
   try {
     await api("POST", `/api/devices/${encodeURIComponent(d.id)}/state`, field === "brightness" ? (g.value > 0 ? { on: true, brightness: g.value } : { on: false }) : { position: g.value });
-  } catch (err) { Object.assign(d, before); if (state.tab === "rooms") patchTile(d); toast(`${d.name}: ${err.message}`); }
+  } catch (err) { Object.assign(d, before); if (onTiles()) patchTile(d); toast(`${d.name}: ${err.message}`); }
 }
 view.addEventListener("pointerup", endGesture);
 view.addEventListener("pointercancel", endGesture);
@@ -631,12 +626,12 @@ view.addEventListener("click", async (e) => {
       if (!r.ok) {
         toast(`${r.failed.length} device(s) didn't respond`);
         targets.forEach((d, i) => { if (r.failed.includes(d.id)) setDeviceOn(d, before[i]); });
-        if (state.tab === "rooms") renderRooms();
+        if (onTiles()) renderRooms();
       }
     } catch (err) {
       toast(err.message);
       targets.forEach((d, i) => setDeviceOn(d, before[i]));
-      if (state.tab === "rooms") renderRooms();
+      if (onTiles()) renderRooms();
     }
   }
 });
@@ -714,6 +709,8 @@ function openDevice(id) {
     <label class="field"><span>${HUB_NAMED.has(d.brand) || d.id.startsWith("ha:") ? "Name" : `Name (also changes it in the ${esc(BRAND[d.brand] || d.brand)} app)`}</span>
       <input type="text" id="f-name" value="${esc(d.name)}" maxlength="32"></label>
     <label class="field"><span>Room</span><select id="f-room">${roomOptions}</select></label>
+    <label class="row fav-row"><span class="main"><span class="name small">Show in Favorites</span></span>
+      <span class="switch"><input type="checkbox" id="f-star" ${state.favorites.includes(d.id) ? "checked" : ""}><span></span></span></label>
     ${caps.has("playback") && d.on !== false || d.kind === "speaker" ? `<div class="field"><span id="f-media">${esc(d.media || (d.kind === "tv" ? "TV" : "Nothing playing"))}</span>
       <div class="inline media">
         <button class="pill" data-play="previous" aria-label="Previous">⏮</button>
@@ -799,6 +796,14 @@ function openDevice(id) {
     if (!name || name === d.name) return;
     try { await api("PATCH", `/api/devices/${encodeURIComponent(id)}`, { name }); d.name = name; toast("Renamed"); }
     catch (err) { toast(err.message); e.target.value = d.name; }
+  });
+  $("#f-star", sheet).addEventListener("change", async (e) => {
+    const on = e.target.checked;
+    try {
+      await api("PATCH", `/api/devices/${encodeURIComponent(id)}`, { favorite: on });
+      state.favorites = on ? [...state.favorites, id] : state.favorites.filter((x) => x !== id);
+      toast(on ? "Added to Favorites" : "Removed from Favorites");
+    } catch (err) { e.target.checked = !on; toast(err.message); }
   });
   $("#f-room", sheet).addEventListener("change", async (e) => {
     const room_id = e.target.value ? Number(e.target.value) : null;
@@ -962,7 +967,7 @@ view.addEventListener("click", async (e) => {
     toast(`${sc?.name || "Scene"} on`);
     state.scenes = await api("GET", "/api/scenes");
     if (state.tab === "scenes") renderScenes();
-    else if (state.tab === "rooms") { await loadDevices(); renderRooms(); }
+    else if (onTiles()) { await loadDevices(); renderRooms(); }
   } catch (err) { toast(err.message); }
 });
 

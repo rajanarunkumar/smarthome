@@ -88,6 +88,7 @@ class StateIn(BaseModel):
 class DevicePatch(BaseModel):
     name: str | None = Field(None, min_length=1, max_length=32)
     room_id: int | None = None
+    favorite: bool | None = None
 
 
 class Action(BaseModel):

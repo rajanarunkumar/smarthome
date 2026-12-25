@@ -80,7 +80,7 @@ log = logging.getLogger(__name__)
 
 # Tables every hub shares. Anything else in hub.db (the backup log, sync's own tables) stays per hub.
 SYNCED_TABLES = (
-    "rooms", "device_rooms", "device_names",
+    "rooms", "device_rooms", "device_names", "favorites",
     "hub_schedules", "irrigation_programs", "irrigation_decisions", "flow_tests", "trials", "watering",
     "water_hourly", "water_daily", "weather",
     "gas_daily", "leviton_daily",
