@@ -154,6 +154,7 @@ function searchItems() {
   page("Now", "meter", "live power consumption usage", () => goTo("now"));
   page("Scenes", "sparkle", "", () => goTo("scenes"));
   page("Schedules", "list", "timers programs", () => goTo("schedules"));
+  add("action", "New schedule", "Lights, blinds, speakers and plugs", "list", "timer blinds automation", () => { goTo("schedules"); openScheduleEditor(); });
   if (roomless().length) add("action", "Sort devices into rooms", `${roomless().length} without a room`, "house", "unassigned assign room proposal", () => openRoomSuggest());
   add("action", "Send rooms to Home Assistant and Hue", "See the changes first", "house", "rooms areas sync apps", () => openRoomsOut());
   page("Water insights", "drop", "sprinklers leak zones gallons", () => goTo("insights", "water"));

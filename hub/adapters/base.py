@@ -50,6 +50,9 @@ class Adapter:
     async def delete_schedule(self, schedule_id: str) -> None:
         raise HubError(404, "Schedule not found")
 
+    async def update_schedule(self, schedule_id: str, spec: ScheduleIn) -> None:
+        raise HubError(400, f"{self.label} schedules can't be changed from the hub")
+
     async def set_schedule_enabled(self, schedule_id: str, enabled: bool) -> None:
         raise HubError(404, "Schedule not found")
 

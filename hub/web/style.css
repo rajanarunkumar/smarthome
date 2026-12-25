@@ -934,3 +934,22 @@ svg.viz.now-bars { display: block; width: 100%; max-width: 620px !important; }
   .top.long .sync { display: inline; }
   .sync { font-size: 12px; white-space: nowrap; }
 }
+
+/* schedules */
+.sched-top { justify-content: space-between; align-items: center; }
+.sched-kinds { display: flex; gap: 6px; overflow-x: auto; margin: 12px -16px 4px; padding: 0 16px; scrollbar-width: none; }
+.sched-kinds .pill { flex: none; }
+.sched-next { margin: 10px 4px; }
+.row.sched > button.main { display: flex; gap: 12px; align-items: flex-start; color: inherit; font: inherit; cursor: pointer; }
+.row.sched .when { flex: none; width: 82px; }
+.row.sched .when b { display: block; font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.row.sched .when i { display: block; font-style: normal; font-size: 12px; color: var(--muted); }
+.row.sched .what { min-width: 0; flex: 1; }
+.row.sched.off .when, .row.sched.off .what { opacity: .5; }
+.row .main.sched-val { text-align: right; }
+.pick-room { border-top: 1px solid var(--line); padding: 8px 0; }
+.pick-room:first-child { border-top: 0; }
+.pick-room summary { display: flex; align-items: center; gap: 8px; cursor: pointer; list-style: none; }
+.pick-room summary::-webkit-details-marker { display: none; }
+.pick-room summary .sub { margin-left: auto; color: var(--accent); font-weight: 600; }
+.pick-room .chips { padding-top: 8px; }

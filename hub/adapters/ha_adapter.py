@@ -270,6 +270,26 @@ class HomeAssistant(Adapter):
         await self._ws.send_json({**msg, "id": mid})
         return await asyncio.wait_for(fut, timeout)
 
+    async def rest(self, method: str, path: str, body: dict | None = None) -> Any:
+        """Home Assistant's REST API, for the few things its WebSocket API doesn't do (saving an automation)."""
+        import aiohttp
+        cfg = self.config
+        try:
+            async with self._session() as session:
+                async with session.request(method, cfg["url"] + path, headers={"Authorization": f"Bearer {cfg['token']}"}, json=body,
+                                           timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                    if resp.status == 401:
+                        raise HubError(403, "Home Assistant only lets an administrator's token do this.")
+                    if resp.status == 404:
+                        raise HubError(404, "Home Assistant's editor doesn't have this one: it's written in a file there.")
+                    if resp.status >= 400:
+                        raise HubError(502, f"Home Assistant refused the change ({resp.status}): {(await resp.text())[:200]}")
+                    return await resp.json()
+        except HubError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise HubError(504, "Home Assistant didn't answer.") from exc
+
     async def call_service(self, domain: str, service: str, entity_id: str, data: dict | None = None) -> None:
         await self._call({"type": "call_service", "domain": domain, "service": service,
                           "target": {"entity_id": entity_id}, "service_data": data or {}})

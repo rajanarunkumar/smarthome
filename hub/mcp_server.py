@@ -64,6 +64,7 @@ OPS: list[Op] = [
     # Scenes and schedules
     Op("activate_scene", "POST", "/api/scenes/{scene_id}/activate", "Turn on a Hue scene (dynamic=true for a moving scene)."),
     Op("create_schedule", "POST", "/api/schedules", "Create a schedule for a device (saved on the plug or bridge when it can, otherwise run by the hub)."),
+    Op("update_schedule", "PUT", "/api/schedules/{schedule_id}", "Change a schedule's time, days, action or devices (what it allows is in its 'edit' list)."),
     Op("enable_schedule", "PATCH", "/api/schedules/{schedule_id}", "Turn a schedule on or off (enabled)."),
     Op("delete_schedule", "DELETE", "/api/schedules/{schedule_id}", "Delete a schedule."),
     # Sprinklers

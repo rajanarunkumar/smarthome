@@ -5,6 +5,7 @@ aiohttp>=3.9  # Home Assistant WebSocket
 webauthn>=2.0
 pyjwt[crypto]>=2.10
 certifi  # CA certificates for Google sign-in
+python-kasa>=0.12  # schedules stored on Kasa plugs and switches
 libdyson-neon>=1.6  # Dyson
 pypentair>=0.5  # Pentair Home
 smart-meter-texas>=0.5  # TXU / Smart Meter Texas

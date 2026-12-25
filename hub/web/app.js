@@ -267,7 +267,7 @@ async function render(fetch = false, { fresh = false } = {}) {
           api("GET", "/api/schedules" + (fresh ? "?fresh=1" : ""), undefined, { signal }),
           state.devices.length ? null : loadDevices({ signal }),
         ]);
-        state.schedules = data.schedules; state.errors = data.errors;
+        state.schedules = data.schedules; state.scheduleInfo = data; state.errors = data.errors;
         if (live()) renderSchedules();
       }
     }
@@ -1046,100 +1046,9 @@ function fmtDays(days) {
 }
 function fmtAction(a) {
   if (!a) return "";
+  if (a.position != null) return a.position === 0 ? "Close" : a.position === 100 ? "Open" : `Go to ${a.position}% open`;
   if (a.on && a.volume && !a.brightness) return `Play at volume ${a.volume}`;
   return a.on ? (a.brightness ? `On at ${a.brightness}%` : "Turn on") : "Turn off";
-}
-
-function renderSchedules() {
-  const rows = state.schedules.map((s) => {
-    const what = s.action ? `${fmtAction(s.action)} · ${fmtTrigger(s.trigger)} · ${fmtDays(s.days)}`
-      : [s.summary, fmtTrigger(s.trigger), s.days.length ? fmtDays(s.days) : ""].filter(Boolean).join(" · ");
-    return `
-      <div class="row">
-        <div class="main">
-          <span class="name">${esc(s.device_names.join(", ") || s.name)}</span>
-          <span class="sub">${esc(what)}</span>
-          <span class="sub"><span class="badge">${esc(s.runs_on)}</span><span class="badge ${s.origin === "app" ? "app" : ""}">${s.origin === "app" ? `Made in ${esc(BRAND[s.brand] || s.brand)} app` : "Made here"}</span></span>
-        </div>
-        ${s.can_delete ? `<button class="pill danger" data-del-sched="${esc(s.id)}" aria-label="Delete">Delete</button>` : ""}
-        ${s.can_toggle ? `<label class="switch" aria-label="Schedule on or off"><input type="checkbox" data-toggle-sched="${esc(s.id)}" ${s.enabled ? "checked" : ""}><span></span></label>` : ""}
-      </div>`;
-  }).join("");
-  view.innerHTML = `
-    <div class="section-title"><span>All schedules</span>
-      <span class="actions"><button class="pill primary" id="new-sched">New schedule</button></span></div>
-    ${rows ? `<div class="card">${rows}</div>` : `<p class="empty">No schedules yet.</p>`}
-    <p class="note">Schedules here run in the hub, so the Mac must be awake. For schedules that run without the Mac, or at sunrise and sunset, use automations in Home Assistant.</p>
-    ${errorsHtml()}`;
-  $("#new-sched").addEventListener("click", openNewSchedule);
-}
-
-view.addEventListener("change", async (e) => {
-  const id = e.target.dataset.toggleSched;
-  if (!id) return;
-  try { await api("PATCH", `/api/schedules/${encodeURIComponent(id)}`, { enabled: e.target.checked }); }
-  catch (err) { e.target.checked = !e.target.checked; toast(err.message); }
-});
-view.addEventListener("click", async (e) => {
-  const btn = e.target.closest("[data-del-sched]");
-  if (!btn) return;
-  if (!(await ask("Delete this schedule? It is removed from the device too.", { ok: "Delete", danger: true }))) return;
-  try {
-    await api("DELETE", `/api/schedules/${encodeURIComponent(btn.dataset.delSched)}`);
-    toast("Deleted"); render(true);
-  } catch (err) { toast(err.message); }
-});
-
-function openNewSchedule() {
-  // Every on/off device can be scheduled; the hub runs the schedule.
-  const devices = state.devices.filter((d) => d.online && d.kind !== "lock"
-    && (d.capabilities.includes("schedule") || d.capabilities.includes("onoff")));
-  openSheet("New schedule", `
-    <label class="field"><span>Name</span><input type="text" id="s-name" value="Schedule" maxlength="32"></label>
-    <div class="field"><span>Devices</span><div class="chips">${devices.map((d) => `
-      <label class="chip"><input type="checkbox" name="s-dev" value="${esc(d.id)}"><span>${esc(d.name)}</span></label>`).join("")}</div></div>
-    <div class="field"><span>Action</span><div class="inline">
-      <select id="s-on"><option value="1">Turn on</option><option value="0">Turn off</option></select>
-      <input type="number" id="s-bri" min="1" max="100" placeholder="Brightness or volume % (optional)"></div></div>
-    <div class="field"><span>When</span><div class="inline">
-      <select id="s-type"><option value="time">At a time</option></select>
-      <input type="time" id="s-time" value="07:00">
-      <input type="number" id="s-offset" value="0" min="-180" max="180" title="Minutes after (negative for before)" hidden></div></div>
-    <div class="field"><span>Days</span><div class="chips">${DAYS.map((d) => `
-      <label class="chip"><input type="checkbox" name="s-day" value="${d}" checked><span>${DAY_LABEL[d]}</span></label>`).join("")}</div></div>
-    <p class="note">Runs in the hub at the set time, so the Mac must be awake. Locks can't be scheduled. For sunrise and sunset, use a Home Assistant automation.</p>
-    <button class="pill primary" id="s-save">Save schedule</button>`);
-
-  const type = $("#s-type", sheet);
-  type.addEventListener("change", () => {
-    $("#s-time", sheet).hidden = type.value !== "time";
-    $("#s-offset", sheet).hidden = type.value === "time";
-  });
-  $("#s-save", sheet).addEventListener("click", async (e) => {
-    const checked = (name) => [...sheet.querySelectorAll(`input[name=${name}]:checked`)].map((i) => i.value);
-    const on = $("#s-on", sheet).value === "1";
-    const bri = Number($("#s-bri", sheet).value) || null;
-    const picked = checked("s-dev").map((id) => state.devices.find((d) => d.id === id)).filter(Boolean);
-    const body = {
-      name: $("#s-name", sheet).value.trim() || "Schedule",
-      device_ids: checked("s-dev"),
-      action: { on, brightness: on && picked.some((d) => d.kind !== "speaker") ? bri : null,
-                volume: on && picked.some((d) => d.kind === "speaker") ? bri : null },
-      trigger: type.value === "time"
-        ? { type: "time", time: $("#s-time", sheet).value }
-        : { type: type.value, offset_min: Number($("#s-offset", sheet).value) || 0 },
-      days: checked("s-day"),
-      enabled: true,
-    };
-    if (!body.device_ids.length) return toast("Pick at least one device");
-    if (!body.days.length) return toast("Pick at least one day");
-    e.target.disabled = true;
-    try {
-      const r = await api("POST", "/api/schedules", body);
-      toast(`Saved on ${r.created.length} device(s)`);
-      sheet.close();
-    } catch (err) { toast(err.message); e.target.disabled = false; }
-  });
 }
 
 // ---------- settings ----------

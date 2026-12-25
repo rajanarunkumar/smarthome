@@ -70,9 +70,11 @@ from .rooms_out import RoomsOut
 from .trials import Trials, hvac_report, pool_report, zone_report
 from .history import minutes_by_hour
 from .photos import PHOTO_MODELS, PhotoStore, assess_with_claude, zone_advice
+from .schedule_sources import OWN_APP_ONLY, SOURCES
 from .scheduler import HubScheduler
+from .sun import local_clock
 from .sync import SECRETS, Gone, Sync
-from .models import DAYS, Device, DevicePatch, HubError, Schedule, ScheduleIn, StateIn
+from .models import DAYS, Device, DevicePatch, HubError, Schedule, ScheduleEdit, ScheduleIn, StateIn
 
 log = logging.getLogger("hub")
 WEB_DIR = Path(__file__).parent / "web"
@@ -123,7 +125,7 @@ class Hub:
         # Hue, Kasa, Sonos, Schlage, LG TV, Ecovacs and Smart Life come from Home Assistant only (HA_ONLY_BRANDS).
         self.adapters: list[Adapter] = [self.govee, self.thinq, self.dyson, self.pentair, self.smt, self.water, self.atmos,
                                         self.leviton, self.rainbird, self.ring, self.nest, self.lennox, self.ha]
-        self.scheduler = HubScheduler(self.store.db, self._apply)
+        self.scheduler = HubScheduler(self.store.db, self._apply, lambda: self.secrets.get("location"))
         self.adapters.append(self.scheduler)
         self.last_devices: dict[str, Device] = {}
         self.machines = Machines(self.secrets)
@@ -157,6 +159,7 @@ class Hub:
         self.flowtests = FlowTests(self.store.db, self.rainbird)
         self.trials = Trials(self.store.db, self)
         self.rooms_out = RoomsOut(self)
+        self.schedule_sources = [source(self) for source in SOURCES]        # schedules kept elsewhere (hub/schedule_sources.py)
         self.irrigation.hold = self.trials.holding_sprinklers
         self.backups = backup_mod.Backups(self.secrets, self.store.db, data_dir(),
                                           client_factory=lambda cfg: backup_mod.make_client(cfg))
@@ -182,7 +185,7 @@ class Hub:
         self.scene_cache = LoadingCache("scenes", self._load_scenes, max_size=4,
                                         refresh_after=30, expire_after=600, timeout=8)
         self.schedule_cache = LoadingCache("schedules", self._load_schedules, max_size=4,
-                                           refresh_after=30, expire_after=600, timeout=8)
+                                           refresh_after=30, expire_after=600, timeout=25)
         self.caches = {c.name: c for c in (self.device_cache, self.scene_cache, self.schedule_cache)}
         self._devices_wanted = float("-inf")
         self.last_use = float("-inf")     # last request from a person using the app
@@ -488,7 +491,7 @@ class Hub:
         self._ha_energy_task = asyncio.create_task(self._ha_energy_loop())
         self.telemetry.start()
         logging.getLogger().addHandler(self.telemetry.logs)
-        self._by_prefix = {p: a for a in self.adapters for p in a.prefixes}
+        self._by_prefix = {p: a for a in [*self.adapters, *self.schedule_sources] for p in a.prefixes}
 
     async def _apply(self, device_id: str, state: StateIn) -> None:
         await self.set_state(device_id, state)
@@ -539,13 +542,15 @@ class Hub:
         return [scene for scenes in results for scene in scenes]
 
     async def _load_schedules(self, _key=None) -> tuple[list[Schedule], list[str]]:
-        adapters = self.active_adapters()
-        results = await asyncio.gather(*(a.schedules() for a in adapters), return_exceptions=True)
+        if not self.last_devices:
+            await self.devices()
+        adapters = [*self.active_adapters(), *(a for a in self.schedule_sources if a.active)]
+        results = await asyncio.gather(*(asyncio.wait_for(a.schedules(), 20) for a in adapters), return_exceptions=True)
         schedules: list[Schedule] = []
         errors: list[str] = []
         for adapter, result in zip(adapters, results):
             if isinstance(result, BaseException):
-                errors.append(f"{adapter.brand}: {getattr(result, 'message', result)}")
+                errors.append(f"{adapter.label or adapter.brand} schedules: {getattr(result, 'message', None) or str(result) or 'no answer in time'}")
             else:
                 schedules.extend(result)
         return schedules, errors
@@ -712,6 +717,8 @@ class Hub:
                 raise HubError(404, f"Unknown device {device_id}")
             if device.kind == "lock":
                 raise HubError(400, "Locks can't be scheduled.")
+            if spec.action.position is not None and device.kind != "blind":
+                raise HubError(400, f"{device.name} isn't a blind, so it has no position.")
             native = "schedule" in device.capabilities and self.adapter_for(device_id).native_schedule(spec)
             by_adapter.setdefault(self.adapter_for(device_id) if native else self.scheduler, []).append(device_id)
         created: list[Schedule] = []
@@ -724,10 +731,28 @@ class Hub:
         schedules, errors = await (self.schedule_cache.refresh() if fresh else self.schedule_cache.get())
         schedules = list(schedules)
         names = self.device_names()
+        from datetime import datetime
+        now = datetime.now()
         for s in schedules:
-            s.device_names = [names.get(d, d) for d in s.device_ids]
-        schedules.sort(key=lambda s: (s.trigger.time if s.trigger and s.trigger.time else "99", s.name))
+            if s.device_ids:
+                s.device_names = [names.get(d, d) for d in s.device_ids]
+            s.at, s.next_run = self._when(s, now)
+        schedules.sort(key=lambda s: (s.at or "99", s.name))
         return schedules, errors
+
+    def _when(self, s: Schedule, now: "datetime") -> tuple[str | None, str | None]:
+        """Its clock time today, and when it runs next."""
+        from datetime import timedelta
+        if s.trigger is None:
+            return None, None
+        t, place = s.trigger, self.secrets.get("location")
+        clock = lambda day: t.time if t.type == "time" else local_clock(t.type, t.offset_min, day, place)  # noqa: E731
+        for i in range(8 if s.enabled else 0):
+            day = now.date() + timedelta(days=i)
+            at = clock(day)
+            if at and DAYS[day.weekday()] in s.days and f"{day}T{at}" > now.isoformat()[:16]:
+                return clock(now.date()), f"{day}T{at}"
+        return clock(now.date()), None
 
     def device_names(self) -> dict[str, str]:
         names: dict[str, str] = {}
@@ -1201,7 +1226,12 @@ async def activate_scene(request: Request, scene_id: str, dynamic: bool = Body(F
 @app.get("/api/schedules")
 async def list_schedules(request: Request, fresh: bool = False):
     schedules, errors = await hub_of(request).named_schedules(fresh)
-    return {"schedules": schedules, "errors": errors}
+    from datetime import date
+    hub = hub_of(request)
+    brands = {d.brand for d in hub.last_devices.values()}
+    kasa = next((a.missing for a in hub.schedule_sources if a.brand == "kasa_rules"), 0)
+    return {"schedules": schedules, "errors": errors, "own_app_only": [label for b, label in OWN_APP_ONLY.items() if b in brands],
+            "kasa_missing": kasa, "sun": {k: local_clock(k, 0, date.today(), hub.secrets.get("location")) for k in ("sunrise", "sunset")}}
 
 
 @app.post("/api/schedules")
@@ -1224,6 +1254,18 @@ async def device_favorites(request: Request, device_id: str):
 @app.patch("/api/schedules/{schedule_id}")
 async def toggle_schedule(request: Request, schedule_id: str, body: EnabledIn):
     await hub_of(request).adapter_for(schedule_id).set_schedule_enabled(schedule_id, body.enabled)
+    return {"ok": True}
+
+
+@app.put("/api/schedules/{schedule_id}")
+async def update_schedule(request: Request, schedule_id: str, spec: ScheduleEdit):
+    """Change a schedule where it lives. Fields that place can't change are ignored (see each schedule's "edit")."""
+    hub = hub_of(request)
+    for device_id in spec.device_ids:
+        d = hub.last_devices.get(device_id)
+        if d is not None and (d.kind == "lock" or spec.action.position is not None and d.kind != "blind"):
+            raise HubError(400, "Locks can't be scheduled." if d.kind == "lock" else f"{d.name} isn't a blind, so it has no position.")
+    await hub.adapter_for(schedule_id).update_schedule(schedule_id, spec)
     return {"ok": True}
 
 
