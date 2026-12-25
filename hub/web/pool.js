@@ -30,17 +30,31 @@ async function renderPool(fetch = true) {
   const days = p.energy;
   const sum = (k) => days.reduce((a, d) => a + (d[k] || 0), 0);
   const asOf = live?.as_of ? new Date(live.as_of).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : null;
+  const acts = [];
+  const pl = p.plan;
+  if (!p.gallons) acts.push({ level: "neutral", do: "Enter the pool's size to get a schedule", title: "The hub works out the flow and hours from your pump's own readings.",
+    button: `<input type="number" id="pool-gal" min="1000" max="200000" step="500" placeholder="Gallons, e.g. 18000"><button class="pill" id="pool-gal-save">Save</button>` });
+  if (pl) acts.push({ level: "warning", do: `Run ${fmtNum(pl.gpm)} GPM from ${clock(pl.start_min)} to ${clock(pl.end_min)}, other programs off`, usd: pl.saves,
+    title: `One pass of your ${Number(p.gallons).toLocaleString()} gallons a day, ${fmtPower(pl.watts)} at that flow${pl.per_month != null ? `, about ${money(pl.per_month)} a month` : ""}.`,
+    why_html: poolPlanHtml(p, true),
+    button: `<button class="pill primary" id="pool-plan-apply">Set on the pump</button>${p.undo ? `<button class="pill" id="pool-plan-undo">Undo</button>` : ""}` });
+  else if (p.undo) acts.push({ level: "neutral", do: "Keep the new schedule, or undo it", button: `<button class="pill" id="pool-plan-undo">Undo the last change</button>` });
+  for (const x of h.actions) acts.push({ level: h.level === "serious" ? "serious" : "warning", do: x.label, title: "From the pump's power at the same flow, against its clean level." });
+  for (const f of p.findings) if (f.do && !(pl && f.program)) acts.push(f);
+  const actions = sortActions(acts);
+  const evidence = p.findings.filter((f) => !f.do || (pl && f.program));
   view.innerHTML = `${insightControls()}
-    ${live?.stale ? `<p class="note">Last reading from the pump was at ${esc(asOf)}; Pentair's cloud hasn't had a newer one.</p>` : ""}
-    <div class="tiles">
-      <div class="tile"><span class="tile-label">Flow</span><span class="tile-value">${live?.running ? fmtNum(live.gpm) : "Off"}</span><span class="tile-sub">${live?.running ? `GPM, target ${fmtNum(live.target)}` : "pump not running"}</span></div>
-      <div class="tile"><span class="tile-label">Power</span><span class="tile-value">${live?.running ? fmtPower(live.watts) : "Off"}</span><span class="tile-sub">${freeNow ? "free hours" : "<b>paid hours</b>"}</span></div>
-      <div class="tile"><span class="tile-label">Motor</span><span class="tile-value">${live?.running ? `${fmtNum(live.speed_pct)}%` : "–"}</span><span class="tile-sub">${live?.pressure_psi != null && live?.running ? `${fmtNum(live.pressure_psi, 1)} psi (pump's estimate)` : "speed"}</span></div>
-      <div class="tile"><span class="tile-label">Power vs. clean</span><span class="tile-value">${h.ratio == null ? "–" : `${h.ratio >= 1 ? "+" : ""}${Math.round((h.ratio - 1) * 100)}%`}</span><span class="tile-sub">same flow, last 24 h</span></div>
-    </div>
-
-${poolPlanHtml(p)}
-    <div class="section-title"><span>Filter and skimmer</span><span class="muted small">${p.samples.toLocaleString()} readings${p.first_sample ? ` since ${esc(new Date(p.first_sample).toLocaleDateString([], { month: "short", day: "numeric" }))}` : ""}</span></div>
+    ${briefHtml({
+      level: worstLevel([lvl === "neutral" ? "good" : lvl, ...actions.map((x) => x.level)]),
+      headline: p.cost ? `Pool pump: about $${Math.round(p.cost.per_month)} a month` : `Pool pump: ${title.toLowerCase()}`,
+      sub: `${title}. ${live?.stale ? `Last reading ${asOf}.` : live?.running ? `Running now at ${fmtNum(live.gpm)} GPM, ${fmtPower(live.watts)}${freeNow ? "" : " in paid hours"}.` : "Not running now."}`,
+      numbers: [["Per month", p.cost ? `$${Math.round(p.cost.per_month)}` : "–", p.kwh ? `${fmtNum((p.kwh.paid + p.kwh.free) / Math.max(p.kwh.days, 1), 1)} kWh a day` : ""],
+        ["In paid hours", p.kwh ? `${fmtNum(p.kwh.paid / Math.max(p.kwh.days, 1), 1)} kWh` : "–", "a day"],
+        ["Flow now", live?.running ? `${fmtNum(live.gpm)} GPM` : "Off", live?.running ? `${fmtPower(live.watts)}, ${fmtNum(live.speed_pct)}%` : ""],
+        ["Power vs. clean", h.ratio == null ? "–" : `${h.ratio >= 1 ? "+" : ""}${Math.round((h.ratio - 1) * 100)}%`, "same flow"]],
+      actions })}
+    ${evidenceHtml(evidence, [
+      ["Filter and skimmer", `<p class="note">${p.samples.toLocaleString()} readings${p.first_sample ? ` since ${esc(new Date(p.first_sample).toLocaleDateString([], { month: "short", day: "numeric" }))}` : ""}.</p>
     <div class="card">
       <div class="row rec"><span class="status status-${lvl}" aria-hidden="true">${STATUS_ICON[lvl] || "…"}</span>
         <div class="main"><span class="name">${esc(title)}</span><span class="sub wrap">${esc(sub)}</span></div></div>
@@ -50,7 +64,26 @@ ${poolPlanHtml(p)}
       ${Object.keys(h.baseline).length ? `<div class="row"><span class="sub wrap">Clean baseline (${esc(h.baseline_from)}): ${Object.entries(h.baseline).map(([g, w]) => `${g} GPM → ${w} W`).join(", ")}</span></div>` : ""}
     </div>
 
-    <div class="section-title"><span>Log what you did</span></div>
+`, true],
+      ["Pump programs", `<p class="note">Free ${clock(p.window.start * 60)}–${clock(p.window.end * 60)}.</p>
+    ${p.gallons ? `<div class="row key-row"><span class="sub">Pool size</span><input type="number" id="pool-gal" min="1000" max="200000" step="500" value="${p.gallons}"><button class="pill small" id="pool-gal-save">Update</button></div>` : ""}
+    <div class="table-wrap"><table class="viz-table"><thead><tr><th>Program</th><th>When</th><th>Flow</th><th>On</th><th>In paid hours</th></tr></thead>
+      <tbody>${p.programs.map((g) => `<tr><td>${esc(g.name)}</td><td>${g.type === "schedule" ? `${clock(g.start_min)}–${clock(g.end_min)}` : esc(g.type)}</td>
+        <td>${fmtNum(g.target)} ${g.target_kind === "gpm" ? "GPM" : "%"}</td><td>${g.enabled ? "Yes" : "No"}</td>
+        <td>${g.paid_minutes == null ? "–" : g.paid_minutes ? `<b>${fmtDuration(g.paid_minutes)}</b>` : "none"}</td></tr>`).join("")}</tbody></table></div>
+    <p class="note">Programs are read from the pump. Set the suggested schedule above, or change them in the Pentair Home app.</p>
+
+`],
+      ["Pump electricity by day", `
+    ${days.length ? `<div class="table-wrap"><table class="viz-table"><thead><tr><th>Day</th><th>Free kWh</th><th>Paid kWh</th><th>Ran</th><th>Gallons</th></tr></thead>
+      <tbody>${days.slice().reverse().map((d) => `<tr><td>${esc(shortDay(d.day))}</td><td>${fmtNum(d.free_kwh, 2)}</td><td>${d.paid_kwh ? `<b>${fmtNum(d.paid_kwh, 2)}</b>` : "0"}</td>
+        <td>${fmtDuration((d.free_h + d.paid_h) * 60)}</td><td>${compact(d.gallons)}</td></tr>`).join("")}
+        <tr><td><b>Total</b></td><td>${fmtNum(sum("free_kwh"), 1)}</td><td>${fmtNum(sum("paid_kwh"), 1)}</td><td>${fmtDuration((sum("free_h") + sum("paid_h")) * 60)}</td><td>${compact(sum("gallons"))}</td></tr></tbody></table></div>`
+      : `<p class="note">Recorded from now on, every 2 minutes.</p>`}
+
+    ${p.efficiency.length ? `<div class="table-wrap"><table class="viz-table"><thead><tr><th>Flow</th><th>Power</th><th>Gallons per kWh</th></tr></thead>
+      <tbody>${p.efficiency.map((e) => `<tr><td>${fmtNum(e.gpm)} GPM</td><td>${e.watts} W</td><td>${e.gal_per_kwh.toLocaleString()}</td></tr>`).join("")}</tbody></table></div>` : ""}`],
+      ["Log maintenance", `
     <div class="card pad"><div class="inline wrap-btns">${p.actions.map((a) => `<button class="pill" data-pool-log="${a.action}">${POOL_STEP[a.action]}. ${esc(a.label)}</button>`).join("")}</div>
       <p class="note">Tap right after you do it. The hub compares the pump's power at the same flow in the day before and after, so you can see what actually helped.</p></div>
     ${p.maintenance.length ? `<div class="card">${p.maintenance.slice().reverse().map((m) => `
@@ -59,23 +92,8 @@ ${poolPlanHtml(p)}
         <span class="sub-value">${m.effect ? `${m.effect.change_pct > 0 ? "+" : ""}${fmtNum(m.effect.change_pct, 1)}% power` : `<span class="muted">measuring…</span>`}</span>
         <button class="pill small" data-pool-del="${m.id}" aria-label="Remove this entry">✕</button></div>`).join("")}</div>` : ""}
 
-    ${p.findings.length ? `<div class="section-title"><span>Running cost</span></div>${recsHtml(p.findings)}` : ""}
-
-    <div class="section-title"><span>Pump programs</span><span class="muted small">free ${clock(p.window.start * 60)}–${clock(p.window.end * 60)}</span></div>
-    <div class="table-wrap"><table class="viz-table"><thead><tr><th>Program</th><th>When</th><th>Flow</th><th>On</th><th>In paid hours</th></tr></thead>
-      <tbody>${p.programs.map((g) => `<tr><td>${esc(g.name)}</td><td>${g.type === "schedule" ? `${clock(g.start_min)}–${clock(g.end_min)}` : esc(g.type)}</td>
-        <td>${fmtNum(g.target)} ${g.target_kind === "gpm" ? "GPM" : "%"}</td><td>${g.enabled ? "Yes" : "No"}</td>
-        <td>${g.paid_minutes == null ? "–" : g.paid_minutes ? `<b>${fmtDuration(g.paid_minutes)}</b>` : "none"}</td></tr>`).join("")}</tbody></table></div>
-    <p class="note">Programs are read from the pump. Set the suggested schedule above, or change them in the Pentair Home app.</p>
-
-    <div class="section-title"><span>Pump electricity</span>${p.cost ? `<span class="muted small">about ${money(p.cost.per_month)} a month</span>` : ""}</div>
-    ${days.length ? `<div class="table-wrap"><table class="viz-table"><thead><tr><th>Day</th><th>Free kWh</th><th>Paid kWh</th><th>Ran</th><th>Gallons</th></tr></thead>
-      <tbody>${days.slice().reverse().map((d) => `<tr><td>${esc(shortDay(d.day))}</td><td>${fmtNum(d.free_kwh, 2)}</td><td>${d.paid_kwh ? `<b>${fmtNum(d.paid_kwh, 2)}</b>` : "0"}</td>
-        <td>${fmtDuration((d.free_h + d.paid_h) * 60)}</td><td>${compact(d.gallons)}</td></tr>`).join("")}
-        <tr><td><b>Total</b></td><td>${fmtNum(sum("free_kwh"), 1)}</td><td>${fmtNum(sum("paid_kwh"), 1)}</td><td>${fmtDuration((sum("free_h") + sum("paid_h")) * 60)}</td><td>${compact(sum("gallons"))}</td></tr></tbody></table></div>`
-      : `<p class="note">Recorded from now on, every 2 minutes.</p>`}
-    ${p.efficiency.length ? `<div class="table-wrap"><table class="viz-table"><thead><tr><th>Flow</th><th>Power</th><th>Gallons per kWh</th></tr></thead>
-      <tbody>${p.efficiency.map((e) => `<tr><td>${fmtNum(e.gpm)} GPM</td><td>${e.watts} W</td><td>${e.gal_per_kwh.toLocaleString()}</td></tr>`).join("")}</tbody></table></div>` : ""}`;
+`],
+    ])}`;
   bindInsightControls();
   $("#pool-gal-save")?.addEventListener("click", async (e) => {
     const g = Number($("#pool-gal").value);
@@ -189,7 +207,7 @@ function planBody(tou, bills) {
 }
 
 // The suggested schedule: one turnover inside the free hours, worked out from the pump's own readings.
-function poolPlanHtml(p) {
+function poolPlanHtml(p, inner = false) {
   const pl = p.plan;
   const size = `<div class="row key-row"><input type="number" id="pool-gal" min="1000" max="200000" step="500" placeholder="Pool size in gallons" value="${p.gallons ?? ""}">
     <button class="pill" id="pool-gal-save">${p.gallons ? "Update" : "Save"}</button></div>`;
@@ -199,6 +217,14 @@ function poolPlanHtml(p) {
   if (!pl) return `<div class="section-title"><span>Suggested schedule</span></div>
     <div class="card pad"><p class="note">Nothing to change: the pump stays inside the free hours and doesn't move much more than the pool's ${Number(p.gallons).toLocaleString()} gallons a day.</p>${undo ? `<div class="inline">${undo}</div>` : ""}</div>`;
   const keep = pl.changes[0], off = pl.changes.slice(1);
+  if (inner) return `<p class="note">Filters ${Number(pl.gallons_day).toLocaleString()} gallons a day. Your pump ${pl.measured ? "drew" : "should draw about"} ${fmtPower(pl.watts)} at ${fmtNum(pl.gpm)} GPM:
+      ${fmtNum(pl.kwh_day, 1)} kWh a day. Today it moves ${Number(pl.now_gallons_day).toLocaleString()} gallons a day${pl.now_paid_minutes ? ` and runs ${fmtDuration(pl.now_paid_minutes)} in paid hours` : ""}.</p>
+    <div class="plan-changes">
+      <div class="row"><span class="main"><span class="name small">${esc(keep.name)}</span>
+        <span class="sub">${clock(keep.was.start_min)}–${clock(keep.was.end_min)} at ${fmtNum(keep.was.target)} GPM → <b>${clock(keep.start_min)}–${clock(keep.end_min)} at ${fmtNum(keep.target)} GPM</b></span></span></div>
+      ${off.map((c) => `<div class="row"><span class="main"><span class="name small">${esc(c.name)}</span><span class="sub">turn off</span></span></div>`).join("")}
+    </div>
+    <p class="note">A salt chlorinator only makes chlorine while water flows: watch the chlorine for a few days. Undo puts the old programs back.</p>`;
   return `<div class="section-title"><span>Suggested schedule</span>${pl.saves != null ? `<span class="small">saves about ${money(pl.saves)} a month</span>` : ""}</div>
     <div class="card pad plan-card">
       <div class="plan-big"><b>${fmtNum(pl.gpm)} GPM</b> · ${clock(pl.start_min)}–${clock(pl.end_min)}</div>

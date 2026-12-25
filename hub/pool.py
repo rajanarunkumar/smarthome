@@ -453,6 +453,7 @@ def build_pool(store: PoolStore, programs: list[dict], live: dict | None, tariff
     for p in sched:
         if p["enabled"] and p["paid_minutes"]:
             findings.append({"level": "warning", "title": f"“{p['name']}” runs {dur(p['paid_minutes'])} a day in paid hours",
+                             "do": f"Move “{p['name']}” into {_clock(window[0] * 60)}–{_clock(window[1] * 60)}", "program": True,
                              "text": f"{_clock(p['start_min'])}–{_clock(p['end_min'])} at {p['target']:.0f} "
                                      f"{'GPM' if p['target_kind'] == 'gpm' else '%'}. Moving it inside "
                                      f"{_clock(window[0] * 60)}–{_clock(window[1] * 60)} makes its energy free (delivery is still charged)."})
@@ -462,6 +463,7 @@ def build_pool(store: PoolStore, programs: list[dict], live: dict | None, tariff
                 "age_min": age, "stale": age is not None and age > STALE_MIN}
     if live and live["stale"]:
         findings.append({"level": "warning", "title": f"No new reading from the pump for {dur(age)}",
+                         "do": "Open the Pentair Home app once so the pump reports again",
                          "text": "Pentair's cloud still shows the last report. Check the pump's Wi-Fi, or open the Pentair Home app once, "
                                  "which usually makes it report again. Health and cost only use fresh readings."})
     if live and live.get("running") and not live["stale"] and not in_free(now, window):
@@ -483,6 +485,7 @@ def build_pool(store: PoolStore, programs: list[dict], live: dict | None, tariff
                 start = b
         kwh_day = sum(d["no_flow_kwh"] for d in energy) / max(len(energy), 1)
         findings.append({"level": "serious", "title": f"Full speed with no flow, {' and '.join(spans)}, on {nf['days']} of {nf['of_days']} days",
+                         "do": f"Find what runs at {' and '.join(spans)}", "usd": round(kwh_day * 30 * paid_rate / 100) if priced else None,
                          "text": f"The pump goes to 100% speed and reports 0 GPM at the same times every day, about {kwh_day:.1f} kWh a day"
                                  + (f" (≈${kwh_day * 30 * paid_rate / 100:.0f} a month)" if priced else "")
                                  + ". Something closes the water's path then (a valve actuator turning, a cleaner, waterfall or spa program, "
@@ -496,6 +499,8 @@ def build_pool(store: PoolStore, programs: list[dict], live: dict | None, tariff
         if extra_kwh >= 0.05:
             findings.append({"level": "warning" if health["ratio"] >= WATCH else "good",
                              "title": f"Restriction costs about {extra_kwh * 30:.0f} kWh a month",
+                             **({"do": "Clean the filter", "usd": round(extra_kwh * 30 * (paid_rate if total_paid > total_free else free_rate) / 100) if priced else None}
+                                if health["ratio"] >= WATCH else {}),
                              "text": f"The pump is drawing {(health['ratio'] - 1):.0%} more than with a clean filter."
                                      + (f" About ${extra_kwh * 30 * (paid_rate if total_paid > total_free else free_rate) / 100:.2f} a month." if priced else "")})
     cost = None

@@ -27,6 +27,9 @@ When opening a pull request to `main`, add a new section at the top. The version
   rest folded under System details.
 - New buttons throughout: filled and tinted, with a pressed state and a spinner while working. Confirmations and
   questions are in-app dialogs instead of the browser's pop-ups.
+- **Electricity, Pool and HVAC insights read summary → what to do → evidence.** One card with the verdict and
+  the four numbers that matter; then numbered actions, only those the readings point to, biggest saving first,
+  each with its "Why" folded; then the evidence: the other findings in one line each, charts and tables folded.
 - **Pool: a suggested schedule you can set in one tap.** Enter the pool's gallons once. The hub works out the flow
   that filters it all once inside the free hours, prices it from what your pump actually drew at that flow, and
   shows the saving against what it runs now. "Set on the pump" changes the pump's own programs (the one kept is

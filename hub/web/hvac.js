@@ -41,15 +41,35 @@ async function renderHvac(fetch = true) {
     $("#hvac-settings")?.addEventListener("click", () => switchTab("settings"));
     return;
   }
+  const levels = p.systems.map((x) => (HVAC_LEVEL[x.health.level] || HVAC_LEVEL.learning)[0]);
+  const acts = [...p.recommendations.filter((r) => r.do)];
+  for (const x of p.systems) {
+    const lv = (HVAC_LEVEL[x.health.level] || HVAC_LEVEL.learning)[0];
+    for (const a of x.health.actions) acts.push({ level: lv === "neutral" ? "warning" : lv, do: `${p.systems.length > 1 ? `${x.name}: ` : ""}${a.label}`,
+      title: "Run time for the weather is above this system's clean level." });
+  }
+  const actions = sortActions(acts);
+  const priced = p.systems.filter((x) => x.cost);
+  const month = priced.reduce((t, x) => t + x.cost.paid_month + x.cost.free_month, 0);
+  const paidMonth = priced.reduce((t, x) => t + x.cost.paid_month, 0);
+  const running = p.systems.filter((x) => ["COOLING", "HEATING"].includes(x.live?.hvac));
   view.innerHTML = `${insightControls()}
-    ${p.recommendations.length ? `<div class="section-title"><span>Cost</span><span class="muted small">${p.prices ? `${fmtNum(p.prices.paid, 1)}¢ paid · ${fmtNum(p.prices.free, 1)}¢ free per kWh` : `free ${clock(p.window.start * 60)}–${clock(p.window.end * 60)}`}</span></div>${recsHtml(p.recommendations)}` : ""}
-    ${p.systems.map(systemHtml).join("")}
-    <div class="section-title"><span>Log what you did</span></div>
-    <div class="card pad">
-      ${p.systems.length > 1 ? `<div class="row"><select id="hvac-dev" aria-label="Which system"><option value="">All systems</option>${p.systems.map((s) => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join("")}</select></div>` : ""}
-      <div class="inline wrap-btns">${p.actions.map((a) => `<button class="pill" data-hvac-log="${a.action}">${esc(a.label)}</button>`).join("")}</div>
-      <p class="note">Tap right after you do it. The hub compares run time per degree-day in the 5 days before and after, so you can see what helped.</p></div>
-    ${anyConnected && !(p.connected.nest && p.connected.lennox) ? `<details class="card pad"><summary>Connect the other thermostat</summary>${hvacSetupHtml(p.connected)}</details>` : ""}`;
+    ${briefHtml({
+      level: worstLevel([...levels.map((l) => l === "neutral" ? "good" : l), ...actions.map((x) => x.level)]),
+      headline: priced.length ? `Heating and cooling: about $${Math.round(month)} a month` : `Heating and cooling: ${p.systems.length} system${p.systems.length > 1 ? "s" : ""}`,
+      sub: p.systems.map((x) => `${x.name}: ${(HVAC_LEVEL[x.health.level] || HVAC_LEVEL.learning)[1].toLowerCase()}`).join(" · "),
+      numbers: [["Per month", priced.length ? `$${Math.round(month)}` : "–", priced.length ? "from the meter" : "learning"],
+        ["In paid hours", priced.length ? `$${Math.round(paidMonth)}` : "–", `${clock(p.window.end * 60)}–${clock(p.window.start * 60)}`],
+        ["Running now", running.length ? running.map((x) => x.live.hvac === "COOLING" ? "Cooling" : "Heating").join(", ") : "Idle", running.map((x) => esc(x.name)).join(", ")],
+        ["Runs this week", String(p.systems.reduce((t, x) => t + (x.runs_week || 0), 0)), ""]],
+      actions })}
+    ${evidenceHtml(p.recommendations.filter((r) => !r.do), [
+      ...p.systems.map((x, i) => [x.name, systemHtml(x), i === 0]),
+      ["Log maintenance", `${p.systems.length > 1 ? `<div class="row"><select id="hvac-dev" aria-label="Which system"><option value="">All systems</option>${p.systems.map((x) => `<option value="${esc(x.id)}">${esc(x.name)}</option>`).join("")}</select></div>` : ""}
+        <div class="inline wrap-btns">${p.actions.map((a) => `<button class="pill" data-hvac-log="${a.action}">${esc(a.label)}</button>`).join("")}</div>
+        <p class="note">Tap right after you do it. The hub compares run time per degree-day in the 5 days before and after, so you can see what helped.</p>`],
+      anyConnected && !(p.connected.nest && p.connected.lennox) ? ["Connect the other thermostat", hvacSetupHtml(p.connected)] : null,
+    ])}`;
   bindInsightControls();
   $("#hvac-settings")?.addEventListener("click", () => switchTab("settings"));
   view.querySelectorAll("[data-hvac-log]").forEach((b) => b.addEventListener("click", async () => {
@@ -73,7 +93,7 @@ function systemHtml(s) {
   const dd = h.mode === "cool" ? "per_cdd" : "per_hdd";
   const c = s.cost, priced = !!c, n = Math.max(s.days.length, 1);
   return `
-    <div class="section-title"><span>${esc(s.name)}</span><span class="muted small">${priced ? `about ${money(c.per_day)} a day` : "learning its cost from the meter"}</span></div>
+    <p class="note">${priced ? `About ${money(c.per_day)} a day.` : "Learning its cost from the meter."}</p>
     <div class="tiles">
       <div class="tile"><span class="tile-label">Now</span><span class="tile-value">${now}</span><span class="tile-sub">${l.current != null ? `${l.current} °F inside` : ""}${l.humidity != null ? ` · ${l.humidity}%` : ""}</span></div>
       <div class="tile"><span class="tile-label">Set to</span><span class="tile-value">${set ?? "–"}${typeof set === "number" ? "°" : ""}</span><span class="tile-sub">${esc((l.mode || "").toLowerCase())}</span></div>

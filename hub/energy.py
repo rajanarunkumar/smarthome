@@ -503,7 +503,12 @@ def build_energy(store: EnergyStore, tmean: dict[str, float], days: int = 28, to
                          f"{always - fixed_w:,.0f} W is network gear, standby electronics, a water heater keeping warm, and the like.")
         else:
             text += " Fridges, freezers, network gear and standby electronics make it up; list the fridges and freezers below to split it."
-        recs.append({"level": "warning" if always > 400 else "good", "title": f"Always-on load: about {always:,} W", "text": text})
+        rec = {"level": "warning" if always > 400 else "good", "title": f"Always-on load: about {always:,} W", "text": text}
+        if always > 400:
+            rec["do"] = "Find what stays on around the clock" if not fixed else "Check the always-on load"
+        if fixed and fixed_w > always * 1.1:
+            rec["do"] = "Use the EnergyGuide figures for your fridges and freezers"
+        recs.append(rec)
     top = [x for x in devices if x["kwh"]][:3]
     if top and total:
         recs.append({"level": "good", "title": "Biggest tracked users",

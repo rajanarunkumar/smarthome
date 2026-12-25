@@ -393,16 +393,7 @@ async function renderEnergy(fetch = true) {
   const s = en.summary;
   view.innerHTML = `${insightControls()}
     ${!en.has_energy ? `<p class="empty">No electricity data yet. Connect Smart Meter Texas in Settings, then tap <b>Fetch last 4 weeks</b>. Smart Meter Texas posts each day's 15-minute data the next day.</p>` : `
-    <div class="tiles">
-      <div class="tile"><span class="tile-label">Electricity</span><span class="tile-value">${compact(s.total_kwh)}</span><span class="tile-sub">kWh, ${en.series.length} days</span></div>
-      <div class="tile"><span class="tile-label">Heating and cooling</span><span class="tile-value">${s.hvac_kwh == null || !s.total_kwh ? "–" : `${Math.round((s.hvac_kwh / s.total_kwh) * 100)}%`}</span><span class="tile-sub">${s.hvac_kwh == null ? "estimating from weather" : `${compact(s.hvac_kwh)} kWh, estimated`}</span></div>
-      <div class="tile"><span class="tile-label">Always on</span><span class="tile-value">${en.baseline ? fmtPower(en.baseline.watts) : fmtPower(en.standby_w)}</span><span class="tile-sub">${en.baseline ? "weekday 12–4 PM" : "overnight minimum"}</span></div>
-      <div class="tile"><span class="tile-label">Highest 15 minutes</span><span class="tile-value">${s.peak_kw == null ? "–" : fmtPower(s.peak_kw * 1000)}</span><span class="tile-sub">average over 15 minutes</span></div>
-    </div>
-    ${en.recommendations.length ? `<div class="section-title"><span>Suggestions</span></div>
-    <div class="card">${en.recommendations.map((r) => `
-      <div class="row rec"><span class="status status-${r.level}" aria-hidden="true">${STATUS_ICON[r.level]}</span>
-        <div class="main"><span class="name">${esc(r.title)}</span><span class="sub wrap">${esc(r.text)}</span></div></div>`).join("")}</div>` : ""}
+    ${energyBrief(en)}
     <div id="en-body"></div>`}`;
   bindInsightControls();
   const body = $("#en-body");
@@ -410,10 +401,10 @@ async function renderEnergy(fetch = true) {
     if (en.has_energy === false) planHtml().then((html) => { if (state.tab === "insights" && insightView === "energy") view.insertAdjacentHTML("beforeend", html); }).catch(() => {});
     return;
   }
-  planHtml().then((html) => { if (body.isConnected) body.insertAdjacentHTML("afterbegin", html); }).catch((err) => toast(err.message));
+  planHtml().then((html) => { if (body.isConnected) body.insertAdjacentHTML("beforeend", `<details class="ev"><summary>Bills, plan and free hours</summary><div class="ev-body">${html}</div></details>`); }).catch((err) => toast(err.message));
   const temp = (d) => { const r = en.series.find((x) => x.day === d); return r && r.tmean_f != null ? ` · ${Math.round(r.tmean_f)}°F` : ""; };
   if (insightTable) {
-    body.innerHTML = `<div class="table-wrap"><table class="viz-table"><thead><tr><th>Day</th><th>Total (kWh)</th><th>Tracked devices</th><th>Fridges and freezers</th><th>Heating and cooling (est.)</th><th>Everything else</th><th>Mean temp (°F)</th></tr></thead>
+    body.innerHTML = `<div class="section-title"><span>Daily electricity</span></div><div class="table-wrap"><table class="viz-table"><thead><tr><th>Day</th><th>Total (kWh)</th><th>Tracked devices</th><th>Fridges and freezers</th><th>Heating and cooling (est.)</th><th>Everything else</th><th>Mean temp (°F)</th></tr></thead>
       <tbody>${en.series.map((r) => `<tr><td>${esc(shortDay(r.day))}</td><td>${fmtNum(r.total_kwh, 1)}</td><td>${fmtNum(r.devices_kwh, 1)}</td><td>${fmtNum(r.appliances_kwh, 1)}</td><td>${fmtNum(r.hvac_kwh, 1)}</td><td>${fmtNum(r.other_kwh, 1)}</td><td>${fmtNum(r.tmean_f)}</td></tr>`).join("")}</tbody></table></div>`;
   } else {
     body.innerHTML = `<div class="section-title"><span>Daily electricity</span></div>
@@ -426,7 +417,7 @@ async function renderEnergy(fetch = true) {
                { name: "Everything else", color: C.other, values: en.series.map((r) => r.other_kwh) }] });
   }
   body.insertAdjacentHTML("beforeend", `
-    <div class="section-title"><span>Always-on appliances</span></div>
+    <details class="ev"><summary>Always-on appliances</summary><div class="ev-body">
     <div class="card" id="fixed-loads">${en.fixed_loads.map((f) => `
       <div class="row"><div class="main"><span class="name small">${esc(f.name)}</span>
         <span class="sub wrap">${esc(f.type_label)} · ${fmtEnergy(f.kwh_year_used)} a year ${f.source === "typical" ? "(typical)" : "(label)"} · ${fmtPower(f.kwh_year_used * 1000 / 8760)} average</span></div>
@@ -436,15 +427,15 @@ async function renderEnergy(fetch = true) {
         <select id="fixed-type">${Object.entries(en.appliance_types).map(([k, t]) => `<option value="${k}">${esc(t.label)} (~${t.kwh_year} kWh/yr)</option>`).join("")}</select>
         <input type="number" id="fixed-kwh" placeholder="kWh/yr from label (optional)" min="10" max="5000">
         <button class="pill primary" id="fixed-add">Add</button></div>
-    </div>
-    <div class="section-title"><span>Biggest spikes</span></div>
+    </div></div></details>
+    <details class="ev"><summary>Biggest spikes</summary><div class="ev-body">
     ${en.spikes.length ? `<div class="card">${en.spikes.map((e) => `
       <div class="row"><div class="main"><span class="name small">${esc(fmtSlot(e.start, e.end))}</span>
         <span class="sub wrap">${e.running.length ? `Running: ${esc(e.running.join(", "))}` : "Nothing tracked was running: likely the AC or furnace, an oven or the water heater"}</span></div>
         <span class="sub-value">${fmtPower(e.peak_kw * 1000)} · ${fmtEnergy(e.kwh)}</span></div>`).join("")}</div>`
-      : `<p class="note">No spikes stand out yet.</p>`}
-${levitonInsight(en.leviton)}
-    <div class="section-title"><span>Devices</span></div>
+      : `<p class="note">No spikes stand out yet.</p>`}</div></details>
+    ${en.leviton ? `<details class="ev"><summary>Lights and switches (Leviton)</summary><div class="ev-body">${levitonInsight(en.leviton)}</div></details>` : ""}
+    <details class="ev"><summary>Devices</summary><div class="ev-body">
     ${en.devices.length ? `<div class="table-wrap"><table class="viz-table"><thead><tr><th>Device</th><th>Time on</th><th>Power</th><th>Energy</th><th></th></tr></thead>
       <tbody>${en.devices.map((d) => `<tr><td>${esc(d.name)}</td><td>${fmtDuration(d.hours * 60)}</td><td>${
         d.status === "entered" ? `${fmtPower(d.kw * 1000)} <span class="muted">entered</span>`
@@ -454,7 +445,25 @@ ${levitonInsight(en.leviton)}
         : d.status === "small" ? `<span class="muted">too small to measure</span>` : `<span class="muted">learning</span>`}</td><td>${fmtEnergy(d.kwh)}</td>
         <td><button class="pill small" data-watts="${esc(d.id)}" data-watts-name="${esc(d.name)}" data-watts-now="${d.watts ?? ""}">${d.watts ? "Edit W" : "Set W"}</button></td></tr>`).join("")}</tbody></table></div>
       <p class="note">Power is worked out by matching when each device ran against the meter's 15-minute readings. The hub records device activity from now on; electricity arrives a day late from Smart Meter Texas.</p>`
-      : `<p class="note">No device activity recorded yet. The hub notes every 2 minutes which devices are running (washer, dryer, pool pump, AC, plugs, TV) from now on.</p>`}`);
+      : `<p class="note">No device activity recorded yet. The hub notes every 2 minutes which devices are running (washer, dryer, pool pump, AC, plugs, TV) from now on.</p>`}</div></details>`);
+}
+
+function energyBrief(en) {
+  const s = en.summary, n = en.series.length, recs = en.recommendations || [];
+  const acts = sortActions(recs.filter((r) => r.do));
+  const always = en.baseline ? en.baseline.watts : en.standby_w;
+  const hvacPct = s.hvac_kwh != null && s.total_kwh ? Math.round((s.hvac_kwh / s.total_kwh) * 100) : null;
+  const lev = en.leviton?.total;
+  const sub = [hvacPct != null ? `Heating and cooling about ${hvacPct}%` : null, always ? `${fmtPower(always)} always on` : null,
+    lev?.month_kwh ? `Lights and switches ${fmtNum(lev.month_kwh, 0)} kWh in 30 days` : null].filter(Boolean).join(" · ");
+  return briefHtml({
+    level: worstLevel(acts.map((a) => a.level)),
+    headline: `${compact(s.total_kwh)} kWh in ${n} day${n === 1 ? "" : "s"}, about ${fmtNum(s.total_kwh / Math.max(n, 1), 0)} a day`,
+    sub,
+    numbers: [["Per day", `${fmtNum(s.total_kwh / Math.max(n, 1), 0)} kWh`], ["Heating and cooling", hvacPct == null ? "–" : `${hvacPct}%`, s.hvac_kwh == null ? "estimating" : "estimated"],
+      ["Always on", always ? fmtPower(always) : "–"], ["Peak 15 min", s.peak_kw == null ? "–" : fmtPower(s.peak_kw * 1000)]],
+    actions: acts,
+  }) + evidenceHtml(recs.filter((r) => !r.do), []);
 }
 
 // Always-on appliances (fridges, freezers, coolers): yearly kWh from the label or a typical figure.
@@ -549,4 +558,33 @@ function levitonInsight(lv) {
     ${sw.length ? `<div class="card">${sw.map((s) => `<div class="row power-row" style="--share:${Math.max(2, (s.month_kwh / top) * 100).toFixed(1)}%">
       <span class="main"><span class="name">${esc(s.name)}</span><span class="power-bar" aria-hidden="true"></span></span>
       <span class="sub-value">${s.month_kwh.toFixed(1)} kWh<br><span class="muted small">${s.week_kwh.toFixed(1)} this week</span></span></div>`).join("")}</div>` : ""}`;
+}
+
+// Every Insights view reads the same way: the executive summary, then what to do (only what the data points to),
+// then the evidence, folded.
+const LEVEL_RANK = { serious: 3, warning: 2, neutral: 1, good: 0 };
+function worstLevel(levels) { return levels.reduce((a, l) => (LEVEL_RANK[l] ?? 0) > (LEVEL_RANK[a] ?? 0) ? l : a, "good"); }
+function sortActions(acts) { return acts.slice().sort((a, b) => (LEVEL_RANK[b.level] ?? 0) - (LEVEL_RANK[a.level] ?? 0) || (b.usd || 0) - (a.usd || 0)); }
+
+function briefHtml({ level = "good", headline, sub, numbers = [], actions = [] }) {
+  return `<div class="brief brief-${level}">
+      <div class="brief-head"><span class="status status-${level}" aria-hidden="true">${STATUS_ICON[level] || "i"}</span>
+        <div class="main"><div class="brief-title">${esc(headline)}</div>${sub ? `<div class="sub wrap">${esc(sub)}</div>` : ""}</div></div>
+      ${numbers.length ? `<div class="brief-nums">${numbers.map(([l, v, s]) => `<div><span class="tile-label">${esc(l)}</span><b>${v}</b>${s ? `<span class="tile-sub">${s}</span>` : ""}</div>`).join("")}</div>` : ""}
+    </div>
+    <div class="section-title"><span>What to do</span>${actions.length ? `<span class="small">${actions.length}</span>` : ""}</div>
+    ${actions.length ? `<div class="card">${actions.map((a, i) => `<div class="row act">
+        <span class="act-n">${i + 1}</span>
+        <div class="main"><span class="name">${esc(a.do)}</span>${a.title ? `<span class="sub wrap">${esc(a.title)}</span>` : ""}
+          ${a.text || a.why_html ? `<details class="why"><summary>Why</summary>${a.why_html || `<p class="note">${esc(a.text)}</p>`}</details>` : ""}
+          ${a.button ? `<div class="act-btns">${a.button}</div>` : ""}</div>
+        ${a.usd ? `<span class="act-usd">saves ~$${Math.round(a.usd)}/mo</span>` : ""}</div>`).join("")}</div>`
+      : `<div class="card"><div class="row"><span class="sub">Nothing to do. The readings don't point to any change.</span></div></div>`}`;
+}
+
+function evidenceHtml(findings, parts) {
+  return `<div class="section-title"><span>Evidence</span></div>
+    ${findings.length ? `<div class="card">${findings.map((r) => `<details class="row ev-row"><summary><span class="status status-${r.level === "good" ? "neutral" : r.level}" aria-hidden="true">${STATUS_ICON[r.level === "good" ? "neutral" : r.level] || "i"}</span>
+      <span class="name">${esc(r.title)}</span></summary><p class="note">${esc(r.text)}</p></details>`).join("")}</div>` : ""}
+    ${parts.filter(Boolean).map(([title, html, open]) => html ? `<details class="ev" ${open ? "open" : ""}><summary>${esc(title)}</summary><div class="ev-body">${html}</div></details>` : "").join("")}`;
 }

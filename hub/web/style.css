@@ -738,3 +738,29 @@ details.advanced > summary { cursor: pointer; }
 .plan-big { font-size: 22px; margin-bottom: 4px; }
 .plan-big b { font-size: 28px; }
 .plan-changes { margin: 8px 0; border-top: 1px solid var(--line); }
+
+/* Insights: summary > what to do > evidence */
+.brief { background: var(--card); border-radius: 18px; padding: 16px; box-shadow: var(--shadow); margin-top: 6px; border-left: 5px solid var(--status-good); }
+.brief-warning { border-left-color: var(--status-warning); }
+.brief-serious { border-left-color: var(--danger); }
+.brief-neutral { border-left-color: var(--line); }
+.brief-head { display: flex; gap: 12px; align-items: flex-start; }
+.brief-title { font-size: 19px; font-weight: 700; line-height: 1.3; }
+.brief-nums { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 12px; margin-top: 14px; }
+.brief-nums > div { display: flex; flex-direction: column; gap: 2px; }
+.brief-nums b { font-size: 22px; font-variant-numeric: tabular-nums; }
+.row.act { align-items: flex-start; gap: 12px; }
+.act-n { flex: none; width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; font-weight: 800; font-size: 13px;
+  background: var(--accent); color: #fff; margin-top: 2px; }
+.act-usd { flex: none; font-weight: 700; color: var(--status-good); font-size: 13px; white-space: nowrap; margin-top: 3px; }
+.act-btns { margin-top: 8px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+details.why summary, details.ev-row summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+details.why p, details.ev-row p { margin: 6px 0 0; }
+details.ev-row { display: block; }
+details.ev-row summary { display: flex; gap: 10px; align-items: center; list-style: none; color: var(--ink); font-size: 15px; }
+details.ev-row summary::-webkit-details-marker { display: none; }
+details.ev { margin-top: 10px; background: var(--card); border-radius: 14px; box-shadow: var(--shadow); }
+details.ev > summary { cursor: pointer; padding: 12px 16px; font-weight: 650; }
+details.ev > .ev-body { padding: 0 12px 12px; }
+details.ev > .ev-body > .section-title:first-child { margin-top: 0; }
+.row.act .name { white-space: normal; overflow: visible; }
