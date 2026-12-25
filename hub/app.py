@@ -385,7 +385,7 @@ class Hub:
                     devices = [d for r in results if isinstance(r, list) for d in r]
                     brands = {b for b, r in zip(brands, results) if isinstance(r, list)}
                 scope = tuple(f"{p}:" for a in self.adapters if a.brand in brands for p in a.prefixes)
-                self.energy.observe(devices, datetime.now(), scope=scope)
+                self.energy.observe([d for d in devices if not d.members], datetime.now(), scope=scope)
                 self.hvac.record_devices(devices, datetime.now())
                 if "pentair" in brands:
                     for pump in self.pentair.readings():
@@ -1055,7 +1055,7 @@ async def group_off(request: Request, group: str):
         raise HubError(404, "Unknown group")
     hub = hub_of(request)
     devices, _ = await hub.devices()
-    targets = [d.id for d in devices if d.kind in OFF_GROUPS[group] and d.online and "onoff" in d.capabilities
+    targets = [d.id for d in devices if d.kind in OFF_GROUPS[group] and not d.members and d.online and "onoff" in d.capabilities
                and (d.playing if d.kind == "speaker" else d.on)]
     results = await asyncio.gather(*(hub.set_state(i, StateIn(on=False)) for i in targets), return_exceptions=True)
     failed = [i for i, r in zip(targets, results) if isinstance(r, BaseException)]
@@ -1092,7 +1092,8 @@ async def suggest_rooms(request: Request):
     from .rooms import suggest
     hub = hub_of(request)
     devices, _ = await hub.devices()
-    moves, unsure = suggest([{"id": d.id, "name": d.name, "kind": d.kind, "room_id": d.room_id} for d in devices],
+    moves, unsure = suggest([{"id": d.id, "name": d.name, "kind": d.kind, "room_id": d.room_id} for d in devices
+                             if not d.members and d.kind != "meter"],
                             hub.store.rooms())
     if not moves:
         return {"plan": None, "unsure": unsure}
@@ -1115,7 +1116,8 @@ async def set_room_state(request: Request, room_id: int, state: StateIn):
     hub = hub_of(request)
     # Locks and blinds are never part of "All on / All off" (turning the lights off shouldn't close the blinds),
     # and "All on" doesn't start the music.
-    skip = {d.id for d in hub.last_devices.values() if d.kind in ("blind", "lock") or (state.on and d.kind == "speaker")}
+    # A speaker group reaches into other rooms, so a room never switches one.
+    skip = {d.id for d in hub.last_devices.values() if d.members or d.kind in ("blind", "lock") or (state.on and d.kind == "speaker")}
     targets = [d for d, r in hub.store.room_map().items()
                if r == room_id and d not in skip]
     results = await asyncio.gather(

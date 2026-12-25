@@ -21,7 +21,16 @@ const GROUPS = {
     }, on: () => false, warn: (l) => l.some((d) => d.kind === "lock" && (!d.online || !d.on)) },
   media: { label: "Media", icon: "speaker", has: (d) => d.kind === "speaker" || d.kind === "tv", off: "All off", status: (l) => { const n = l.filter(isActive).length; return n ? `${n} on` : "Off"; }, on: (l) => l.some(isActive) },
 };
-const groupDevices = (key) => state.devices.filter(GROUPS[key].has);
+const groupDevices = (key) => state.devices.filter((d) => GROUPS[key].has(d) && !d.members?.length);
+const speakerGroups = () => state.devices.filter((d) => d.members?.length);
+const speakerGroupsHtml = () => speakerGroups().length ? `<section class="room"><div class="room-head"><h2>Speaker groups</h2></div><div class="tile-grid">${speakerGroups().map(deviceTile).join("")}</div></section>` : "";
+const roomless = () => state.devices.filter((d) => d.room_id == null && !isReadout(d) && !d.members?.length);
+function roomlessHtml() {
+  const l = roomless();
+  return l.length ? `<div class="card attention"><div class="row rec"><span class="status status-warning" aria-hidden="true">!</span>
+    <div class="main"><span class="name">${l.length} device${l.length > 1 ? "s have" : " has"} no room</span><span class="sub">${esc(l.slice(0, 3).map((d) => d.name).join(", "))}${l.length > 3 ? "…" : ""}</span></div>
+    <button class="pill small primary" data-rooms-suggest>See proposal</button></div></div>` : "";
+}
 
 function groupChipsHtml() {
   const chips = Object.entries(GROUPS).map(([key, g]) => {
@@ -45,6 +54,7 @@ function renderGroup() {
       ${g.off ? `<button class="pill" data-group-off="${state.group}" ${g.on(list) ? "" : "disabled"}>${g.off}</button>` : ""}
       ${open.length ? `<button class="pill primary" data-lock-all>Lock all</button>` : ""}
       ${state.group === "climate" ? `<button class="pill" data-go="insights:hvac">Heating and cooling insights</button>` : ""}</div>
+    ${state.group === "media" ? speakerGroupsHtml() : ""}
     ${rooms.map(([name, l]) => `<section class="room"><div class="room-head"><h2>${esc(name)}</h2></div><div class="tile-grid">${l.map(deviceTile).join("")}</div></section>`).join("")}${errorsHtml()}`);
 }
 
@@ -135,7 +145,7 @@ function searchItems() {
   for (const [key, g] of Object.entries(GROUPS)) {
     const list = groupDevices(key);
     if (!list.length) continue;
-    add("page", g.label, g.status(list), g.icon, { lights: "lamps", climate: "thermostat temperature hvac", security: "locks doors cameras", media: "speakers tv music" }[key], () => openGroup(key));
+    add("page", g.label, g.status(list), g.icon, { lights: "lamps", climate: "thermostat temperature hvac", security: "locks doors cameras", media: "speakers groups tv music" }[key], () => openGroup(key));
     if (g.off && g.on(list)) add("action", `Turn off all ${key === "lights" ? "lights" : "speakers and TVs"}`, g.status(list), "power", key, () => groupOff(key));
   }
   for (const s of state.scenes) add("scene", s.name, `Scene${s.group ? ` · ${s.group}` : ""}`, "sparkle", `scene ${s.group || ""}`, () => api("POST", `/api/scenes/${encodeURIComponent(s.id)}/activate`, {}).then(() => { toast(`${s.name} on`); return render(true); }));
@@ -144,6 +154,7 @@ function searchItems() {
   page("Now", "meter", "live power consumption usage", () => goTo("now"));
   page("Scenes", "sparkle", "", () => goTo("scenes"));
   page("Schedules", "list", "timers programs", () => goTo("schedules"));
+  if (roomless().length) add("action", "Sort devices into rooms", `${roomless().length} without a room`, "house", "unassigned assign room proposal", () => openRoomSuggest());
   page("Water insights", "drop", "sprinklers leak zones gallons", () => goTo("insights", "water"));
   page("Electricity insights", "meter", "power kwh bill txu", () => goTo("insights", "energy"));
   page("Pool insights", "pool", "pump skim filter", () => goTo("insights", "pool"));

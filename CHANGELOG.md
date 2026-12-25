@@ -22,6 +22,8 @@ When opening a pull request to `main`, add a new section at the top. The version
 - **Favorites** at the top of Home: hold a device (or right-click) and turn on "Show in Favorites".
 - **Lights, Climate, Security and Media** at the top of Home, each with its state. Tap one for all its devices by
   room. Lights and Media have **All off** with Undo; Security has **Lock all** when a door is unlocked.
+- **Speaker groups** made in Home Assistant show on Home and under Media, to play, stop or set the volume of all at once.
+- **Devices without a room** are called out at the top of Home with a proposal: one tap approves it, with Undo.
 - **Search** (⌘K, Ctrl+K or the magnifier): devices, rooms, scenes, pages, settings and actions such as "turn off
   reading lamp". Anything else can go straight to Ask Home. Search never unlocks a door.
 

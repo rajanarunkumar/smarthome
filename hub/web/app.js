@@ -14,7 +14,7 @@ const view = $("#view");
 const sheet = $("#sheet");
 const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 const DAY_LABEL = { mon: "Mon", tue: "Tue", wed: "Wed", thu: "Thu", fri: "Fri", sat: "Sat", sun: "Sun" };
-const BRAND = { cast: "Chromecast", braviatv: "Sony Bravia", samsungtv: "Samsung TV", androidtv_remote: "Android TV", apple_tv: "Apple TV",
+const BRAND = { group: "Speaker group", cast: "Chromecast", braviatv: "Sony Bravia", samsungtv: "Samsung TV", androidtv_remote: "Android TV", apple_tv: "Apple TV",
   wiim: "WiiM", dlna_dmr: "DLNA", homekit_controller: "HomeKit", matter: "Matter", ipp: "Printer", upnp: "Router", backup: "Home Assistant backup",
   ha: "Home Assistant", webostv: "LG TV", kasa: "Kasa", hue: "Hue", sonos: "Sonos", lg: "LG", govee: "Govee", thinq: "LG ThinQ", dyson: "Dyson", ecovacs: "Ecovacs", pentair: "Pentair", schlage: "Schlage", smt: "Smart Meter Texas", water: "My Water Advisor", atmos: "Atmos Energy", leviton: "Leviton", rainbird: "Rain Bird", ring: "Ring", nest: "Nest", lennox: "Lennox", tuya: "Smart Life", hub: "Hub" };
 // These brands have no rename API, so the hub keeps the name.
@@ -442,7 +442,7 @@ function renderRooms() {
   if (state.tab === "group") return renderGroup();
   const groups = state.rooms.map((r) => ({ room: r, devices: state.devices.filter((d) => d.room_id === r.id) }));
   const readouts = state.devices.filter((d) => d.room_id == null && isReadout(d));
-  const unassigned = state.devices.filter((d) => d.room_id == null && !isReadout(d));
+  const unassigned = state.devices.filter((d) => d.room_id == null && !isReadout(d) && !d.members?.length);
   const section = (title, devices, roomId) => {
     const on = devices.filter(isActive).length;
     const canPower = devices.some((d) => d.capabilities.includes("onoff"));
@@ -462,9 +462,9 @@ function renderRooms() {
   };
   const favs = state.favorites.map((id) => state.devices.find((d) => d.id === id)).filter(Boolean);
   const g = glanceHtml();
-  let html = `${groupChipsHtml()}${g.alerts}
+  let html = `${groupChipsHtml()}${g.alerts}${roomlessHtml()}
     ${favs.length ? `<section class="room favs"><div class="room-head"><h2>Favorites</h2></div><div class="tile-grid">${favs.map(deviceTile).join("")}</div></section>` : ""}
-    ${g.cards}${sceneStripHtml()}`;
+    ${g.cards}${sceneStripHtml()}${speakerGroupsHtml()}`;
   for (const { room, devices } of groups) if (devices.length) html += section(room.name, devices, room.id);
   if (unassigned.length) html += section("No room yet", unassigned, null) + `<p class="note">Hold a device to rename it, put it in a room or add it to Favorites.</p>`;
   if (readouts.length) html += section("Meters and sensors", readouts, null);
@@ -617,7 +617,7 @@ view.addEventListener("click", async (e) => {
   if (roomBtn) {
     const on = roomBtn.dataset.on === "true";
     const roomId = Number(roomBtn.dataset.roomPower);
-    const targets = state.devices.filter((d) => d.room_id === roomId && d.online && d.kind !== "lock" && d.capabilities.includes("onoff"));
+    const targets = state.devices.filter((d) => d.room_id === roomId && d.online && d.kind !== "lock" && !d.members?.length && d.capabilities.includes("onoff"));
     const before = targets.map((d) => isActive(d));
     targets.forEach((d) => setDeviceOn(d, on));
     renderRooms();
@@ -1274,6 +1274,7 @@ function renderSettings() {
     </div>
     <div class="field inline"><input type="text" id="new-room" placeholder="New room name" maxlength="40">
       <button class="pill primary" id="add-room" style="flex:none">Add room</button></div>
+    <button class="pill" data-rooms-suggest>${icon("sparkle", "ic")} Sort devices into rooms</button>
     <p class="note">Rooms live in this hub. Hue rooms are imported the first time the bridge is paired.</p>`;
 
   panelizeSettings();
@@ -2146,17 +2147,24 @@ async function openRoomSuggest() {
   const unsure = r.unsure || [];
   const dev = (id) => state.devices.find((d) => d.id === id);
   openSheet("Sort into rooms", `
-    ${plan ? `<p class="note">From each device's name. Change a room by typing, untick what should stay put. Rooms marked new are created.</p>
+    ${plan ? `<div class="row-btns"><button class="pill primary" id="rooms-apply">Approve all ${plan.changes.length}</button></div>
+    <p class="note">Proposed from each device's name. To adjust first, type another room or untick a device. Rooms marked new are created.</p>
     <datalist id="room-names">${[...new Set([...(r.rooms || []), ...plan.changes.map((c) => c.room)])].map((n) => `<option value="${esc(n)}">`).join("")}</datalist>
     <div class="card room-plan">${plan.changes.map((c, i) => `
       <label class="row room-move"><input type="checkbox" data-i="${i}" checked>
         <span class="main"><span class="name">${esc(dev(c.device_id)?.name || c.device_id)}</span><span class="sub">${esc(c.reason)}</span></span>
         <span class="room-pick"><input type="text" list="room-names" data-room="${i}" value="${esc(c.room)}" maxlength="40" aria-label="Room">
-          ${c.new_room ? `<span class="st-badge ok" data-new="${i}">new</span>` : ""}</span></label>`).join("")}</div>
-    <div class="row-btns"><button class="pill primary" id="rooms-apply">Move ${plan.changes.length} device(s)</button></div>`
-    : `<p class="note">Nothing in the names points to a room.</p>`}
+          ${c.new_room ? `<span class="st-badge ok" data-new="${i}">new</span>` : ""}</span></label>`).join("")}</div>`
+    : `<p class="note">${unsure.length ? "No name points to a room." : "Every device has a room."}</p>`}
     ${unsure.length ? `<div class="section-title"><span>Couldn't tell</span></div>
-      <p class="note">${unsure.map((u) => esc(u.name)).join(", ")}. Hold one on Home to pick its room.</p>` : ""}`);
+      <p class="note">Pick a room and it's saved straight away.</p>
+      <div class="card">${unsure.map((u) => `<label class="row"><span class="main"><span class="name">${esc(u.name)}</span></span>
+        <select data-place="${esc(u.device_id)}" aria-label="Room for ${esc(u.name)}"><option value="">Choose a room</option>${state.rooms.map((x) => `<option value="${x.id}">${esc(x.name)}</option>`).join("")}</select></label>`).join("")}</div>` : ""}`);
+  sheet.querySelectorAll("[data-place]").forEach((sel) => sel.addEventListener("change", async () => {
+    const room_id = sel.value ? Number(sel.value) : null;
+    try { await api("PATCH", `/api/devices/${encodeURIComponent(sel.dataset.place)}`, { room_id }); const d = dev(sel.dataset.place); if (d) d.room_id = room_id; toast("Saved"); }
+    catch (err) { toast(err.message); }
+  }));
   if (!plan) return;
   const known = new Set((r.rooms || []).map((n) => n.toLowerCase()));
   sheet.querySelectorAll("[data-room]").forEach((inp) => inp.addEventListener("input", () => {
@@ -2166,7 +2174,7 @@ async function openRoomSuggest() {
     if (!isNew && b) b.remove();
   }));
   const btn = $("#rooms-apply", sheet);
-  const count = () => { const n = sheet.querySelectorAll("[data-i]:checked").length; btn.textContent = `Move ${n} device(s)`; btn.disabled = !n; };
+  const count = () => { const n = sheet.querySelectorAll("[data-i]:checked").length; btn.textContent = n === plan.changes.length ? `Approve all ${n}` : `Approve ${n}`; btn.disabled = !n; };
   sheet.querySelectorAll("[data-i]").forEach((c) => c.addEventListener("change", count));
   btn.addEventListener("click", async () => {
     const only = [...sheet.querySelectorAll("[data-i]:checked")].map((c) => Number(c.dataset.i));
@@ -2176,7 +2184,7 @@ async function openRoomSuggest() {
     try {
       const res = await api("POST", `/api/chat/plans/${encodeURIComponent(plan.id)}/apply`, { only, rooms });
       const failed = res.results.filter((x) => !x.ok).length;
-      toast(failed ? `${res.results.length - failed} moved, ${failed} failed` : `${res.results.length} device(s) moved`);
+      const had = new Set(state.rooms.map((x) => x.id)), moved = only.filter((_, k) => res.results[k]?.ok).map((i) => plan.changes[i].device_id);
       state.rooms = await api("GET", "/api/rooms");
       const idOf = Object.fromEntries(state.rooms.map((x) => [x.name.toLowerCase(), x.id]));
       only.forEach((i, k) => {
@@ -2185,6 +2193,15 @@ async function openRoomSuggest() {
         if (d) d.room_id = idOf[(rooms[i] || plan.changes[i].room).toLowerCase()] ?? d.room_id;
       });
       sheet.close();
+      toastUndo(failed ? `${moved.length} placed, ${failed} failed` : `${moved.length} placed in rooms`, async () => {
+        try {
+          for (const id of moved) await api("PATCH", `/api/devices/${encodeURIComponent(id)}`, { room_id: null });
+          await loadDevices();
+          for (const x of state.rooms) if (!had.has(x.id) && !state.devices.some((d) => d.room_id === x.id)) await api("DELETE", `/api/rooms/${x.id}`);
+          await loadDevices(); render(false);
+          toast("Put back as they were");
+        } catch (err) { toast(err.message); }
+      });
     } catch (err) { toast(err.message); count(); }
   });
 }

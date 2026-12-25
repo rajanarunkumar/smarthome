@@ -45,6 +45,7 @@ class Device(BaseModel):
     ready: bool | None = None          # LG laundry: Remote Start is on at the machine
     delay_max: int | None = None       # LG laundry: longest delayed start, in hours
     battery: int | None = None
+    members: list[str] = []            # a speaker group: the ids of the speakers in it
     level: int | None = None           # fan speed and similar 1..level_max settings
     level_max: int | None = None
     details: list[dict[str, str]] = []  # read-only readings, [{"label": ..., "value": ...}]

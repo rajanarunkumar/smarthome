@@ -25,7 +25,7 @@ def test_routes(tmp_path, monkeypatch):
         return Device(id=i, brand="hue", name=i, kind=kind, **{"on": True, "online": True, "capabilities": ["onoff"], **k})
     devices = [dev("lamp", "light"), dev("dim", "dimmer", on=False), dev("gone", "light", online=False), dev("door", "lock"),
                dev("plug", "plug"), dev("heat", "thermostat"), dev("pump", "pool"), dev("tv", "tv"), dev("sonos", "speaker", playing=True),
-               dev("quiet", "speaker", on=True, playing=False)]
+               dev("all", "speaker", playing=True, members=["sonos", "quiet"]), dev("quiet", "speaker", on=True, playing=False)]
     with TestClient(app_module.app) as client:
         hub = app_module.app.state.hub
         token = {"Authorization": f"Bearer {hub.secrets.access_token()}"}
