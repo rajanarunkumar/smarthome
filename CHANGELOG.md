@@ -47,6 +47,9 @@ When opening a pull request to `main`, add a new section at the top. The version
 - **The log** opens full screen, one entry per row with time, level and source; filter by Warnings or Errors, by
   source or by text; tracebacks fold under their entry; routine HTTP request lines are hidden unless asked for;
   a Latest button when you've scrolled up; Copy what's shown.
+- **Chart or table, section by section.** Daily water, electricity, gas, pool pump electricity and each
+  heating/cooling system have a Chart / Table switch on the section itself, remembered per section. It replaces
+  the page-wide Show table button.
 - **Sort into rooms.** "No room yet" on Home has a Sort into rooms button. It suggests a room for each device
   from its name: an existing room when its name appears ("Kitchen speaker" goes to Kitchen), otherwise the usual
   room for words like island, porch or vanity, or the obvious place for a pool pump or sprinklers. Rooms that

@@ -858,3 +858,8 @@ details.ev > .ev-body > .section-title:first-child { margin-top: 0; }
 .room-pick input { width: 150px; padding: 7px 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: inherit; font: inherit; font-size: 14px; }
 .row-btns { display: flex; gap: 8px; margin-top: 12px; }
 .chip-btn .ic { width: 14px; height: 14px; vertical-align: -2px; }
+
+/* Chart / Table switch on a section title */
+.viz-sec > .section-title { align-items: center; }
+.viz-seg { flex: none; margin-left: auto; text-transform: none; letter-spacing: 0; }
+.viz-seg button { padding: 4px 11px; font-size: 12.5px; }

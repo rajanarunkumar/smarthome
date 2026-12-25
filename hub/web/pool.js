@@ -29,6 +29,7 @@ async function renderPool(fetch = true) {
   const freeNow = (() => { const hr = new Date().getHours(); return p.window.start > p.window.end ? hr >= p.window.start || hr < p.window.end : hr >= p.window.start && hr < p.window.end; })();
   const days = p.energy;
   const sum = (k) => days.reduce((a, d) => a + (d[k] || 0), 0);
+  const vc = (n) => getComputedStyle(document.documentElement).getPropertyValue(`--viz-${n}`).trim();
   const asOf = live?.as_of ? new Date(live.as_of).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : null;
   const acts = [];
   const pl = p.plan;
@@ -75,11 +76,16 @@ async function renderPool(fetch = true) {
 
 `],
       ["Pump electricity by day", `
-    ${days.length ? `<div class="table-wrap"><table class="viz-table"><thead><tr><th>Day</th><th>Free kWh</th><th>Paid kWh</th><th>Ran</th><th>Gallons</th></tr></thead>
+    ${days.length ? vizSection("pool-days", "Free and paid kWh", {
+      chart: `<div class="card pad chart" data-c="pool">${legend([["Free hours", vc(1)], ["Paid hours", vc(2)]])}</div>`,
+      table: `<div class="table-wrap"><table class="viz-table"><thead><tr><th>Day</th><th>Free kWh</th><th>Paid kWh</th><th>Ran</th><th>Gallons</th></tr></thead>
       <tbody>${days.slice().reverse().map((d) => `<tr><td>${esc(shortDay(d.day))}</td><td>${fmtNum(d.free_kwh, 2)}</td><td>${d.paid_kwh ? `<b>${fmtNum(d.paid_kwh, 2)}</b>` : "0"}</td>
         <td>${fmtDuration((d.free_h + d.paid_h) * 60)}</td><td>${compact(d.gallons)}</td></tr>`).join("")}
-        <tr><td><b>Total</b></td><td>${fmtNum(sum("free_kwh"), 1)}</td><td>${fmtNum(sum("paid_kwh"), 1)}</td><td>${fmtDuration((sum("free_h") + sum("paid_h")) * 60)}</td><td>${compact(sum("gallons"))}</td></tr></tbody></table></div>`
-      : `<p class="note">Recorded from now on, every 2 minutes.</p>`}
+        <tr><td><b>Total</b></td><td>${fmtNum(sum("free_kwh"), 1)}</td><td>${fmtNum(sum("paid_kwh"), 1)}</td><td>${fmtDuration((sum("free_h") + sum("paid_h")) * 60)}</td><td>${compact(sum("gallons"))}</td></tr></tbody></table></div>`,
+      draw: (sec) => columnChart(sec.querySelector('[data-c="pool"]'), { days: days.map((d) => d.day), unit: "kWh", digits: 2, label: "Pool pump kWh by day",
+        note: (day) => { const d = days.find((x) => x.day === day); return d ? ` · ran ${fmtDuration((d.free_h + d.paid_h) * 60)}, ${compact(d.gallons)} gal` : ""; },
+        stacks: [{ name: "Free hours", color: vc(1), values: days.map((d) => d.free_kwh) }, { name: "Paid hours", color: vc(2), values: days.map((d) => d.paid_kwh) }] }),
+    }) : `<p class="note">Recorded from now on, every 2 minutes.</p>`}
 
     ${p.efficiency.length ? `<div class="table-wrap"><table class="viz-table"><thead><tr><th>Flow</th><th>Power</th><th>Gallons per kWh</th></tr></thead>
       <tbody>${p.efficiency.map((e) => `<tr><td>${fmtNum(e.gpm)} GPM</td><td>${e.watts} W</td><td>${e.gal_per_kwh.toLocaleString()}</td></tr>`).join("")}</tbody></table></div>` : ""}`],
@@ -95,6 +101,7 @@ async function renderPool(fetch = true) {
 `],
     ])}`;
   bindInsightControls();
+  mountViz();
   $("#pool-gal-save")?.addEventListener("click", async (e) => {
     const g = Number($("#pool-gal").value);
     if (!(g >= 1000)) { toast("Enter the pool's size in gallons, e.g. 18000"); return; }

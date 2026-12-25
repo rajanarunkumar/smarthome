@@ -5,7 +5,6 @@
 const SVGNS = "http://www.w3.org/2000/svg";
 const photoUrl = (id) => `/api/photos/${encodeURIComponent(id)}`;
 let insightDays = 28;
-let insightTable = false;
 let insightView = "water";
 
 function fmtNum(n, digits = 0) {
@@ -123,6 +122,41 @@ function legend(items) {
 
 const STATUS_ICON = { good: "✓", warning: "!", serious: "!!" };
 
+// ---------- one Chart / Table switch for every section that shows numbers by day ----------
+// vizSection() returns the section; mountViz() draws the charts that are showing. The choice is remembered per section.
+const VIZ_DRAW = new Map();
+function vizMode(key) { try { return localStorage.getItem(`viz:${key}`) || "chart"; } catch { return "chart"; } }
+function vizSection(key, title, { chart, table, draw, note = "" }) {
+  VIZ_DRAW.set(key, draw);
+  const m = vizMode(key);
+  return `<div class="viz-sec" data-viz="${key}">
+    <div class="section-title"><span>${esc(title)}</span>
+      <span class="segmented viz-seg" role="tablist" aria-label="Show as">
+        <button class="${m === "chart" ? "on" : ""}" data-viz-mode="chart" role="tab">Chart</button>
+        <button class="${m === "table" ? "on" : ""}" data-viz-mode="table" role="tab">Table</button></span></div>
+    <div class="viz-chart" ${m === "table" ? "hidden" : ""}>${chart}</div>
+    <div class="viz-tbl" ${m === "chart" ? "hidden" : ""}>${table}</div>${note}</div>`;
+}
+function mountViz(root = view) {
+  root.querySelectorAll(".viz-sec").forEach((sec) => {
+    if (vizMode(sec.dataset.viz) !== "chart" || sec.dataset.drawn) return;
+    if (sec.closest("details:not([open])")) return;
+    sec.dataset.drawn = "1";
+    try { VIZ_DRAW.get(sec.dataset.viz)?.(sec); } catch (err) { console.error(err); }
+  });
+}
+document.addEventListener("toggle", (e) => { if (e.target.open && e.target.querySelector?.(".viz-sec")) mountViz(e.target); }, true);
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-viz-mode]");
+  if (!b) return;
+  const sec = b.closest(".viz-sec"), m = b.dataset.vizMode;
+  try { localStorage.setItem(`viz:${sec.dataset.viz}`, m); } catch {}
+  sec.querySelectorAll("[data-viz-mode]").forEach((x) => x.classList.toggle("on", x === b));
+  sec.querySelector(".viz-chart").hidden = m !== "chart";
+  sec.querySelector(".viz-tbl").hidden = m !== "table";
+  mountViz(sec.parentElement);
+});
+
 function insightControls() {
   return `
     <div class="filters">
@@ -136,7 +170,6 @@ function insightControls() {
       ${[14, 21, 28].map((n) => `<button class="pill ${n === insightDays ? "primary" : ""}" data-days="${n}" aria-label="Last ${n} days">${n / 7} wk</button>`).join("")}
     </div>
     <div class="filters">
-      <button class="pill" id="ins-table">${insightTable ? "Show charts" : "Show table"}</button>
       <button class="pill" id="ins-backfill" title="Fetch the last 4 weeks of water, electricity, weather and sprinkler history">Fetch last 4 weeks</button>
     </div>`;
 }
@@ -144,7 +177,6 @@ function insightControls() {
 function bindInsightControls() {
   view.querySelectorAll("[data-days]").forEach((b) => b.addEventListener("click", () => { insightDays = Number(b.dataset.days); renderInsights(true); }));
   view.querySelectorAll("[data-view]").forEach((b) => b.addEventListener("click", () => { insightView = b.dataset.view; renderInsights(true); }));
-  $("#ins-table")?.addEventListener("click", () => { insightTable = !insightTable; renderInsights(false); });
   $("#ins-backfill")?.addEventListener("click", async (e) => {
     e.target.disabled = true; e.target.textContent = "Fetching… (about a minute)";
     try {
@@ -191,29 +223,30 @@ async function renderInsights(fetch = true) {
   const body = $("#ins-body");
   if (!body) return;
 
-  if (insightTable) {
-    body.innerHTML = `<div class="section-title"><span>Daily water</span></div><div class="table-wrap"><table class="viz-table"><thead><tr>
-      <th>Day</th><th>Water (gal)</th><th>Sprinklers (gal)</th><th>Everything else (gal)</th><th>Sprinklers ran</th><th>Rain (in)</th><th>Evaporation (in)</th><th>High (°F)</th></tr></thead>
-      <tbody>${ins.series.map((r) => `<tr><td>${esc(shortDay(r.day))}${r.forecast ? " (forecast)" : ""}</td><td>${fmtNum(r.total_gal)}</td><td>${fmtNum(r.sprinkler_gal)}</td><td>${fmtNum(r.other_gal)}</td><td>${fmtDuration(r.minutes)}</td><td>${fmtNum(r.rain_in, 2)}</td><td>${fmtNum(r.et0_in, 2)}</td><td>${fmtNum(r.tmax_f)}</td></tr>`).join("")}</tbody></table></div>`;
-  } else {
-    body.innerHTML = `
-      <div class="section-title"><span>Daily water use</span></div>
-      <div class="card pad chart" id="chart-water">${legend([["Everything else", C.other], ["Sprinklers (estimated)", C.sprinkler]])}</div>
+  body.innerHTML = vizSection("water", "Daily water", {
+    chart: `<div class="card pad chart" data-c="water">${legend([["Everything else", C.other], ["Sprinklers (estimated)", C.sprinkler]])}</div>
       <div class="section-title"><span>Weather</span></div>
-      <div class="card pad chart" id="chart-weather">${legend([["Rain", C.rain], ["Evaporation", C.et, "line"]])}</div>
-      <p class="note">Faded columns are the forecast. Evaporation is how much water a lawn loses to sun, heat and wind.</p>`;
-    if (ins.has_water) {
-      columnChart($("#chart-water"), { days: past.map((r) => r.day), unit: "gal", label: "Daily water use in gallons",
-        stacks: [{ name: "Everything else", color: C.other, values: past.map((r) => r.other_gal ?? r.total_gal) },
-                 { name: "Sprinklers (estimated)", color: C.sprinkler, values: past.map((r) => r.sprinkler_gal) }] });
-    } else $("#chart-water").insertAdjacentHTML("beforeend", `<p class="note">Connect McKinney water in Settings.</p>`);
-    if (ins.has_weather) {
-      columnChart($("#chart-weather"), { days: ins.series.map((r) => r.day), unit: "in", digits: 2, label: "Daily rain and evaporation in inches",
-        forecast: (d) => ins.series.find((r) => r.day === d)?.forecast,
-        stacks: [{ name: "Rain", color: C.rain, values: ins.series.map((r) => r.rain_in) }],
-        line: { name: "Evaporation", color: C.et, values: ins.series.map((r) => r.et0_in) } });
-    } else $("#chart-weather").insertAdjacentHTML("beforeend", `<p class="note">Set your location above.</p>`);
-  }
+      <div class="card pad chart" data-c="weather">${legend([["Rain", C.rain], ["Evaporation", C.et, "line"]])}</div>
+      <p class="note">Faded columns are the forecast. Evaporation is how much water a lawn loses to sun, heat and wind.</p>`,
+    table: `<div class="table-wrap"><table class="viz-table"><thead><tr>
+      <th>Day</th><th>Water (gal)</th><th>Sprinklers (gal)</th><th>Everything else (gal)</th><th>Sprinklers ran</th><th>Rain (in)</th><th>Evaporation (in)</th><th>High (°F)</th></tr></thead>
+      <tbody>${ins.series.map((r) => `<tr><td>${esc(shortDay(r.day))}${r.forecast ? " (forecast)" : ""}</td><td>${fmtNum(r.total_gal)}</td><td>${fmtNum(r.sprinkler_gal)}</td><td>${fmtNum(r.other_gal)}</td><td>${fmtDuration(r.minutes)}</td><td>${fmtNum(r.rain_in, 2)}</td><td>${fmtNum(r.et0_in, 2)}</td><td>${fmtNum(r.tmax_f)}</td></tr>`).join("")}</tbody></table></div>`,
+    draw: (sec) => {
+      const w = sec.querySelector('[data-c="water"]'), wx = sec.querySelector('[data-c="weather"]');
+      if (ins.has_water) {
+        columnChart(w, { days: past.map((r) => r.day), unit: "gal", label: "Daily water use in gallons",
+          stacks: [{ name: "Everything else", color: C.other, values: past.map((r) => r.other_gal ?? r.total_gal) },
+                   { name: "Sprinklers (estimated)", color: C.sprinkler, values: past.map((r) => r.sprinkler_gal) }] });
+      } else w.insertAdjacentHTML("beforeend", `<p class="note">Connect McKinney water in Settings.</p>`);
+      if (ins.has_weather) {
+        columnChart(wx, { days: ins.series.map((r) => r.day), unit: "in", digits: 2, label: "Daily rain and evaporation in inches",
+          forecast: (d) => ins.series.find((r) => r.day === d)?.forecast,
+          stacks: [{ name: "Rain", color: C.rain, values: ins.series.map((r) => r.rain_in) }],
+          line: { name: "Evaporation", color: C.et, values: ins.series.map((r) => r.et0_in) } });
+      } else wx.insertAdjacentHTML("beforeend", `<p class="note">Set your location above.</p>`);
+    },
+  });
+  mountViz(body);
   const bad = ins.checks?.some((c) => c.ok === false);
   body.insertAdjacentHTML("beforeend", `
     <details class="ev" open><summary>Zones</summary><div class="ev-body">${zonesHtml(ins)}</div></details>
@@ -413,19 +446,18 @@ async function renderEnergy(fetch = true) {
   }
   planHtml().then((html) => { if (body.isConnected) body.insertAdjacentHTML("beforeend", `<details class="ev"><summary>Bills, plan and free hours</summary><div class="ev-body">${html}</div></details>`); }).catch((err) => toast(err.message));
   const temp = (d) => { const r = en.series.find((x) => x.day === d); return r && r.tmean_f != null ? ` · ${Math.round(r.tmean_f)}°F` : ""; };
-  if (insightTable) {
-    body.innerHTML = `<div class="section-title"><span>Daily electricity</span></div><div class="table-wrap"><table class="viz-table"><thead><tr><th>Day</th><th>Total (kWh)</th><th>Tracked devices</th><th>Fridges and freezers</th><th>Heating and cooling (est.)</th><th>Everything else</th><th>Mean temp (°F)</th></tr></thead>
-      <tbody>${en.series.map((r) => `<tr><td>${esc(shortDay(r.day))}</td><td>${fmtNum(r.total_kwh, 1)}</td><td>${fmtNum(r.devices_kwh, 1)}</td><td>${fmtNum(r.appliances_kwh, 1)}</td><td>${fmtNum(r.hvac_kwh, 1)}</td><td>${fmtNum(r.other_kwh, 1)}</td><td>${fmtNum(r.tmean_f)}</td></tr>`).join("")}</tbody></table></div>`;
-  } else {
-    body.innerHTML = `<div class="section-title"><span>Daily electricity</span></div>
-      <div class="card pad chart" id="chart-energy">${legend([["Tracked devices", C.devices], ...(en.fixed_loads.length ? [["Fridges and freezers", C.fridges]] : []), ["Heating and cooling (estimated)", C.hvac], ["Everything else", C.other]])}</div>
-      <p class="note">Heating and cooling is estimated from how daily use rises with outside temperature${en.hvac ? ` (fit R² ${en.hvac.r2})` : ""}. Hover a day for its temperature.</p>`;
-    columnChart($("#chart-energy"), { days: en.series.map((r) => r.day), unit: "kWh", digits: 1, label: "Daily electricity in kWh", note: temp,
+  body.innerHTML = vizSection("energy", "Daily electricity", {
+    chart: `<div class="card pad chart" data-c="energy">${legend([["Tracked devices", C.devices], ...(en.fixed_loads.length ? [["Fridges and freezers", C.fridges]] : []), ["Heating and cooling (estimated)", C.hvac], ["Everything else", C.other]])}</div>`,
+    table: `<div class="table-wrap"><table class="viz-table"><thead><tr><th>Day</th><th>Total (kWh)</th><th>Tracked devices</th><th>Fridges and freezers</th><th>Heating and cooling (est.)</th><th>Everything else</th><th>Mean temp (°F)</th></tr></thead>
+      <tbody>${en.series.map((r) => `<tr><td>${esc(shortDay(r.day))}</td><td>${fmtNum(r.total_kwh, 1)}</td><td>${fmtNum(r.devices_kwh, 1)}</td><td>${fmtNum(r.appliances_kwh, 1)}</td><td>${fmtNum(r.hvac_kwh, 1)}</td><td>${fmtNum(r.other_kwh, 1)}</td><td>${fmtNum(r.tmean_f)}</td></tr>`).join("")}</tbody></table></div>`,
+    note: `<p class="note">Heating and cooling is estimated from how daily use rises with outside temperature${en.hvac ? ` (fit R² ${en.hvac.r2})` : ""}. Hover a day for its temperature.</p>`,
+    draw: (sec) => columnChart(sec.querySelector('[data-c="energy"]'), { days: en.series.map((r) => r.day), unit: "kWh", digits: 1, label: "Daily electricity in kWh", note: temp,
       stacks: [{ name: "Tracked devices", color: C.devices, values: en.series.map((r) => r.devices_kwh) },
                ...(en.fixed_loads.length ? [{ name: "Fridges and freezers", color: C.fridges, values: en.series.map((r) => r.appliances_kwh || 0) }] : []),
                { name: "Heating and cooling (estimated)", color: C.hvac, values: en.series.map((r) => r.hvac_kwh || 0) },
-               { name: "Everything else", color: C.other, values: en.series.map((r) => r.other_kwh) }] });
-  }
+               { name: "Everything else", color: C.other, values: en.series.map((r) => r.other_kwh) }] }),
+  });
+  mountViz(body);
   body.insertAdjacentHTML("beforeend", `
     <details class="ev"><summary>Always-on appliances</summary><div class="ev-body">
     <div class="card" id="fixed-loads">${en.fixed_loads.map((f) => `
@@ -528,18 +560,19 @@ async function renderGas(fetch = true) {
   view.innerHTML = `${insightControls()}
     ${!g.has_gas ? `<p class="empty">${g.connected ? "Fetching gas history from Atmos Energy… check back in a minute." : "Connect Atmos Energy in Settings to see your gas use."}${g.error ? ` ${esc(g.error)}` : ""}</p>` : `
     ${gasBrief(g)}
-    ${insightTable ? `<div class="section-title"><span>Daily gas</span></div><div class="table-wrap"><table class="viz-table"><thead><tr><th>Day</th><th>Gas (CCF)</th><th>Always on</th><th>Heating</th><th>Expected</th><th>Avg temp (°F)</th><th>Heating time</th></tr></thead>
-      <tbody>${g.series.map((r) => `<tr><td>${esc(shortDay(r.day))}</td><td>${fmtNum(r.ccf, 1)}</td><td>${fmtNum(r.always_on, 1)}</td><td>${fmtNum(r.heating, 1)}</td><td>${fmtNum(r.expected, 1)}</td><td>${fmtNum(r.temp_f)}</td><td>${r.heat_min ? fmtDuration(r.heat_min) : "–"}</td></tr>`).join("")}</tbody></table></div>`
-    : `<div class="section-title"><span>Daily gas</span></div>
-      <div class="card pad chart" id="chart-gas">${legend([["Always on", C.base], ["Heating", C.heat], ["Expected for the weather", C.exp, "line"]])}</div>
-      <p class="note">Daily readings from Atmos Energy, usually a day or two behind. Since ${esc(g.first_day)}: ${g.stored_days} days stored.</p>`}`}`;
+    ${vizSection("gas", "Daily gas", {
+      chart: `<div class="card pad chart" data-c="gas">${legend([["Always on", C.base], ["Heating", C.heat], ["Expected for the weather", C.exp, "line"]])}</div>`,
+      table: `<div class="table-wrap"><table class="viz-table"><thead><tr><th>Day</th><th>Gas (CCF)</th><th>Always on</th><th>Heating</th><th>Expected</th><th>Avg temp (°F)</th><th>Heating time</th></tr></thead>
+        <tbody>${g.series.map((r) => `<tr><td>${esc(shortDay(r.day))}</td><td>${fmtNum(r.ccf, 1)}</td><td>${fmtNum(r.always_on, 1)}</td><td>${fmtNum(r.heating, 1)}</td><td>${fmtNum(r.expected, 1)}</td><td>${fmtNum(r.temp_f)}</td><td>${r.heat_min ? fmtDuration(r.heat_min) : "–"}</td></tr>`).join("")}</tbody></table></div>`,
+      note: `<p class="note">Daily readings from Atmos Energy, usually a day or two behind. Since ${esc(g.first_day)}: ${g.stored_days} days stored.</p>`,
+      draw: (sec) => columnChart(sec.querySelector('[data-c="gas"]'), { days: g.series.map((r) => r.day), unit: "CCF", digits: 1, label: "Daily gas in CCF",
+        stacks: [{ name: "Always on", color: C.base, values: g.series.map((r) => r.always_on ?? r.ccf) },
+                 { name: "Heating", color: C.heat, values: g.series.map((r) => r.heating) }],
+        line: { name: "Expected for the weather", color: C.exp, values: g.series.map((r) => r.expected) } }),
+    })}`}`;
+
   bindInsightControls();
-  if (g.has_gas && !insightTable) {
-    columnChart($("#chart-gas"), { days: g.series.map((r) => r.day), unit: "CCF", digits: 1, label: "Daily gas in CCF",
-      stacks: [{ name: "Always on", color: C.base, values: g.series.map((r) => r.always_on ?? r.ccf) },
-               { name: "Heating", color: C.heat, values: g.series.map((r) => r.heating) }],
-      line: { name: "Expected for the weather", color: C.exp, values: g.series.map((r) => r.expected) } });
-  }
+  mountViz();
 }
 
 function gasBrief(g) {

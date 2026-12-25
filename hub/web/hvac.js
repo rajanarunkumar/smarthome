@@ -8,6 +8,7 @@ const HVAC_LEVEL = {
   serious: ["serious", "Act now", "The system is struggling: it costs money and wears the compressor."],
 };
 const hrs = (m) => fmtDuration(m);
+const vc = (n) => getComputedStyle(document.documentElement).getPropertyValue(`--viz-${n}`).trim();
 
 function hvacSetupHtml(connected) {
   return `
@@ -71,6 +72,7 @@ async function renderHvac(fetch = true) {
       anyConnected && !(p.connected.nest && p.connected.lennox) ? ["Connect the other thermostat", hvacSetupHtml(p.connected)] : null,
     ])}`;
   bindInsightControls();
+  mountViz();
   $("#hvac-settings")?.addEventListener("click", () => switchTab("settings"));
   view.querySelectorAll("[data-hvac-log]").forEach((b) => b.addEventListener("click", async () => {
     b.disabled = true;
@@ -112,11 +114,20 @@ function systemHtml(s) {
         <span class="sub">${esc(new Date(m.at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }))}</span></div>
         <span class="sub-value">${m.effect ? `${m.effect.change_pct > 0 ? "+" : ""}${fmtNum(m.effect.change_pct, 1)}% run time` : `<span class="muted">measuring…</span>`}</span>
         <button class="pill small" data-hvac-del="${m.id}" aria-label="Remove this entry">✕</button></div>`).join("")}</div>` : ""}
-    ${s.days.length ? `<div class="table-wrap"><table class="viz-table"><thead><tr><th>Day</th><th>Outside</th>${priced
+    ${s.days.length ? vizSection(`hvac-${s.id}`, "By day", {
+      chart: `<div class="card pad chart" data-c="hvac">${legend(priced ? [["Paid hours", vc(2)], ["Free hours", vc(1)]] : [["Cooling", vc(1)], ["Heating", vc(2)]])}</div>`,
+      table: `<div class="table-wrap"><table class="viz-table"><thead><tr><th>Day</th><th>Outside</th>${priced
         ? "<th>Paid kWh</th><th>Paid $</th><th>Free kWh</th><th>Free $</th><th>Total</th>"
         : "<th>Cool</th><th>Heat</th><th>Paid</th>"}<th>Runs</th><th>Min/°day</th></tr></thead>
       <tbody>${s.days.slice().reverse().map((d) => `<tr><td>${esc(shortDay(d.day))}</td><td>${d.tmean_f != null ? `${Math.round(d.tmean_f)}°` : "–"}</td>
         ${priced ? `<td>${fmtNum(d.paid_kwh, 1)}</td><td>${d.paid_usd ? `<b>${money(d.paid_usd)}</b>` : "$0"}</td><td>${fmtNum(d.free_kwh, 1)}</td><td>${money(d.free_usd)}</td><td>${money(d.paid_usd + d.free_usd)}</td>`
           : `<td>${hrs(d.cool_min)}</td><td>${hrs(d.heat_min)}</td><td>${d.paid_min ? `<b>${hrs(d.paid_min)}</b>` : "0"}</td>`}
-        <td>${d.cycles}${d.short ? ` <span class="muted">(${d.short} short)</span>` : ""}</td><td>${d[dd] ?? "–"}</td></tr>`).join("")}</tbody></table></div>` : ""}`;
+        <td>${d.cycles}${d.short ? ` <span class="muted">(${d.short} short)</span>` : ""}</td><td>${d[dd] ?? "–"}</td></tr>`).join("")}</tbody></table></div>`,
+      draw: (sec) => columnChart(sec.querySelector('[data-c="hvac"]'), priced
+        ? { days: s.days.map((d) => d.day), unit: "kWh", digits: 1, label: `${s.name} kWh by day`,
+            note: (day) => { const d = s.days.find((x) => x.day === day); return d?.tmean_f != null ? ` · ${Math.round(d.tmean_f)}°F` : ""; },
+            stacks: [{ name: "Paid hours", color: vc(2), values: s.days.map((d) => d.paid_kwh) }, { name: "Free hours", color: vc(1), values: s.days.map((d) => d.free_kwh) }] }
+        : { days: s.days.map((d) => d.day), unit: "h", digits: 1, label: `${s.name} hours running by day`,
+            stacks: [{ name: "Cooling", color: vc(1), values: s.days.map((d) => (d.cool_min || 0) / 60) }, { name: "Heating", color: vc(2), values: s.days.map((d) => (d.heat_min || 0) / 60) }] }),
+    }) : ""}`;
 }
