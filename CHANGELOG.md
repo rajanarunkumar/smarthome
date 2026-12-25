@@ -6,6 +6,33 @@ then `.venv/bin/pip install -r requirements.txt` and restart the hub (Admin → 
 
 When opening a pull request to `main`, add a new section at the top. The version in its heading becomes the tag.
 
+## v0.5.0 — Home Assistant runs the devices; Admin controls Home Assistant
+
+### Changed
+- **Hue, Kasa, Sonos and Schlage now come only from Home Assistant**, as do LG TV, Ecovacs and Smart Life. The hub's
+  own connectors for them are removed (about 2,000 lines), so each device has one connection, not two.
+  Insights, Ask Home, rooms and hub schedules keep working with the Home Assistant devices.
+- When a device's id changes (`kasa:…` → `ha:switch.…`), the hub carries over its room, the watts you entered and
+  any hub schedules for it, matched by name. Past history stays and still lines up by name.
+- Devices without a hub room go into a room named after their Home Assistant area.
+- Hue scenes come from Home Assistant (dynamic scenes included).
+- Hub schedules run at set times; for sunrise and sunset, use a Home Assistant automation.
+
+### Added
+- **Admin → Home Assistant:** start, stop and restart Home Assistant. Restart restarts Home Assistant itself (about a
+  minute). Stop shuts it down cleanly and powers its UTM virtual machine off. Start boots the machine. If several
+  UTM machines are named "Home Assistant", the running one is used, or the one you pick.
+
+### Kept in the hub
+- Rain Bird (watering insights edit its programs and log its runs) and LG ThinQ (the washer and dryer's
+  running state feeds the electricity insights). Both are also in Home Assistant.
+- Ring, Nest, Lennox, Dyson, Govee's cloud devices, Pentair, Smart Meter Texas and My Water Advisor, until each
+  has been set up in Home Assistant.
+
+### Fixed
+- Home Assistant's Hue rooms and zones, and settings toggles such as a plug's LED or Sonos crossfade, are no longer
+  shown as devices. They would have shown every bulb twice and counted its power twice.
+
 ## v0.4.0 — Set up Home Assistant from the hub
 
 ### Added

@@ -5,9 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from hub.adapters import dyson_adapter, ecovacs_adapter, pentair_adapter
+from hub.adapters import dyson_adapter, pentair_adapter
 from hub.adapters.dyson_adapter import DysonAdapter, kelvin_to_f, readings, summary
-from hub.adapters.ecovacs_adapter import EcovacsAdapter, actions_for
 from hub.adapters.pentair_adapter import PentairAdapter, details_of, is_running
 from hub.config import Secrets
 from hub.models import HubError, StateIn
@@ -74,38 +73,6 @@ def test_dyson_device_not_seen_yet_is_offline(tmp_path):
     adapter.secrets.set("dyson", {"devices": [{"serial": "X1", "credential": "c", "device_type": "438", "name": "Den fan"}]})
     [d] = asyncio.run(adapter.devices())
     assert (d.online, d.media) == (False, "Looking for it on the network…")
-
-
-# Ecovacs
-def test_ecovacs_buttons_follow_state():
-    ids = lambda state: [a["id"] for a in actions_for(state)]
-    assert ids("DOCKED") == ["clean"] and ids("CLEANING") == ["pause", "dock"]
-    assert ids("PAUSED") == ["resume", "dock"] and ids(None) == ["clean"]
-
-
-@pytest.mark.skipif(not ecovacs_adapter.AVAILABLE, reason="deebot-client needs Python 3.13")
-def test_ecovacs_commands(tmp_path):
-    from deebot_client.commands.json.clean import CleanAction
-    sent = []
-
-    class Bot:
-        device_info = {"did": "E01", "nick": "Downstairs robot", "deviceName": "DEEBOT T20"}
-        capabilities = SimpleNamespace(
-            charge=SimpleNamespace(execute=lambda: "charge"),
-            clean=SimpleNamespace(action=SimpleNamespace(command=lambda a: f"clean {a.value}")))
-
-        async def execute_command(self, cmd):
-            sent.append(cmd)
-
-    adapter = EcovacsAdapter(Secrets(tmp_path / "s.json"))
-    adapter._bots["ecovacs:e01"] = Bot()
-    adapter._state["ecovacs:e01"] = {"state": "PAUSED", "battery": 64}
-    [d] = asyncio.run(adapter.devices())
-    assert (d.name, d.media, d.battery, d.on) == ("Downstairs robot", "Paused", 64, False)
-    asyncio.run(adapter.set_state("ecovacs:e01", StateIn(on=True)))       # paused + switch on = resume
-    asyncio.run(adapter.set_state("ecovacs:e01", StateIn(action="dock")))
-    asyncio.run(adapter.set_state("ecovacs:e01", StateIn(action="pause")))
-    assert sent == [f"clean {CleanAction.RESUME.value}", "charge", f"clean {CleanAction.PAUSE.value}"]
 
 
 # Pentair

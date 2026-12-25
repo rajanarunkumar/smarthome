@@ -24,23 +24,18 @@ from pydantic import BaseModel, Field, field_validator
 
 from .adapters.base import Adapter
 from .adapters.dyson_adapter import DysonAdapter
-from .adapters.ecovacs_adapter import EcovacsAdapter
 from .adapters.govee_adapter import GoveeAdapter
-from .adapters.hue_adapter import HueAdapter
-from .adapters.kasa_adapter import KasaAdapter
 from .adapters.lennox_adapter import LennoxAdapter
-from .adapters.lgtv_adapter import LgTvAdapter
 from .adapters.nest_adapter import NestAdapter
 from .adapters.pentair_adapter import PentairAdapter
 from .adapters.rainbird_adapter import RainBirdAdapter
 from .adapters.ring_adapter import RingAdapter
-from .adapters.schlage_adapter import SchlageAdapter
 from .adapters.smt_adapter import SmartMeterTexasAdapter
-from .adapters.sonos_adapter import SonosAdapter
 from .adapters.thinq_adapter import ThinQAdapter
-from .adapters.tuya_adapter import TuyaAdapter
 from .adapters.ha_adapter import HomeAssistant
-from . import migration
+from . import carryover, migration
+from .adapters.ha_adapter import HA_ONLY_BRANDS
+from .ha_control import HaControl
 from .ha_setup import HaSetup
 from .adapters.water_adapter import WaterAdvisorAdapter
 from .auth import SESSION_COOKIE, Auth
@@ -79,9 +74,9 @@ CATCH_UP_MAX_DAYS = 90        # after a long stop, fetch at most this far back i
 COLLECT_SECONDS = 4 * 3600
 RECORD_SECONDS = 120          # thermostats (in memory, no network) and, while in use, everything cached
 IDLE_RECORD_SECONDS = 600     # other brands that feed insights, while nobody uses the app
-CLOUD_BRANDS = {"thinq", "ecovacs", "pentair", "schlage", "smt", "water", "ring", "nest", "govee", "tuya"}
+CLOUD_BRANDS = {"thinq", "pentair", "smt", "water", "ring", "nest", "govee"}
 CLOUD_WARM_SECONDS = 60
-INSIGHT_BRANDS = {"kasa", "hue", "govee", "thinq", "pentair", "dyson", "ecovacs", "lgtv", "lennox", "nest"}
+INSIGHT_BRANDS = {"ha", "govee", "thinq", "pentair", "dyson", "lennox", "nest"}
 FREE_BRANDS = {"lennox", "ha"}      # state already in memory (Lennox keeps its own connection): reading it costs nothing
 INSIGHT_TTL = {"/api/insights": COLLECT_SECONDS, "/api/energy": COLLECT_SECONDS, "/api/tou": COLLECT_SECONDS,
                "/api/reconcile": COLLECT_SECONDS, "/api/hvac": 120, "/api/pool": 120}
@@ -89,7 +84,7 @@ LOAD_CAP = 60.0            # a brand's load is abandoned after this long
 RAW_TIMEOUT = 15.0         # manual "refresh raw data" waits longer
 RAW_MIN_GAP = 10.0         # per-brand rate limit for manual raw refreshes
 LOCKOUT_PAUSE = 60.0
-DISCOVERY_BRANDS = ("kasa", "sonos", "govee")
+DISCOVERY_BRANDS = ("govee",)
 # Settings routes under /api/<segment>/… that change a brand's account or pairing.
 PATH_BRAND = {"lgtv": "lg"}
 
@@ -101,27 +96,20 @@ class Hub:
         self.secrets = Secrets()
         self.store = Store(data_dir() / "hub.db")
         self.auth = Auth(self.secrets, self.store.db)
-        self.kasa = KasaAdapter()
-        self.hue = HueAdapter(self.secrets)
-        self.sonos = SonosAdapter(self.secrets)
         self.govee = GoveeAdapter(self.secrets)
-        self.lgtv = LgTvAdapter(self.secrets)
         self.thinq = ThinQAdapter(self.secrets)
         self.dyson = DysonAdapter(self.secrets)
-        self.ecovacs = EcovacsAdapter(self.secrets)
         self.pentair = PentairAdapter(self.secrets)
-        self.schlage = SchlageAdapter(self.secrets)
         self.smt = SmartMeterTexasAdapter(self.secrets)
         self.water = WaterAdvisorAdapter(self.secrets)
         self.rainbird = RainBirdAdapter(self.secrets)
         self.ring = RingAdapter(self.secrets)
         self.nest = NestAdapter(self.secrets)
         self.lennox = LennoxAdapter(self.secrets)
-        self.tuya = TuyaAdapter(self.secrets)
         self.ha = HomeAssistant(self.secrets)
-        self.adapters: list[Adapter] = [self.kasa, self.hue, self.sonos, self.govee, self.lgtv, self.thinq,
-                                        self.dyson, self.ecovacs, self.pentair, self.schlage, self.smt, self.water,
-                                        self.rainbird, self.ring, self.nest, self.lennox, self.tuya, self.ha]
+        # Hue, Kasa, Sonos, Schlage, LG TV, Ecovacs and Smart Life come from Home Assistant only (HA_ONLY_BRANDS).
+        self.adapters: list[Adapter] = [self.govee, self.thinq, self.dyson, self.pentair, self.smt, self.water,
+                                        self.rainbird, self.ring, self.nest, self.lennox, self.ha]
         self.scheduler = HubScheduler(self.store.db, self._apply)
         self.adapters.append(self.scheduler)
         self.last_devices: dict[str, Device] = {}
@@ -133,6 +121,7 @@ class Hub:
         self.chat = Chat(self)
         self.camera = Camera(self.secrets, self.store.db, data_dir() / "camera", jobs=self.jobs)
         self.ha_setup = HaSetup(self.ha)
+        self.ha_control = HaControl(self.ha, self.secrets)
         self.ha.on_change = lambda eid, old, new: self.device_cache.invalidate("ha")
         self.apply_migration()
         self.lennox.idle = lambda: not self.in_use()
@@ -527,7 +516,7 @@ class Hub:
 
     def apply_migration(self) -> None:
         state = self.secrets.get("ha_migration") or {}
-        self.ha.moved = {b for b, st in state.items() if (st or {}).get("source") == "ha"}
+        self.ha.moved = {b for b, st in state.items() if (st or {}).get("source") == "ha"} | HA_ONLY_BRANDS
         if hasattr(self, "device_cache"):          # not yet during start-up
             for b in list(self.ha.moved) + ["ha"]:
                 self.invalidate_brand(b)
@@ -580,7 +569,7 @@ class Hub:
                 devices.extend(result)
                 if entry is not None and entry.stale and entry.error:
                     errors.append(f"{adapter.brand}: {entry.error}, showing last known state")
-        self._import_hue_rooms()
+        self._import_ha_areas(devices)
         rooms = self.store.room_map()
         local_names = self.store.device_names()
         for d in devices:
@@ -590,14 +579,20 @@ class Hub:
         self.last_devices = {d.id: d for d in devices}
         return devices, errors
 
-    def _import_hue_rooms(self) -> None:
-        """Put Hue lights that have no hub room into a room with their Hue room's name."""
+    def _import_ha_areas(self, devices: list[Device]) -> None:
+        """Devices from Home Assistant: first carry over what the hub knew under their old ids (room, watts,
+        schedules), then put any still without a room into a room named after their HA area."""
+        ha_devices = [d for d in devices if d.id.startswith("ha:")]
+        if not ha_devices:
+            return
+        carryover.run(self, ha_devices)
         assigned = self.store.room_map()
-        for hub_id, room_name in self.hue.room_hints.items():
-            if hub_id in assigned:
+        for d in ha_devices:
+            area = self.ha.area(d.id.split(":", 1)[1])
+            if d.id in assigned or not area:
                 continue
-            room = self.store.room_by_name(room_name) or self.store.add_room(room_name)
-            self.store.set_device_room(hub_id, room["id"])
+            room = self.store.room_by_name(area) or self.store.add_room(area)
+            self.store.set_device_room(d.id, room["id"])
 
     async def rename_device(self, device_id: str, name: str) -> None:
         """Names are written back to the brand, so its own app shows the same name. Brands without a
@@ -967,9 +962,9 @@ async def set_room_state(request: Request, room_id: int, state: StateIn):
     hub = hub_of(request)
     # Locks and blinds are never part of "All on / All off" (turning the lights off shouldn't close the blinds),
     # and "All on" doesn't start the music.
-    skip = {d.id for d in hub.last_devices.values() if d.kind == "blind" or (state.on and d.kind == "speaker")}
+    skip = {d.id for d in hub.last_devices.values() if d.kind in ("blind", "lock") or (state.on and d.kind == "speaker")}
     targets = [d for d, r in hub.store.room_map().items()
-               if r == room_id and not d.startswith("schlage:") and d not in skip]
+               if r == room_id and d not in skip]
     results = await asyncio.gather(
         *(hub.set_state(d, state) for d in targets), return_exceptions=True
     )
@@ -1165,22 +1160,6 @@ async def logout(request: Request):
     return response
 
 
-# Hue pairing
-@app.post("/api/hue/pair")
-async def pair_hue(request: Request):
-    return await hub_of(request).hue.pair()
-
-
-# LG TV pairing
-class LgPairIn(BaseModel):
-    host: str | None = Field(None, pattern=r"^\d{1,3}(\.\d{1,3}){3}$")
-
-
-@app.post("/api/lgtv/pair")
-async def pair_lgtv(request: Request, body: LgPairIn = Body(LgPairIn())):
-    return await hub_of(request).lgtv.pair(body.host)
-
-
 # Brand accounts. Keys are saved in ~/.smarthome/secrets.json and never sent back.
 # Pasted keys often carry spaces, line breaks, quotes or invisible characters (from email, Notes or a PDF),
 # so keys are cleaned first and then checked with a message that says what's wrong.
@@ -1295,28 +1274,6 @@ class LoginIn(BaseModel):
     email: str = Field(min_length=3, max_length=254)
     password: str = Field(min_length=1, max_length=200)
     country: str = Field("US", pattern=r"^[A-Za-z]{2}$")
-
-
-@app.post("/api/ecovacs/account")
-async def ecovacs_connect(request: Request, body: LoginIn):
-    return await hub_of(request).ecovacs.connect(body.email, body.password, body.country)
-
-
-@app.delete("/api/ecovacs/account")
-async def ecovacs_disconnect(request: Request):
-    await hub_of(request).ecovacs.disconnect()
-    return {"ok": True}
-
-
-@app.post("/api/schlage/account")
-async def schlage_connect(request: Request, body: LoginIn):
-    return await hub_of(request).schlage.connect(body.email, body.password)
-
-
-@app.delete("/api/schlage/account")
-async def schlage_disconnect(request: Request):
-    await hub_of(request).schlage.disconnect()
-    return {"ok": True}
 
 
 class UserPassIn(BaseModel):
@@ -1634,35 +1591,6 @@ async def ai_job_retry(request: Request, job_id: int):
     return {"ok": True}
 
 
-# Smart Life (Tuya): the owner's own Tuya IoT project, linked to their Smart Life account
-class TuyaIn(BaseModel):
-    access_id: str = Field(min_length=10, max_length=64, pattern=r"^[A-Za-z0-9]+$")
-    access_secret: str = Field(min_length=16, max_length=128, pattern=r"^[A-Za-z0-9]+$")
-    region: Literal["us", "us-e", "eu", "eu-w", "in", "cn"] = "us"
-
-
-@app.post("/api/tuya/account")
-async def tuya_connect(request: Request, body: TuyaIn):
-    return await hub_of(request).tuya.connect(body.access_id, body.access_secret, body.region)
-
-
-@app.delete("/api/tuya/account")
-async def tuya_disconnect(request: Request):
-    await hub_of(request).tuya.disconnect()
-    return {"ok": True}
-
-
-class ReversedIn(BaseModel):
-    reversed: bool
-
-
-@app.put("/api/tuya/{device_id}/reversed")
-async def tuya_reversed(request: Request, device_id: str, body: ReversedIn):
-    hub_of(request).tuya.set_reversed(device_id, body.reversed)
-    hub_of(request).invalidate_brand("tuya")
-    return {"ok": True}
-
-
 # Home Assistant: the device layer, and the move of each brand to it (docs/PLAN-HOME-ASSISTANT.md)
 class HaIn(BaseModel):
     url: str = Field(min_length=8, max_length=200, pattern=r"^https?://[^\s/]+(:\d+)?/?$")
@@ -1724,6 +1652,31 @@ async def ha_flow_poll(request: Request, flow_id: str):
     return await hub_of(request).ha_setup.poll(flow_id)
 
 
+# Admin → Home Assistant: start, stop, restart (hub/ha_control.py). A signed-in person only.
+@app.get("/api/admin/ha")
+async def admin_ha_status(request: Request):
+    _email(request)
+    return await hub_of(request).ha_control.status()
+
+
+class HaVmIn(BaseModel):
+    name: str | None = Field(None, max_length=100)
+
+
+@app.put("/api/admin/ha/vm")
+async def admin_ha_vm(request: Request, body: HaVmIn):
+    _email(request)
+    hub_of(request).ha_control.choose(body.name)
+    return {"ok": True}
+
+
+@app.post("/api/admin/ha/{action}")
+async def admin_ha_action(request: Request, action: Literal["start", "stop", "restart"]):
+    who = _email(request)
+    log.warning("%s asked to %s Home Assistant", who, action)
+    return await hub_of(request).ha_control.run(action)
+
+
 @app.delete("/api/ha/flow/{flow_id}")
 async def ha_flow_cancel(request: Request, flow_id: str):
     _email(request)
@@ -1742,6 +1695,8 @@ async def migration_source(request: Request, brand: str, body: SourceIn):
         raise HubError(400, "That brand stays in the hub.")
     if body.source == "ha" and not hub.ha.connected:
         raise HubError(409, "Connect Home Assistant first.")
+    if brand in HA_ONLY_BRANDS:
+        raise HubError(409, "The hub no longer has its own connection for that brand; it comes from Home Assistant.")
     migration.set_source(hub, brand, body.source)
     return {"ok": True}
 

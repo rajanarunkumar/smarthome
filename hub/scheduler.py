@@ -87,8 +87,8 @@ class HubScheduler(Adapter):
 
     async def create_schedule(self, spec: ScheduleIn, device_ids: list[str]) -> list[Schedule]:
         if spec.trigger.type != "time":
-            raise HubError(400, "Sunrise and sunset schedules work only for Kasa and Hue. Pick a time instead.")
-        if any(d.startswith("schlage:") for d in device_ids):
+            raise HubError(400, "The hub runs schedules at set times. For sunrise or sunset, make an automation in Home Assistant.")
+        if any(d.startswith(("schlage:", "ha:lock.")) for d in device_ids):
             raise HubError(400, "Locks can't be scheduled.")
         cur = self.db.execute(
             "INSERT INTO hub_schedules (name, device_ids, action, time, days, enabled) VALUES (?, ?, ?, ?, ?, ?)",

@@ -17,7 +17,7 @@ import time
 from typing import Any
 
 from ..config import Secrets
-from ..models import Device, HubError, StateIn
+from ..models import Device, HubError, Scene, StateIn
 from .base import Adapter
 
 log = logging.getLogger(__name__)
@@ -28,6 +28,8 @@ BRAND_PLATFORMS: dict[str, tuple[str, ...]] = {
     "thinq": ("lg_thinq",), "dyson": ("dyson_local",), "ecovacs": ("ecovacs",), "schlage": ("schlage",), "ring": ("ring",),
     "nest": ("nest",), "lennox": ("lennoxs30",), "tuya": ("tuya",), "rainbird": ("rainbird",), "pentair": ("screenlogic",),
 }
+# Brands the hub has no connector for any more: their devices always come from HA.
+HA_ONLY_BRANDS = {"hue", "kasa", "sonos", "schlage", "lg", "ecovacs", "tuya"}
 CONTROL_DOMAINS = {"light", "switch", "cover", "climate", "lock", "media_player", "vacuum", "fan", "camera"}
 KIND = {"light": "light", "switch": "plug", "cover": "blind", "climate": "thermostat", "lock": "lock",
         "media_player": "speaker", "vacuum": "vacuum", "fan": "purifier", "camera": "camera"}
@@ -261,7 +263,19 @@ class HomeAssistant(Adapter):
 
     def entities_for(self, brand: str) -> list[str]:
         platforms = BRAND_PLATFORMS.get(brand, ())
-        return sorted(eid for eid in self.states if eid.split(".", 1)[0] in CONTROL_DOMAINS and self.platform(eid) in platforms)
+        return sorted(eid for eid in self.states if self.is_device(eid) and self.platform(eid) in platforms)
+
+    def is_device(self, entity_id: str) -> bool:
+        """A thing a person controls: not a setting or diagnostic toggle (Sonos crossfade, a plug's LED), not hidden
+        or disabled in HA, and not a Hue room or zone (HA lists those as lights, which would show every bulb twice
+        and count its power twice)."""
+        if entity_id.split(".", 1)[0] not in CONTROL_DOMAINS:
+            return False
+        reg = self.entities.get(entity_id) or {}
+        if reg.get("entity_category") or reg.get("hidden_by") or reg.get("disabled_by"):
+            return False
+        a = (self.states.get(entity_id) or {}).get("attributes") or {}
+        return not (a.get("is_hue_group") or isinstance(a.get("entity_id"), list))
 
     def _brand_of(self, entity_id: str) -> str | None:
         p = self.platform(entity_id)
@@ -270,19 +284,40 @@ class HomeAssistant(Adapter):
     async def devices(self) -> list[Device]:
         out = []
         for eid in sorted(self.states):
-            domain = eid.split(".", 1)[0]
-            if domain not in CONTROL_DOMAINS or self._brand_of(eid) not in self.moved:
+            if not self.is_device(eid) or self._brand_of(eid) not in self.moved:
                 continue
             out.append(self._to_device(eid))
         return out
+
+    # Scenes (Hue scenes and any other HA scene of a brand served from HA)
+    async def scenes(self) -> list[Scene]:
+        out = []
+        for eid, st in self.states.items():
+            if not eid.startswith("scene.") or self._brand_of(eid) not in self.moved:
+                continue
+            a = st.get("attributes") or {}
+            out.append(Scene(id=f"ha:{eid}", brand=self._brand_of(eid) or "ha", name=a.get("name") or self.name(eid),
+                             group=a.get("group_name") or self.area(eid), dynamic=bool(a.get("is_dynamic")),
+                             active=False))
+        return sorted(out, key=lambda s: ((s.group or ""), s.name))
+
+    async def activate_scene(self, scene_id: str, dynamic: bool) -> None:
+        eid = scene_id.split(":", 1)[1]
+        if eid not in self.states:
+            raise HubError(404, "Unknown scene")
+        if dynamic and self.platform(eid) == "hue":
+            return await self._call({"type": "call_service", "domain": "hue", "service": "activate_scene",
+                                     "target": {"entity_id": eid}, "service_data": {"dynamic": True}})
+        await self.call_service("scene", "turn_on", eid)
 
     def _to_device(self, eid: str) -> Device:
         st = self.states[eid]
         a = st.get("attributes") or {}
         domain, state = eid.split(".", 1)[0], st.get("state")
         online = state not in ("unavailable", "unknown")
+        reg_dev = self.devices_reg.get((self.entities.get(eid) or {}).get("device_id")) or {}
         dev = dict(id=f"ha:{eid}", brand=self._brand_of(eid) or "ha", name=self.name(eid), kind=KIND[domain],
-                   model=(self.devices_reg.get((self.entities.get(eid) or {}).get("device_id")) or {}).get("model"), online=online)
+                   model=reg_dev.get("model"), model_id=reg_dev.get("model_id"), online=online)
         if domain in ("light", "switch", "fan"):
             caps = ["onoff"]
             bri = a.get("brightness")
@@ -320,8 +355,7 @@ class HomeAssistant(Adapter):
         return Device(**dev, media=state, capabilities=[])
 
     def names(self) -> dict[str, str]:
-        return {f"ha:{eid}": self.name(eid) for eid in self.states
-                if eid.split(".", 1)[0] in CONTROL_DOMAINS and self._brand_of(eid) in self.moved}
+        return {f"ha:{eid}": self.name(eid) for eid in self.states if self.is_device(eid) and self._brand_of(eid) in self.moved}
 
     async def set_state(self, device_id: str, state: StateIn) -> None:
         eid = device_id.split(":", 1)[1]

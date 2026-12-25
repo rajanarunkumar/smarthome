@@ -110,6 +110,7 @@ function drawAdmin() {
       <button class="pill" data-data-open>Data</button>
       <button class="pill" data-jobs-open>AI jobs</button>
       <button class="pill" data-profile>What's using CPU?</button>
+      <button class="pill" data-ha-admin>Home Assistant</button>
       <button class="pill danger" data-restart>Restart hub</button>
     </div>
     ${d.backup?.overdue ? `<div class="adm-result bad" role="alert">No good backup to S3 since ${d.backup.last_ok_at ? esc(new Date(d.backup.last_ok_at).toLocaleString()) : "it was set up"}.
@@ -486,3 +487,47 @@ view.addEventListener("click", async (e) => {
     $("#profile-again", sheet).addEventListener("click", () => view.querySelector("[data-profile]")?.click());
   } catch (err) { $(".sheet-body", sheet).innerHTML = `<p class="note">${esc(err.message)}</p>`; }
 });
+
+// ---------- Home Assistant: start, stop, restart (its UTM virtual machine on this Mac) ----------
+view.addEventListener("click", (e) => { if (e.target.closest("[data-ha-admin]")) openHaAdmin(); });
+
+async function openHaAdmin(message) {
+  if (!sheet.open || !$(".ha-admin", sheet)) openSheet("Home Assistant", `<div class="ha-admin"><p class="note">Checking…</p></div>`);
+  let st;
+  try { st = await api("GET", "/api/admin/ha"); }
+  catch (err) { $(".ha-admin", sheet).innerHTML = `<p class="note">${esc(err.message)}</p>`; return; }
+  const vm = st.vm;
+  const running = vm ? vm.status === "started" : st.connected;
+  const state = st.busy ? `${st.busy === "stop" ? "Stopping" : st.busy === "start" ? "Starting" : "Restarting"}…`
+    : st.connected ? `Running · ${esc(st.version || "")}` : running ? "Starting up, or not answering" : "Stopped";
+  const named = st.machines.filter((m) => /home assistant/i.test(m.name));
+  $(".ha-admin", sheet).innerHTML = `
+    ${message ? `<div class="adm-result" role="status">${esc(message)}</div>` : ""}
+    <div class="card">
+      <div class="row"><div class="main"><span class="name">${dot(st.connected ? "ok" : running ? "warn" : "bad")} ${state}</span>
+        <span class="sub wrap">${esc(st.url || "Not connected in Settings")}${st.connected ? ` · ${st.entities} entities` : ""}${vm ? ` · machine “${esc(vm.name)}” ${esc(vm.status)}` : ""}${st.error ? ` · ${esc(st.error)}` : ""}</span></div></div>
+      ${st.machines.length > 1 ? `<div class="row"><label class="inline"><span class="sub">Home Assistant machine</span>
+        <select id="ha-vm">${st.saved_vm ? "" : `<option value="">Automatic${vm ? ` (${esc(vm.name)})` : ""}</option>`}${st.machines.map((m) => `
+          <option value="${esc(m.name)}" ${st.saved_vm === m.name ? "selected" : ""}>${esc(m.name)} · ${esc(m.status)}</option>`).join("")}</select></label></div>` : ""}
+    </div>
+    <div class="inline">
+      <button class="pill primary" data-ha-act="start" ${running || st.busy || !st.utm ? "disabled" : ""}>Start</button>
+      <button class="pill" data-ha-act="restart" ${!running || st.busy ? "disabled" : ""}>Restart</button>
+      <button class="pill danger" data-ha-act="stop" ${!running || st.busy || !st.utm ? "disabled" : ""}>Stop</button>
+      <a class="pill" href="${esc(st.url || "#")}" target="_blank" rel="noopener">Open Home Assistant</a>
+    </div>
+    <p class="note">Restart restarts Home Assistant itself (about a minute). Stop shuts Home Assistant down cleanly and powers its
+      machine off; devices it runs stop responding until you start it again. Start boots the machine in UTM.
+      ${named.length > 1 && !st.saved_vm ? " More than one machine has “Home Assistant” in its name: the running one is used." : ""}</p>`;
+  $("#ha-vm", sheet)?.addEventListener("change", async (e) => {
+    try { await api("PUT", "/api/admin/ha/vm", { name: e.target.value || null }); openHaAdmin("Saved."); } catch (err) { toast(err.message); }
+  });
+  sheet.querySelectorAll("[data-ha-act]").forEach((b) => b.addEventListener("click", async () => {
+    const act = b.dataset.haAct;
+    if (act === "stop" && !confirm("Stop Home Assistant? Devices it runs won't respond until it's started again.")) return;
+    sheet.querySelectorAll("[data-ha-act]").forEach((x) => (x.disabled = true));
+    b.textContent = { start: "Starting…", stop: "Stopping…", restart: "Restarting…" }[act];
+    try { const r = await api("POST", `/api/admin/ha/${act}`); openHaAdmin(r.message); }
+    catch (err) { toast(err.message); openHaAdmin(); }
+  }));
+}

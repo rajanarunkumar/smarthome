@@ -43,7 +43,7 @@ async function openMigration() {
       const [cls, label] = MIGRATION_STATE(r);
       return `<div class="card mig ${cls}">
         <div class="row"><div class="main"><span class="name">${esc(r.label)}</span>
-          <span class="sub wrap">${esc(label)}${r.stays ? ` · ${esc(r.note || "")}` : r.hub_devices != null ? ` · hub ${r.hub_devices} device(s), Home Assistant found ${r.matched} of them${r.ha_entities ? ` (${r.ha_entities} entities)` : ""}` : ""}</span></div></div>
+          <span class="sub wrap">${esc(label)}${r.stays ? ` · ${esc(r.note || "")}` : r.ha_only ? ` · ${r.ha_entities} device(s) from Home Assistant; the hub's own connection was removed` : r.hub_devices != null ? ` · hub ${r.hub_devices} device(s), Home Assistant found ${r.matched} of them${r.ha_entities ? ` (${r.ha_entities} entities)` : ""}` : ""}</span></div></div>
         ${r.stays ? "" : `
         ${r.unmatched?.length && r.ha_entities ? `<div class="row"><span class="sub wrap">Not matched by name yet: ${esc(r.unmatched.join(", "))}. Rename them in Home Assistant to match, or ignore if they're gone.</span></div>` : ""}
         ${r.moved || !r.setup ? "" : `<div class="row"><span class="sub wrap">${setupLine(r.setup)}</span>
