@@ -19,6 +19,17 @@ from datetime import date, timedelta
 BALANCE_F = 65.0
 WARM_F = 68.0          # days this warm need no heat: their gas is the always-on use
 MIN_FIT_DAYS = 10
+IMPOSSIBLE_CCF = 50    # a house doesn't burn this much in a day; with Atmos it means a meter swap or a reading reset
+
+
+def plausible(rows: list[dict]) -> tuple[list[dict], list[dict]]:
+    """(usable days, set-aside days). A day is set aside when it's over IMPOSSIBLE_CCF and over 15 times the
+    house's typical day, as when a new meter's first reading lands on one day."""
+    if not rows:
+        return [], []
+    typical = statistics.median(r["ccf"] for r in rows) or 1.0
+    limit = max(IMPOSSIBLE_CCF, 15 * typical)
+    return [r for r in rows if r["ccf"] <= limit], [r for r in rows if r["ccf"] > limit]
 
 
 class GasStore:
@@ -79,6 +90,7 @@ def fit(rows: list[dict]) -> dict | None:
 
 def build_gas(rows: list[dict], tmean: dict[str, float], heat_minutes: dict[str, float], days: int, today: date) -> dict:
     """The Gas view: daily series, the always-on / heating split, and suggestions."""
+    rows, odd = plausible(rows)
     for r in rows:   # Atmos's own average temperature for the day, else the hub's weather
         r["temp"] = r.get("avg_temp_f") if r.get("avg_temp_f") is not None else tmean.get(r["day"])
     if not rows:
@@ -155,5 +167,9 @@ def build_gas(rows: list[dict], tmean: dict[str, float], heat_minutes: dict[str,
                              f"(about {per_hour * 103.7:.0f},000 BTU an hour)."
                              + (f" It's {drift:.0%} more per hour in the later days: check the filter and have the burner looked at."
                                 if drift > 0.2 else "")})
+    if odd:
+        recs.append({"level": "good", "title": f"{len(odd)} reading{'s' if len(odd) > 1 else ''} from Atmos set aside",
+                     "text": "; ".join(f"{r['day']}: {r['ccf']:,.0f} CCF" for r in odd[:3])
+                             + ". More than a house can burn in a day, as when a meter is swapped or its reading reset. Left out of every figure here."})
     return {"has_gas": True, "series": series, "recommendations": recs, "model": model, "summary": summary,
             "days": days, "first_day": rows[0]["day"], "stored_days": len(rows)}

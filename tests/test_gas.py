@@ -130,3 +130,12 @@ def test_routes(tmp_path, monkeypatch):
         g = client.get("/api/gas?days=28", headers=token).json()
         assert g["has_gas"] and len(g["series"]) == 28
         assert client.post("/api/atmos/account", json={"username": "me@example.com", "password": "x", "account": "abc"}, headers=token).status_code == 422
+
+
+def test_impossible_days_are_set_aside():
+    today = date(2026, 12, 25)
+    rows = history(today=today)
+    rows[-3]["ccf"] = 8818.0                                   # a new meter's first reading
+    g = build_gas(rows, {}, {}, 28, today)
+    assert all(r["ccf"] < 100 for r in g["series"]) and g["summary"]["total_ccf"] < 200
+    assert any("set aside" in r["title"] and "8,818" in r["text"] for r in g["recommendations"])
