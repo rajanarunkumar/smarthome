@@ -85,10 +85,10 @@ def test_the_warmer_does_nothing_while_nobody_uses_the_app(env, monkeypatch):
     assert warmed == []
     sleeps.clear()
     hub.note_use()
-    monkeypatch.setattr(hub, "active_adapters", lambda: [hub.kasa, hub.thinq])
+    monkeypatch.setattr(hub, "active_adapters", lambda: [hub.dyson, hub.thinq])
     hub.device_cache.put("thinq", [])                                       # cloud brand loaded just now
     asyncio.run(run())
-    assert warmed and all(w == ["kasa"] for w in warmed)                    # local every 15 s, cloud only after 60 s
+    assert warmed and all(w == ["dyson"] for w in warmed)                    # local every 15 s, cloud only after 60 s
 
 
 def test_a_brand_not_read_this_time_is_not_marked_off(tmp_path):

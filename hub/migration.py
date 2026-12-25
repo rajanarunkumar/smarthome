@@ -9,7 +9,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from .adapters.ha_adapter import BRAND_PLATFORMS, norm
+from .adapters.ha_adapter import BRAND_PLATFORMS, HA_ONLY_BRANDS, norm
+
+LABEL = {"hue": "Hue", "kasa": "Kasa", "sonos": "Sonos", "schlage": "Schlage", "lg": "LG TV", "ecovacs": "Ecovacs", "tuya": "Smart Life"}
 
 # brand -> (what HA asks for, steps). Order = the order to move them in.
 GUIDE: dict[str, tuple[str, str]] = {
@@ -67,6 +69,12 @@ def report(hub: Any) -> dict:
     for brand, (needs, steps) in GUIDE.items():
         adapter = next((a for a in hub.adapters if a.brand == brand), None)
         if adapter is None:
+            if brand in HA_ONLY_BRANDS:          # the hub's connector was removed: HA is the only source
+                ents = ha.entities_for(brand) if ha.connected else []
+                rows.append({"brand": brand, "label": LABEL.get(brand, brand), "stays": False, "moved": True, "source": "ha",
+                             "hub_devices": None, "hub_connected": False, "ha_entities": len(ents), "matched": 0, "unmatched": [],
+                             "needs": needs, "steps": steps, "hints": [], "platforms": list(BRAND_PLATFORMS.get(brand, ())),
+                             "ha_only": True})
             continue
         hub_devices = [d for d in hub.last_devices.values() if d.brand == brand and not d.id.startswith("ha:")] or \
             list(hub.device_cache.get_if_present(brand) or [])

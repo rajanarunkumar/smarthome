@@ -251,18 +251,6 @@ def test_watts_reported_by_a_device_are_used_instead_of_guessing():
     assert dryer["status"] == "entered" and dryer["kw"] == 4.8
 
 
-def test_kasa_plugs_with_energy_monitoring_report_watts():
-    from kasa import Module
-
-    from hub.adapters.kasa_adapter import KasaAdapter
-    energy = SimpleNamespace(current_consumption=61.24, consumption_today=0.83)
-    plug = SimpleNamespace(alias="TV corner", model="KP125M", is_on=True, modules={Module.Energy: energy})
-    plain = SimpleNamespace(alias="Lamp", model="HS103", is_on=True, modules={})
-    a = KasaAdapter()
-    a._is_dimmer = lambda dev: False
-    with_energy, without = a._to_device("kasa:1", plug), a._to_device("kasa:2", plain)
-    assert with_energy.watts == 61.2 and {"label": "Today", "value": "0.83 kWh"} in with_energy.details
-    assert without.watts is None and without.details == []
 
 
 def test_always_on_appliances_come_out_of_everything_else():

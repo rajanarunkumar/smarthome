@@ -12,6 +12,8 @@ from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from typing import Iterable
 
+from .ids import new_id
+
 GALLONS_PER_SQFT_INCH = 0.623   # 1 inch of water over 1 sq ft
 TURF_KC = 0.7                   # crop coefficient for warm-season turf (Bermuda, St. Augustine)
 EFFECTIVE_RAIN = 0.8            # share of rain the soil keeps
@@ -46,8 +48,8 @@ class HistoryStore:
     def log_run(self, started: datetime, zone: int, minutes: float, source: str = "controller") -> None:
         if minutes < 0.5:
             return  # a blip, not a run
-        self.db.execute("INSERT INTO watering (started, zone, minutes, source) VALUES (?, ?, ?, ?)",
-                        (started.isoformat(timespec="minutes"), zone, round(minutes, 1), source))
+        self.db.execute("INSERT INTO watering (id, started, zone, minutes, source) VALUES (?, ?, ?, ?, ?)",
+                        (new_id(), started.isoformat(timespec="minutes"), zone, round(minutes, 1), source))
         self.db.commit()
 
     def put_water_hourly(self, rows: Iterable[tuple[str, float]]) -> None:
@@ -73,8 +75,8 @@ class HistoryStore:
         """Swap in runs reconstructed from the controller's programs for days before the hub was watching."""
         self.db.execute("DELETE FROM watering WHERE source = 'inferred' AND started >= ? AND started < ?",
                         (first_day.isoformat(), (last_day + timedelta(days=1)).isoformat()))
-        self.db.executemany("INSERT INTO watering (started, zone, minutes, source) VALUES (?, ?, ?, 'inferred')",
-                            [(r["started"], r["zone"], r["minutes"]) for r in runs])
+        self.db.executemany("INSERT INTO watering (id, started, zone, minutes, source) VALUES (?, ?, ?, ?, 'inferred')",
+                            [(new_id(), r["started"], r["zone"], r["minutes"]) for r in runs])
         self.db.commit()
 
     def first_observed_run(self) -> str | None:

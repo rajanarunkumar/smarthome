@@ -52,6 +52,7 @@ class Secrets:
         self._lock = threading.RLock()
         self._data: dict[str, Any] = {}
         self._seen = None  # (mtime_ns, size) of the file as last read or written
+        self.listeners: list = []  # called with the key after every change (sync shares it with the other hubs)
         self._load()
 
     # Reading
@@ -100,6 +101,11 @@ class Secrets:
                     self._data = data
             self._data[key] = value
             self._save()
+        for listener in list(self.listeners):
+            try:
+                listener(key)
+            except Exception as exc:  # noqa: BLE001 - a listener must never lose a saved setting
+                log.warning("Settings listener for %s: %s", key, exc)
 
     def _save(self) -> None:
         tmp = self.path.with_name(self.path.name + ".tmp")

@@ -75,6 +75,7 @@ class SmartMeterTexasAdapter(Adapter):
 
     def __init__(self, secrets: Secrets) -> None:
         self.secrets = secrets
+        self.may_poll = lambda: True   # with replica hubs only the leader reads the meter
         self._session: Any = None
         self._client: Any = None
         self._meters: list[Any] = []
@@ -152,6 +153,8 @@ class SmartMeterTexasAdapter(Adapter):
 
     def _kick(self) -> None:
         """Start a background refresh if one isn't running."""
+        if not self.may_poll():
+            return
         if self._refresh is None or self._refresh.done():
             self._refresh = asyncio.create_task(self._refresh_safely())
 

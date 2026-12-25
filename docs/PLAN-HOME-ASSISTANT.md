@@ -1,8 +1,11 @@
 # Plan: Home Assistant runs the devices, the hub keeps the insights
 
-Status: decided 2026-11-26, being built. **Built so far:** the hub's Home Assistant connection
+Status: decided 2026-11-26, being built. **v0.5.0 (24 Dec):** Hue, Kasa, Sonos, Schlage, LG TV, Ecovacs and Smart Life
+are served only by HA (`HA_ONLY_BRANDS`); their hub connectors are deleted. Rain Bird and LG ThinQ stay in the hub for
+insights. Ring, Nest, Lennox, Dyson and Govee cloud move once they're set up in HA. **Built so far:** the hub's Home Assistant connection
 (`hub/adapters/ha_adapter.py`: WebSocket, registries, live state changes, service calls) and the checklist
-(`hub/migration.py`, Settings → Home Assistant → Move to Home Assistant…). **Next:** Rain Bird run logging from HA
+(`hub/migration.py`, Settings → Home Assistant → Move to Home Assistant…), and adding each integration to HA from
+the hub through HA's config flows (`hub/ha_setup.py`). **Next:** Rain Bird run logging from HA
 events, matching history across the id change (`kasa:…` → `ha:light.…`), then deleting moved adapters. Decisions:
 1. **HA runs in a virtual machine on the Mac** (setup below).
 2. **Alexa and Google: the free manual setup** (what it needs is below).

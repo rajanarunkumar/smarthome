@@ -316,7 +316,7 @@ function renderRooms() {
   let html = `<p class="summary">${esc(homeSummary())}</p>`;
   for (const { room, devices } of groups) if (devices.length) html += section(room.name, devices, room.id);
   if (unassigned.length) html += section("No room yet", unassigned, null) + `<p class="note">Tap a device to rename it or put it in a room.</p>`;
-  if (!state.devices.length) html = `<p class="empty">Looking for devices… Kasa, Sonos and Govee appear on their own; pair the Hue Bridge and LG TV in Settings.</p>`;
+  if (!state.devices.length) html = `<p class="empty">Looking for devices… Hue, Kasa, Sonos and Schlage come from Home Assistant (Settings → Home Assistant); Govee appears on its own.</p>`;
   setView(html + errorsHtml());
 }
 
@@ -427,7 +427,7 @@ function openDevice(id) {
     .join("");
   const caps = new Set(d.capabilities);
   openSheet(d.name, `
-    <label class="field"><span>${HUB_NAMED.has(d.brand) ? "Name" : `Name (also changes it in the ${esc(BRAND[d.brand] || d.brand)} app)`}</span>
+    <label class="field"><span>${HUB_NAMED.has(d.brand) || d.id.startsWith("ha:") ? "Name" : `Name (also changes it in the ${esc(BRAND[d.brand] || d.brand)} app)`}</span>
       <input type="text" id="f-name" value="${esc(d.name)}" maxlength="32"></label>
     <label class="field"><span>Room</span><select id="f-room">${roomOptions}</select></label>
     ${caps.has("playback") && d.on !== false || d.kind === "speaker" ? `<div class="field"><span id="f-media">${esc(d.media || (d.kind === "tv" ? "TV" : "Nothing playing"))}</span>
@@ -478,9 +478,7 @@ function openDevice(id) {
       <button class="pill" id="f-snap">Take a snapshot</button><div id="f-snap-img"></div></div>` : ""}
     ${caps.has("events") ? `<div class="field"><span>Recent events</span><div class="card" id="f-events"><div class="row"><span class="sub">Loading…</span></div></div></div>` : ""}
     ${caps.has("position") ? `<label class="field"><span>Position <b id="f-pos-v">${d.level ?? 0}% open</b></span>
-      <input type="range" id="f-pos" min="0" max="100" step="5" value="${d.level ?? 0}"></label>
-      <label class="field inline"><span>Reversed (open shows as closed)</span>
-        <span class="switch"><input type="checkbox" id="f-rev"><span></span></span></label>` : ""}
+      <input type="range" id="f-pos" min="0" max="100" step="5" value="${d.level ?? 0}"></label>` : ""}
     ${caps.has("level") && !caps.has("blind") ? `<label class="field"><span>Fan speed <b id="f-level-v">${d.level ?? "Auto"}</b></span>
       <input type="range" id="f-level" min="1" max="${d.level_max ?? 10}" value="${d.level ?? 5}"></label>` : ""}
     ${d.details.length ? `<div class="field"><span>${d.kind === "sprinkler" ? "Programs on the controller" : "Readings"}</span><div class="card">${d.details.map((x) => `
@@ -542,10 +540,6 @@ function openDevice(id) {
   }
   $("#f-pos", sheet)?.addEventListener("input", (e) => { $("#f-pos-v", sheet).textContent = `${e.target.value}% open`; });
   $("#f-pos", sheet)?.addEventListener("change", (e) => send({ position: Number(e.target.value) }));
-  $("#f-rev", sheet)?.addEventListener("change", async (e) => {
-    try { await api("PUT", `/api/tuya/${encodeURIComponent(id)}/reversed`, { reversed: e.target.checked }); toast("Saved: the position will refresh in a moment"); }
-    catch (err) { toast(err.message); }
-  });
   $("#f-level", sheet)?.addEventListener("input", (e) => {
     $("#f-level-v", sheet).textContent = e.target.value;
     send({ level: Number(e.target.value) });
@@ -633,7 +627,7 @@ function sceneHue(name) {
 
 function renderScenes() {
   if (!state.scenes.length) {
-    setView(`<p class="empty">No scenes yet. Hue scenes appear here after you pair the Hue Bridge in Settings.</p>`);
+    setView(`<p class="empty">No scenes yet. Hue scenes come from Home Assistant once it's connected in Settings.</p>`);
     return;
   }
   const groups = {};
@@ -719,7 +713,7 @@ function renderSchedules() {
     <div class="section-title"><span>All schedules</span>
       <span class="actions"><button class="pill primary" id="new-sched">New schedule</button></span></div>
     ${rows ? `<div class="card">${rows}</div>` : `<p class="empty">No schedules yet.</p>`}
-    <p class="note">Kasa and Hue schedules are saved on the device, so they run even when the Mac is off. Schedules marked “Hub (this Mac)” run only while the hub is running.</p>
+    <p class="note">Schedules here run in the hub, so the Mac must be awake. For schedules that run without the Mac, or at sunrise and sunset, use automations in Home Assistant.</p>
     ${errorsHtml()}`;
   $("#new-sched").addEventListener("click", openNewSchedule);
 }
@@ -741,7 +735,7 @@ view.addEventListener("click", async (e) => {
 });
 
 function openNewSchedule() {
-  // Kasa and Hue keep schedules on the device; other on/off devices are scheduled by the hub.
+  // Every on/off device can be scheduled; the hub runs the schedule.
   const devices = state.devices.filter((d) => d.online && d.kind !== "lock"
     && (d.capabilities.includes("schedule") || d.capabilities.includes("onoff")));
   openSheet("New schedule", `
@@ -752,12 +746,12 @@ function openNewSchedule() {
       <select id="s-on"><option value="1">Turn on</option><option value="0">Turn off</option></select>
       <input type="number" id="s-bri" min="1" max="100" placeholder="Brightness or volume % (optional)"></div></div>
     <div class="field"><span>When</span><div class="inline">
-      <select id="s-type"><option value="time">At a time</option><option value="sunset">Sunset</option><option value="sunrise">Sunrise</option></select>
+      <select id="s-type"><option value="time">At a time</option></select>
       <input type="time" id="s-time" value="07:00">
       <input type="number" id="s-offset" value="0" min="-180" max="180" title="Minutes after (negative for before)" hidden></div></div>
     <div class="field"><span>Days</span><div class="chips">${DAYS.map((d) => `
       <label class="chip"><input type="checkbox" name="s-day" value="${d}" checked><span>${DAY_LABEL[d]}</span></label>`).join("")}</div></div>
-    <p class="note">Kasa plugs support times, sunrise and sunset. The Hue Bridge supports set times. Sonos speakers get an alarm on the speaker for "Turn on" at a set time (plays the Sonos chime for an hour). Other devices (pool pump, Govee, Dyson, Sonos…) use set times and run in the hub, so the Mac must be awake. Locks can't be scheduled.</p>
+    <p class="note">Runs in the hub at the set time, so the Mac must be awake. Locks can't be scheduled. For sunrise and sunset, use a Home Assistant automation.</p>
     <button class="pill primary" id="s-save">Save schedule</button>`);
 
   const type = $("#s-type", sheet);
@@ -794,21 +788,16 @@ function openNewSchedule() {
 
 // ---------- settings ----------
 function renderSettings() {
-  const hue = state.hue || {};
-  const lg = state.status?.lg || {};
   const count = (brand) => state.status?.[brand]?.devices ?? 0;
   const govee = state.status?.govee || {};
   const dyson = state.status?.dyson || {};
-  const ecovacs = state.status?.ecovacs || {};
   const pentair = state.status?.pentair || {};
-  const schlage = state.status?.schlage || {};
   const smt = state.status?.smt || {};
   const water = state.status?.water || {};
   const rainbird = state.status?.rainbird || {};
   const ring = state.status?.ring || {};
   const nest = state.status?.nest || {};
   const lennox = state.status?.lennox || {};
-  const tuya = state.status?.tuya || {};
   const accountCard = (name, st, form, about, connectedText, key = name.toLowerCase(), extra = "") => `
     <div class="section-title"><span>${esc(name)}</span></div>
     <div class="card">${st.available === false ? `
@@ -838,20 +827,6 @@ function renderSettings() {
         ${hint.get() ? "" : `<button class="pill primary" id="add-passkey">Turn on</button>`}</div>
     </div>` : "";
   view.innerHTML = account + haSettingsCard() + `
-    <div class="section-title"><span>Philips Hue</span></div>
-    <div class="card"><div class="row"><div class="main">
-      <span class="name">${hue.paired ? "Hue Bridge paired" : "Hue Bridge not paired"}</span>
-      <span class="sub">${hue.paired ? "Lights, scenes and schedules are available." : "Press the round button on the bridge, then tap Pair."}</span>
-    </div><button class="pill ${hue.paired ? "" : "primary"}" id="hue-pair">${hue.paired ? "Pair again" : "Pair"}</button></div></div>
-
-    <div class="section-title"><span>LG TV</span></div>
-    <div class="card"><div class="row"><div class="main">
-      <span class="name">${lg.paired ? `Connected${lg.model ? ` (${esc(lg.model)})` : ""}` : "Not connected"}</span>
-      <span class="sub wrap">${lg.available === false ? "Needs Python 3.12 on the hub Mac. See the README."
-        : lg.paired ? (lg.wake_on_lan ? "The hub can turn the TV on and off." : "The hub can turn the TV off. To turn it on too, connect again while the TV is on.")
-        : "Turn the TV on, tap Connect, then choose Accept on the TV with the remote within 30 seconds."}</span>
-    </div>${lg.available === false ? "" : `<button class="pill ${lg.paired ? "" : "primary"}" id="lg-pair">${lg.paired ? "Connect again" : "Connect"}</button>`}</div></div>
-
     <div class="section-title"><span>Govee account</span></div>
     <div class="card">${govee.account ? `
       <div class="row"><div class="main"><span class="name">Connected</span>
@@ -887,19 +862,6 @@ function renderSettings() {
       "Purifiers and fans, controlled directly on your Wi‑Fi. If you sign in to Dyson with Google or Apple you have no password: use the sticker on the device (its Wi‑Fi name and password). Nothing from your Dyson account is needed or stored.",
       `${dyson.online ?? 0} of ${count("dyson")} on the network`, "dyson",
       `<button class="pill" id="dyson-add">Add device</button>`)}
-    ${accountCard("Ecovacs", ecovacs, `
-      <div class="row key-row"><input type="email" id="ecovacs-email" placeholder="Ecovacs email" autocomplete="off">
-        <input type="password" id="ecovacs-pw" placeholder="Password" autocomplete="off">
-        <input type="text" id="ecovacs-country" class="country" value="US" maxlength="2" aria-label="Country code">
-        <button class="pill primary" id="ecovacs-on">Connect</button></div>`,
-      "Deebot robot vacuums: clean, pause, return to the dock, battery. The hub keeps a hash of the password, not the password.",
-      `${count("ecovacs")} robot(s)`)}
-    ${accountCard("Schlage", schlage, `
-      <div class="row key-row"><input type="email" id="schlage-email" placeholder="Schlage Home email" autocomplete="off">
-        <input type="password" id="schlage-pw" placeholder="Password" autocomplete="off">
-        <button class="pill primary" id="schlage-on">Connect</button></div>`,
-      "Encode Wi‑Fi locks: lock, unlock, who used it last, battery. Schlage needs the password kept on the hub Mac, so share your lock with a second Schlage account in the Schlage Home app and use that one here.",
-      `${count("schlage")} lock(s)`)}
     ${accountCard("Ring", ring, ring.waiting_for_code ? `
       <div class="row key-row"><input type="text" inputmode="numeric" id="ring-code" placeholder="Code Ring sent you" autocomplete="one-time-code">
         <button class="pill primary" id="ring-verify">Connect</button></div>` : `
@@ -908,14 +870,6 @@ function renderSettings() {
         <button class="pill primary" id="ring-on">Continue</button></div>`,
       "Doorbells and cameras: latest ring and motion, event history, snapshots, motion detection, lights and siren. Ring then texts or emails a code. The hub keeps Ring's token, not your password.",
       `${count("ring")} doorbell(s) and camera(s)${ring.error ? ` · ${esc(ring.error)}` : ""}`)}
-    ${accountCard("Smart Life", tuya, `
-      <div class="row key-row"><input type="text" id="tuya-id" placeholder="Access ID" autocomplete="off" spellcheck="false">
-        <input type="password" id="tuya-secret" placeholder="Access Secret" autocomplete="off">
-        <select id="tuya-region" aria-label="Data center"><option value="us">Western America</option><option value="us-e">Eastern America</option>
-          <option value="eu">Central Europe</option><option value="eu-w">Western Europe</option><option value="in">India</option><option value="cn">China</option></select>
-        <button class="pill primary" id="tuya-on">Connect</button></div>`,
-      "Blinds and curtains (open, close, stop, position), plus Smart Life plugs, switches and lights. Uses your own free Tuya developer project linked to your Smart Life account; see README → Smart Life for the 10-minute setup. No password is stored.",
-      `${count("tuya")} device(s)${tuya.blinds ? `, ${tuya.blinds} blind(s)` : ""}${tuya.error ? ` · ${esc(tuya.error)}` : ""}`, "tuya")}
     ${accountCard("Lennox iComfort", lennox, `
       <div class="row key-row"><input type="email" id="lennox-email" placeholder="iComfort email" autocomplete="off">
         <input type="password" id="lennox-pw" placeholder="Password" autocomplete="off">
@@ -979,15 +933,14 @@ function renderSettings() {
       "Daily water use from <b>My Water Advisor 2</b>, the City of McKinney's meter portal. Read only.",
       `${count("water")} meter(s)`, "water")}
 
-    <div class="section-title"><span>Found automatically</span></div>
-    <div class="card">
-      <div class="row"><div class="main"><span class="name">Kasa</span><span class="sub">${count("kasa")} plug(s) and dimmer(s)</span></div></div>
-      <div class="row"><div class="main"><span class="name">Sonos</span><span class="sub">${count("sonos")} speaker(s)</span></div></div>
-      ${govee.account ? "" : `<div class="row"><div class="main"><span class="name">Govee</span><span class="sub wrap">${count("govee")} light(s). Without the account, a light only shows up after you turn on <b>LAN Control</b> for it in the Govee app.</span></div></div>`}
-    </div>
+    ${govee.account ? "" : `<div class="section-title"><span>Found automatically</span></div>
+    <div class="card"><div class="row"><div class="main"><span class="name">Govee</span><span class="sub wrap">${count("govee")} light(s). Without the account, a light only shows up after you turn on <b>LAN Control</b> for it in the Govee app.</span></div></div></div>`}
 
     <div class="section-title"><span>Backup to your S3 bucket</span></div>
     <div class="card" id="backup-card"><div class="row"><span class="sub">Loading…</span></div></div>
+
+    <div class="section-title"><span>Replica hubs</span></div>
+    <div class="card" id="sync-card"><div class="row"><span class="sub">Loading…</span></div></div>
 
     <div class="section-title"><span>Stored on this Mac</span></div>
     <div class="card" id="storage-card"><div class="row"><span class="sub">Loading…</span></div></div>
@@ -1007,15 +960,11 @@ function renderSettings() {
 
   loadStorage();
   loadBackup();
+  loadSync();
   $("#sign-out")?.addEventListener("click", signOut);
   $("#add-passkey")?.addEventListener("click", async (e) => {
     e.target.disabled = true;
     if (await registerPasskey()) render(true); else e.target.disabled = false;
-  });
-  $("#hue-pair").addEventListener("click", async (e) => {
-    e.target.disabled = true;
-    try { await api("POST", "/api/hue/pair"); toast("Hue Bridge paired"); render(true); }
-    catch (err) { toast(err.message); e.target.disabled = false; }
   });
   const accountButton = (btnId, run, done) => $(btnId)?.addEventListener("click", async (e) => {
     e.target.disabled = true;
@@ -1044,12 +993,8 @@ function renderSettings() {
     () => "Check your email for Dyson's code");
   accountButton("#dyson-verify", () => api("POST", "/api/dyson/account", { code: val("#dyson-code"), password: $("#dyson-pw").value }),
     (r) => `Dyson connected: ${r.devices} device(s)`);
-  accountButton("#ecovacs-on", () => api("POST", "/api/ecovacs/account", { email: val("#ecovacs-email"), password: $("#ecovacs-pw").value, country: (val("#ecovacs-country") || "US").toUpperCase() }),
-    (r) => `Ecovacs connected: ${r.devices} robot(s)`);
   accountButton("#pentair-on", () => api("POST", "/api/pentair/account", { email: val("#pentair-email"), password: $("#pentair-pw").value }),
     (r) => `Pentair connected: ${r.devices} device(s)`);
-  accountButton("#schlage-on", () => api("POST", "/api/schlage/account", { email: val("#schlage-email"), password: $("#schlage-pw").value }),
-    (r) => `Schlage connected: ${r.devices} lock(s)`);
   accountButton("#smt-on", () => api("POST", "/api/smt/account", { username: val("#smt-user"), password: $("#smt-pw").value }),
     (r) => `Smart Meter Texas connected: ${r.devices} meter(s)`);
   accountButton("#water-on", () => api("POST", "/api/water/account", { username: val("#water-user"), password: $("#water-pw").value }),
@@ -1098,8 +1043,6 @@ function renderSettings() {
     return r;
   }, (r) => r.needs_code ? "Enter the code Ring sent you" : `Ring connected: ${r.devices} device(s)`);
   bindHaSettings(accountButton);
-  accountButton("#tuya-on", () => api("POST", "/api/tuya/account", { access_id: val("#tuya-id"), access_secret: $("#tuya-secret").value.trim(), region: $("#tuya-region").value }),
-    (r) => `Smart Life connected: ${r.devices} device(s)`);
   accountButton("#lennox-on", () => api("POST", "/api/lennox/account", { email: val("#lennox-email"), password: $("#lennox-pw").value, ip: val("#lennox-ip") || null }),
     (r) => `Lennox connected: ${r.devices} zone(s)`);
   accountButton("#ring-verify", () => api("POST", "/api/ring/account", { code: val("#ring-code") }),
@@ -1116,18 +1059,9 @@ function renderSettings() {
     try { location.href = (await api("POST", "/api/nest/link")).url; }
     catch (err) { toast(err.message); e.target.disabled = false; }
   });
-  for (const b of ["dyson", "ecovacs", "pentair", "schlage", "smt", "water", "rainbird", "ring", "nest", "lennox", "tuya"]) accountButton(`#${b}-off`, () => api("DELETE", `/api/${b}/account`), () => `${BRAND[b]} disconnected`);
+  for (const b of ["dyson", "pentair", "smt", "water", "rainbird", "ring", "nest", "lennox"]) accountButton(`#${b}-off`, () => api("DELETE", `/api/${b}/account`), () => `${BRAND[b]} disconnected`);
   accountButton("#govee-off", () => api("DELETE", "/api/govee/account"), () => "Govee account disconnected");
   accountButton("#thinq-off", () => api("DELETE", "/api/thinq/account"), () => "LG ThinQ disconnected");
-  $("#lg-pair")?.addEventListener("click", async (e) => {
-    e.target.disabled = true;
-    e.target.textContent = "Accept on the TV…";
-    try {
-      const r = await api("POST", "/api/lgtv/pair", {});
-      toast(r.wake_on_lan ? "LG TV connected" : "LG TV connected (turning it on needs another Connect while it's on)");
-      render(true);
-    } catch (err) { toast(err.message); e.target.disabled = false; e.target.textContent = "Connect"; }
-  });
   $("#add-room").addEventListener("click", async () => {
     const name = $("#new-room").value.trim();
     if (!name) return;
@@ -1578,6 +1512,109 @@ async function loadBackup() {
       } catch (err) { toast(err.message); e.target.disabled = false; e.target.textContent = "Connect and back up now"; }
     });
   }
+}
+
+// ---------- replica hubs (hub/sync.py) ----------
+let syncDraft = {};
+const SYNC_FIELDS = ["sy-peer", "sy-key", "sy-name", "sy-addr"];
+
+async function loadSync() {
+  const box = $("#sync-card");
+  if (!box) return;
+  let s;
+  try { s = await api("GET", "/api/sync"); } catch (err) { box.innerHTML = `<div class="row"><span class="sub">${esc(err.message)}</span></div>`; return; }
+  if (!box.isConnected) return;
+  const ago = (t) => { if (!t) return "never"; const m = Math.round((Date.now() / 1000 - t) / 60); return m < 1 ? "just now" : m < 60 ? `${m} min ago` : `${Math.round(m / 60)} h ago`; };
+  if (s.enabled) {
+    const lead = s.role === "leader";
+    box.innerHTML = `
+      <div class="row"><div class="main"><span class="name">${esc(s.name)} · ${lead ? "leader" : "replica"}</span>
+        <span class="sub wrap">${esc(s.address || "")}<br>${lead ? "This hub runs the schedules, sprinkler programs, flow tests, backups and data collection." :
+          `${esc(s.leader?.name || "Another hub")} runs the schedules and collection; this hub serves the app and takes over if it stops.`}</span></div></div>
+      ${s.peers.map((p) => `<div class="row"><div class="main"><span class="name small">${esc(p.name || p.hub)}${p.leader ? " · leader" : ""}</span>
+        <span class="sub wrap">${esc(p.address)} · ${p.error ? `<b>${esc(p.error)}</b>` : `in step, ${ago(p.last_ok)}`}</span></div></div>`).join("") ||
+        `<div class="row"><span class="sub wrap">No other hub yet. On the other Mac: Settings → Replica hubs → Join, with this hub's address and sync key.</span></div>`}
+      ${s.lease_error ? `<div class="row"><span class="sub wrap"><b>Leader lease:</b> ${esc(s.lease_error)}</span></div>` : ""}
+      ${s.error ? `<div class="row"><span class="sub wrap"><b>Sync:</b> ${esc(s.error)}</span></div>` : ""}
+      ${s.waiting ? `<div class="row"><span class="sub">${s.waiting} change(s) not yet taken by every hub</span></div>` : ""}
+      <div class="row"><div class="inline" style="width:100%">
+        <button class="pill primary" id="sync-now">Sync now</button>
+        ${lead ? "" : `<button class="pill" id="sync-lead">Take the lead</button>`}
+        <button class="pill" id="sync-key">Sync key</button>
+        <button class="pill danger" id="sync-leave">Leave</button></div></div>`;
+    $("#sync-now").addEventListener("click", async (e) => {
+      e.target.disabled = true;
+      try { const r = await api("POST", "/api/sync/now", undefined, { timeout: 120000 }); toast(r.error ? r.error : `In step: ${r.received} change(s) received`); } catch (err) { toast(err.message); }
+      loadSync();
+    });
+    $("#sync-lead")?.addEventListener("click", async (e) => {
+      e.target.disabled = true;
+      try { await api("POST", "/api/sync/leader"); toast("This hub now runs the automations"); } catch (err) { toast(err.message); }
+      loadSync();
+    });
+    $("#sync-key").addEventListener("click", showSyncKey);
+    $("#sync-leave").addEventListener("click", async (e) => {
+      if (e.target.dataset.armed !== "1") { e.target.dataset.armed = "1"; e.target.textContent = "Tap again to leave"; return; }
+      try { await api("DELETE", "/api/sync"); toast("This hub left. Its data stays; the other hubs carry on."); loadSync(); } catch (err) { toast(err.message); }
+    });
+    return;
+  }
+  box.innerHTML = `
+    <div class="row"><div class="main"><span class="name">Not set up</span>
+      <span class="sub wrap">Run the hub on two Macs that keep each other in step: rooms, names, schedules, history, settings, logins and sign-ins.
+      Either one answers the app; only one (the leader) runs the automations, and the other takes over if it stops.
+      ${s.s3_ready ? "" : "<b>To start here, set up the S3 backup first:</b> the bucket decides which hub leads. A hub that joins gets the S3 settings from the other one."}</span></div></div>
+    <div class="row key-row"><input type="text" id="sy-name" placeholder="Name for this hub (e.g. Office Mac)" maxlength="40">
+      <input type="text" id="sy-addr" value="${esc(s.address || "")}" placeholder="This Mac's https://….ts.net address" autocapitalize="none" spellcheck="false"></div>
+    <div class="row"><div class="main"><span class="name small">This hub has the data</span>
+      <span class="sub wrap">Start here; the other Macs join it and copy everything from it.</span></div>
+      <button class="pill primary" id="sy-start" style="flex:none" ${s.s3_ready ? "" : "disabled"}>Start</button></div>
+    <div class="row key-row"><input type="text" id="sy-peer" placeholder="Other hub's address (https://….ts.net)" autocapitalize="none" spellcheck="false">
+      <input type="password" id="sy-key" placeholder="Its sync key" autocomplete="off" spellcheck="false"></div>
+    <div class="row"><div class="main"><span class="name small">Join another hub</span>
+      <span class="sub wrap">Replaces this hub's rooms, schedules, history and settings with the other hub's. Its own sign-in address stays.</span></div>
+      <button class="pill" id="sy-join" style="flex:none">Join</button></div>`;
+  for (const id of SYNC_FIELDS) {
+    const el = $("#" + id);
+    if (id in syncDraft) el.value = syncDraft[id];
+    el.addEventListener("input", () => { syncDraft[id] = el.value; });
+  }
+  const mine = () => ({ name: $("#sy-name").value.trim(), address: $("#sy-addr").value.trim() });
+  $("#sy-start").addEventListener("click", async (e) => {
+    e.target.disabled = true;
+    const start = (force) => api("POST", "/api/sync/start", { ...mine(), force });
+    try {
+      try { await start(false); } catch (err) {
+        if (!/start anyway/.test(err.message) || !confirm(`${err.message}\n\nStart anyway?`)) throw err;
+        await start(true);
+      }
+      syncDraft = {};
+      await loadSync();
+      showSyncKey();
+    } catch (err) { toast(err.message); e.target.disabled = false; }
+  });
+  $("#sy-join").addEventListener("click", async (e) => {
+    if (e.target.dataset.armed !== "1") { e.target.dataset.armed = "1"; e.target.textContent = "Tap again: replace this hub's data"; return; }
+    e.target.disabled = true; e.target.textContent = "Joining…";
+    try {
+      const r = await api("POST", "/api/sync/join", { peer: $("#sy-peer").value.trim(), key: $("#sy-key").value.trim(), ...mine() }, { timeout: 600000 });
+      syncDraft = {};
+      toast(`Joined ${r.from}: ${r.rows} rows copied`);
+      state.devices = [];
+      loadSync();
+    } catch (err) { toast(err.message); e.target.disabled = false; e.target.textContent = "Join"; e.target.dataset.armed = ""; }
+  });
+}
+
+async function showSyncKey() {
+  try {
+    const { key } = await api("GET", "/api/sync/key");
+    openSheet("Sync key", `
+      <p>Enter this, with this hub's address, on the other Mac (Settings → Replica hubs → Join). Anyone with it and access to your tailnet can read the hub's data: keep it in your password manager.</p>
+      <div class="card pad"><code style="word-break:break-all;user-select:all">${esc(key)}</code></div>
+      <div class="inline"><button class="pill" id="sk-copy">Copy</button><button class="pill primary" data-close>Done</button></div>`);
+    $("#sk-copy", sheet).addEventListener("click", async () => { try { await navigator.clipboard.writeText(key); toast("Copied"); } catch { toast("Select the key and copy it"); } });
+  } catch (err) { toast(err.message); }
 }
 
 async function showRecoveryKey() {
