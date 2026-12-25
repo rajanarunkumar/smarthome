@@ -83,7 +83,7 @@ async function openMigration() {
 // ---------- setting up a brand in Home Assistant, step by step (HA's own config flow) ----------
 function setupLine(st) {
   if (st.entries.length) return `In Home Assistant: ${st.entries.map((e) => `${esc(e.title)}${e.state && e.state !== "loaded" ? ` (${esc(e.state.replace(/_/g, " "))})` : " ✓"}`).join(", ")}`;
-  if (st.hacs) return `Needs ${esc(st.hacs)} from HACS in Home Assistant first.`;
+  if (st.hacs) return `Needs ${esc(st.hacs)} from Home Assistant's Marketplace first (Settings → Marketplace).`;
   return st.discovered ? `Home Assistant found ${st.discovered} on the network, ready to add.` : "Not set up in Home Assistant yet.";
 }
 

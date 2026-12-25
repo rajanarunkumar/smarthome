@@ -9,7 +9,7 @@ questions, so nothing about a brand's setup is reimplemented here:
 - Each step is turned into a plain form (labels and help text from HA's own translations).
 - What the person types goes straight to HA. The hub never stores or logs it, and HA's answers never echo it.
 
-Integrations from HACS (Lennox S30, Dyson Local) can only be set up once HACS has installed them; HA then says
+Community integrations (Lennox S30, Dyson Local) can only be set up once Home Assistant's Marketplace (HACS before 2026.11) has installed them; HA then says
 "invalid handler" and the hub says so.
 """
 
@@ -139,7 +139,7 @@ class HaSetup:
             step = await self._rest("POST", "/api/config/config_entries/flow", {"handler": handler, "show_advanced_options": False})
         except HubError as exc:
             if exc.status == 404 and handler in HACS:
-                raise HubError(409, f"{HACS[handler]} isn't installed in Home Assistant. Install HACS, add {HACS[handler]} "
+                raise HubError(409, f"{HACS[handler]} isn't installed in Home Assistant. In Home Assistant, Settings → Marketplace, install {HACS[handler]} "
                                     "from it, restart Home Assistant, then try again.") from exc
             raise
         if step.get("flow_id"):
