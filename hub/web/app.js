@@ -478,7 +478,7 @@ function glanceHtml() {
       <div class="row rec" ${a.go ? `data-go="${esc(a.go)}"` : a.open ? `data-open="${esc(a.open)}"` : ""}>
         <span class="status status-${a.level}" aria-hidden="true">${lvlIcon[a.level] || "!"}</span>
         <div class="main"><span class="name">${esc(a.title)}</span>${a.text ? `<span class="sub">${esc(a.text)}</span>` : ""}</div>
-        ${a.act || (a.go || a.open ? icon("chevron", "ic chev") : "")}</div>`).join("")}</div>` : "",
+        ${a.act || (a.do === "rooms-out" ? `<button class="pill small primary" data-rooms-out>See changes</button>` : "") || (a.go || a.open ? icon("chevron", "ic chev") : "")}</div>`).join("")}</div>` : "",
     cards: cards.length ? `<div class="glance">${cards.map((c) => `
       <button class="gcard" ${c.go ? `data-go="${esc(c.go)}"` : ""}><span class="g-label">${esc(c.label)}</span>
         <span class="g-value">${esc(c.value)}</span><span class="g-sub">${esc(c.sub || "")}</span></button>`).join("")}</div>` : "" };
@@ -862,7 +862,7 @@ function openDevice(id) {
   });
   $("#f-room", sheet).addEventListener("change", async (e) => {
     const room_id = e.target.value ? Number(e.target.value) : null;
-    try { await api("PATCH", `/api/devices/${encodeURIComponent(id)}`, { room_id }); d.room_id = room_id; }
+    try { await api("PATCH", `/api/devices/${encodeURIComponent(id)}`, { room_id }).then((r) => sentToast(r.sent)); d.room_id = room_id; }
     catch (err) { toast(err.message); }
   });
   $("#f-bri", sheet)?.addEventListener("input", (e) => {
@@ -1330,7 +1330,8 @@ function renderSettings() {
     <div class="field inline"><input type="text" id="new-room" placeholder="New room name" maxlength="40">
       <button class="pill primary" id="add-room" style="flex:none">Add room</button></div>
     <button class="pill" data-rooms-suggest>${icon("sparkle", "ic")} Sort devices into rooms</button>
-    <p class="note">Rooms live in this hub. Hue rooms are imported the first time the bridge is paired.</p>`;
+    <button class="pill" data-rooms-out>Send rooms to Home Assistant and Hue</button>
+    <p class="note">Setting a room here also sets the device's area in Home Assistant. The Hue app's rooms change only when you send them.</p>`;
 
   panelizeSettings();
   loadStorage();
@@ -2218,7 +2219,7 @@ async function openRoomSuggest() {
         <select data-place="${esc(u.device_id)}" aria-label="Room for ${esc(u.name)}"><option value="">Choose a room</option>${state.rooms.map((x) => `<option value="${x.id}">${esc(x.name)}</option>`).join("")}</select></label>`).join("")}</div>` : ""}`);
   sheet.querySelectorAll("[data-place]").forEach((sel) => sel.addEventListener("change", async () => {
     const room_id = sel.value ? Number(sel.value) : null;
-    try { await api("PATCH", `/api/devices/${encodeURIComponent(sel.dataset.place)}`, { room_id }); const d = dev(sel.dataset.place); if (d) d.room_id = room_id; toast("Saved"); }
+    try { await api("PATCH", `/api/devices/${encodeURIComponent(sel.dataset.place)}`, { room_id }).then((r) => sentToast(r.sent)); const d = dev(sel.dataset.place); if (d) d.room_id = room_id; }
     catch (err) { toast(err.message); }
   }));
   if (!plan) return;
@@ -2249,8 +2250,10 @@ async function openRoomSuggest() {
         if (d) d.room_id = idOf[(rooms[i] || plan.changes[i].room).toLowerCase()] ?? d.room_id;
       });
       sheet.close();
-      toastUndo(failed ? `${moved.length} placed, ${failed} failed` : `${moved.length} placed in rooms`, async () => {
+      const missed = res.sent?.failed.length ? `. Home Assistant didn't take ${res.sent.failed.length}` : res.sent?.sent["Home Assistant"] ? ", here and in Home Assistant" : "";
+      toastUndo((failed ? `${moved.length} placed, ${failed} failed` : `${moved.length} placed in rooms`) + missed, async () => {
         try {
+          if (res.sent?.undo) await api("POST", `/api/rooms/out/${res.sent.undo}/undo`);
           for (const id of moved) await api("PATCH", `/api/devices/${encodeURIComponent(id)}`, { room_id: null });
           await loadDevices();
           for (const x of state.rooms) if (!had.has(x.id) && !state.devices.some((d) => d.room_id === x.id)) await api("DELETE", `/api/rooms/${x.id}`);
@@ -2262,3 +2265,51 @@ async function openRoomSuggest() {
   });
 }
 document.addEventListener("click", (e) => { if (e.target.closest("[data-rooms-suggest]")) openRoomSuggest(); });
+
+// ---------- the hub's rooms in other apps ----------
+function sentToast(s) {
+  if (s?.failed.length) toast(`Saved here. ${s.failed[0].app} didn't take it: ${s.failed[0].error}`);
+  else toast(s?.sent["Home Assistant"] ? "Saved, also in Home Assistant" : "Saved");
+}
+
+async function openRoomsOut() {
+  openSheet("Rooms in your other apps", `<p class="note">Comparing with Home Assistant and Hue…</p>`);
+  const body = $(".sheet-body", sheet);
+  let r;
+  try { r = await api("GET", "/api/rooms/out", undefined, { timeout: 30000 }); } catch (err) { body.innerHTML = `<p class="note">${esc(err.message)}</p>`; return; }
+  const part = (app, note) => {
+    const list = r.moves.map((m, i) => [m, i]).filter(([m]) => m.app === app);
+    const err = r.errors[app];
+    if (!list.length) return `<div class="section-title"><span>${app}</span></div><p class="note">${err ? esc(err) : "Already matches your rooms here."}</p>`;
+    return `<div class="section-title"><span>${app}</span></div>${note ? `<p class="note">${note}</p>` : ""}
+      <div class="card">${list.map(([m, i]) => `<label class="row room-move"><input type="checkbox" data-out="${i}" checked>
+        <span class="main"><span class="name">${esc(m.name)}</span><span class="sub wrap">${esc(m.from || "No room")} → <b>${esc(m.to)}</b>${m.new ? ` <span class="st-badge ok">new</span>` : ""}</span></span></label>`).join("")}</div>`;
+  };
+  const brands = r.own_app_only.map((b) => BRAND[b] || b);
+  body.innerHTML = `${r.moves.length ? `<div class="row-btns"><button class="pill primary" id="out-go"></button><button class="pill" id="out-keep">Keep them different</button></div>` : ""}
+    ${part("Home Assistant", "")}
+    ${part("Hue", "This changes the rooms in the Hue app. A light that moves leaves its old room's scenes, and a wall dimmer set to a room controls the lights now in it.")}
+    ${brands.length ? `<div class="section-title"><span>Only in their own apps</span></div><p class="note">${esc(brands.join(", "))}: the hub can't change the rooms in these apps. Devices that come from Home Assistant still get their area there.</p>` : ""}`;
+  if (!r.moves.length) return;
+  const btn = $("#out-go", body), picked = () => [...body.querySelectorAll("[data-out]:checked")].map((c) => r.moves[c.dataset.out]);
+  const count = () => { const n = picked().length; btn.textContent = n === r.moves.length ? `Approve all ${n}` : `Approve ${n}`; btn.disabled = !n; };
+  count();
+  body.addEventListener("change", count);
+  $("#out-keep", body).onclick = async () => { try { await api("POST", "/api/rooms/out/keep"); await loadGlance(); sheet.close(); toast("Kept as they are"); } catch (err) { toast(err.message); } };
+  btn.onclick = async () => {
+    const list = picked(), ids = (app) => list.filter((m) => m.app === app).map((m) => m.device_id);
+    btn.disabled = true; btn.textContent = "Sending…";
+    try {
+      const res = await api("POST", "/api/rooms/out", { ha: ids("Home Assistant"), hue: ids("Hue") }, { timeout: 120000 });
+      const done = Object.entries(res.sent).map(([app, n]) => `${n} in ${app}`).join(", ");
+      if (res.failed.length) await openRoomsOut(); else sheet.close();
+      if (res.failed.length) $(".sheet-body", sheet).insertAdjacentHTML("afterbegin", `<div class="card"><div class="row rec"><span class="status status-serious" aria-hidden="true">!</span><div class="main"><span class="name">${done ? `Changed ${esc(done)}, but not everything` : "Nothing was changed"}</span>
+        <span class="sub wrap">${res.failed.slice(0, 5).map((f) => esc(`${f.app}, ${f.name}: ${f.error}`)).join("<br>")}</span></div></div></div>`);
+      if (done) toastUndo(`Changed ${done}`, async () => {
+        try { for (const u of res.undo) await api("POST", `/api/rooms/out/${u}/undo`, undefined, { timeout: 120000 }); toast("Put back as they were"); } catch (err) { toast(err.message); }
+      });
+      loadGlance().then(() => { if (state.tab === "rooms" && !sheet.open) renderRooms(); }).catch(() => {});
+    } catch (err) { toast(err.message); count(); }
+  };
+}
+document.addEventListener("click", (e) => { if (e.target.closest("[data-rooms-out]")) openRoomsOut(); });

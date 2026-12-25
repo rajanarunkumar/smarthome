@@ -155,6 +155,7 @@ function searchItems() {
   page("Scenes", "sparkle", "", () => goTo("scenes"));
   page("Schedules", "list", "timers programs", () => goTo("schedules"));
   if (roomless().length) add("action", "Sort devices into rooms", `${roomless().length} without a room`, "house", "unassigned assign room proposal", () => openRoomSuggest());
+  add("action", "Send rooms to Home Assistant and Hue", "See the changes first", "house", "rooms areas sync apps", () => openRoomsOut());
   page("Water insights", "drop", "sprinklers leak zones gallons", () => goTo("insights", "water"));
   page("Electricity insights", "meter", "power kwh bill txu", () => goTo("insights", "energy"));
   page("Pool insights", "pool", "pump skim filter", () => goTo("insights", "pool"));

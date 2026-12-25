@@ -6,7 +6,14 @@ then `.venv/bin/pip install -r requirements.txt` and restart the hub (Admin → 
 
 When opening a pull request to `main`, add a new section at the top. The version in its heading becomes the tag.
 
-## v0.7.1 — Versions by name
+## v0.7.1 — Rooms reach your other apps; versions by name
+
+### Added
+- **Rooms go to Home Assistant.** Setting or approving a room also sets the device's area in Home Assistant, creating
+  it when needed. Undo puts both back.
+- **Rooms go to the Hue app, once you approve.** More → Rooms (or the note on Home) lists every light whose Hue room
+  differs, with where it moves. Approve all or some; Undo puts the Hue rooms back. If the bridge refuses a step,
+  nothing is changed. Kasa, Govee and other brands don't let the hub change rooms, so theirs stay in their own apps.
 
 ### Changed
 - **Versions are named, not coded.** The label at the top, What's new, Update and the messages say "v0.7.0" for a

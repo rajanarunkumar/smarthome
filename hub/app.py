@@ -66,6 +66,7 @@ from .irrigation import SmartPrograms
 from .flowtest import FlowTests
 from . import deploy
 from .ranges import Period
+from .rooms_out import RoomsOut
 from .trials import Trials, hvac_report, pool_report, zone_report
 from .history import minutes_by_hour
 from .photos import PHOTO_MODELS, PhotoStore, assess_with_claude, zone_advice
@@ -155,6 +156,7 @@ class Hub:
         self.photos = PhotoStore(self.store.db, data_dir() / "photos")
         self.flowtests = FlowTests(self.store.db, self.rainbird)
         self.trials = Trials(self.store.db, self)
+        self.rooms_out = RoomsOut(self)
         self.irrigation.hold = self.trials.holding_sprinklers
         self.backups = backup_mod.Backups(self.secrets, self.store.db, data_dir(),
                                           client_factory=lambda cfg: backup_mod.make_client(cfg))
@@ -1059,6 +1061,8 @@ async def patch_device(request: Request, device_id: str, patch: DevicePatch):
         hub.store.set_device_room(device_id, patch.room_id)
     if patch.favorite is not None:
         hub.store.set_favorite(device_id, patch.favorite)
+    if "room_id" in patch.model_fields_set and device_id.startswith("ha:"):
+        return {"ok": True, "sent": await hub.rooms_out.send([device_id])}
     return {"ok": True}
 
 
@@ -1100,6 +1104,39 @@ async def rename_room(request: Request, room_id: int, room: RoomIn):
     if store.room(room_id) is None:
         raise HubError(404, "Unknown room")
     store.rename_room(room_id, room.name)
+    return {"ok": True}
+
+
+# The hub's rooms in Home Assistant (areas) and the Hue app
+class RoomsSendIn(BaseModel):
+    ha: list[str] = Field(default=[], max_length=1000)
+    hue: list[str] = Field(default=[], max_length=1000)
+
+
+@app.get("/api/rooms/out")
+async def rooms_out(request: Request):
+    hub = hub_of(request)
+    await hub.devices()
+    return await hub.rooms_out.differences()
+
+
+@app.post("/api/rooms/out")
+async def rooms_out_send(request: Request, body: RoomsSendIn):
+    out = hub_of(request).rooms_out
+    parts = [await out.send(ids, (app_,)) for ids, app_ in ((body.ha, "Home Assistant"), (body.hue, "Hue")) if ids]
+    return {"sent": {k: v for p in parts for k, v in p["sent"].items()}, "failed": [f for p in parts for f in p["failed"]],
+            "undo": [p["undo"] for p in parts if p["undo"]]}
+
+
+@app.post("/api/rooms/out/keep")
+async def rooms_out_keep(request: Request):
+    hub_of(request).rooms_out.keep()
+    return {"ok": True}
+
+
+@app.post("/api/rooms/out/{undo_id}/undo")
+async def rooms_out_undo(request: Request, undo_id: str):
+    await hub_of(request).rooms_out.undo(undo_id)
     return {"ok": True}
 
 
@@ -1609,6 +1646,10 @@ async def home_glance(request: Request):
     w = hub.history.weather(today).get(today.isoformat())
     if w and w.get("tmax_f") is not None:
         readings.insert(0, {"label": "Outside", "value": f"{w['tmax_f']:.0f}°", "sub": "high today" + (f" · {w['rain_in']:.2f} in rain" if w.get("rain_in") else "")})
+    differ = hub.rooms_out.reminder()
+    if differ:
+        alerts.append({"level": "warning", "title": f"{differ} room change{'s' if differ > 1 else ''} to send",
+                       "text": "Home Assistant or Hue has these devices in another room.", "do": "rooms-out"})
     return {"alerts": alerts, "readings": readings}
 
 
@@ -2874,6 +2915,7 @@ STORED_SETTINGS = {
     "lennox": ("Lennox iComfort email and password (or thermostat address)", "password"),
     "tuya": ("Smart Life (Tuya project) Access ID and Secret", "key"),
     "home_assistant": ("Home Assistant address and long-lived access token", "key"),
+    "rooms_out_kept": ("Rooms you chose to keep different in other apps", "config"),
     "ha_migration": ("Which brands come from Home Assistant", "config"),
     "nest": ("Nest (Google Device Access) client secret and refresh token", "key"),
     "anthropic_api_key": ("Anthropic API key (photo analysis)", "key"),
