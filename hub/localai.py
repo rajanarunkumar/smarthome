@@ -25,6 +25,7 @@ import logging
 import re
 import secrets as pysecrets
 import time
+from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -308,8 +309,20 @@ def home_network() -> str | None:
 Handler = Callable[[dict, Any, str], Awaitable[Any]]      # (payload, client, model) -> JSON-able result
 
 
+# What the job running in this task is doing, for the AI jobs screen: set by JobQueue._run, updated by the handler.
+PROGRESS: ContextVar[dict | None] = ContextVar("ai_job_progress", default=None)
+
+
+def progress(**kw) -> None:
+    """Handlers call this to say what they're doing (phase="reading the photo", ...)."""
+    live = PROGRESS.get()
+    if live is not None:
+        live.update(kw)
+
+
 async def run_prompt(payload: dict, client: Any, model: str) -> dict:
-    """Kind "prompt": text in, text out. Kind "image": a photo (path or base64) and a question."""
+    """Kind "prompt": text in, text out. Kind "image": a photo (path or base64) and a question.
+    Streams the answer, so the AI jobs screen can show it being written."""
     content: Any = payload["prompt"]
     if payload.get("image_b64") or payload.get("image_path"):
         raw = base64.b64decode(payload["image_b64"]) if payload.get("image_b64") else Path(payload["image_path"]).read_bytes()
@@ -321,11 +334,33 @@ async def run_prompt(payload: dict, client: Any, model: str) -> dict:
     messages = ([{"role": "system", "content": payload["system"]}] if payload.get("system") else []) + \
         [{"role": "user", "content": content}]
     t0 = time.monotonic()
-    r = await client.chat.completions.create(model=model, messages=messages, max_tokens=payload.get("max_tokens", 1500))
-    text = (r.choices[0].message.content or "").strip()
-    usage = getattr(r, "usage", None)
-    return {"text": text, "seconds": round(time.monotonic() - t0, 1),
-            "tokens": getattr(usage, "completion_tokens", None) if usage else None}
+    live = PROGRESS.get()
+    progress(phase="loading the model and reading the photo" if isinstance(content, list) else "loading the model and reading the prompt")
+    r = await client.chat.completions.create(model=model, messages=messages, max_tokens=payload.get("max_tokens", 1500), stream=True)
+    if hasattr(r, "choices"):          # a client that doesn't stream
+        text = (r.choices[0].message.content or "").strip()
+        usage = getattr(r, "usage", None)
+        return {"text": text, "seconds": round(time.monotonic() - t0, 1),
+                "tokens": getattr(usage, "completion_tokens", None) if usage else None}
+    parts: list[str] = []
+    chunks, usage, first = 0, None, None
+    async for chunk in r:
+        usage = getattr(chunk, "usage", None) or usage
+        delta = chunk.choices[0].delta.content if getattr(chunk, "choices", None) else None
+        if not delta:
+            continue
+        if first is None:
+            first = time.monotonic() - t0
+            progress(phase="writing", first_token_s=round(first, 1))
+        parts.append(delta)
+        chunks += 1
+        if live is not None:
+            writing = time.monotonic() - t0 - first
+            live.update(tokens=chunks, tok_s=round(chunks / writing, 1) if writing > 0.5 else None,
+                        tail="".join(parts)[-600:])
+    text = "".join(parts).strip()
+    return {"text": text, "seconds": round(time.monotonic() - t0, 1), "first_token_s": round(first, 1) if first is not None else None,
+            "tokens": getattr(usage, "completion_tokens", None) or chunks}
 
 
 class JobQueue:
@@ -342,8 +377,11 @@ class JobQueue:
                 result TEXT, error TEXT);
             CREATE INDEX IF NOT EXISTS ai_jobs_queue ON ai_jobs(status, priority, id);
         """)
-        if "used_model" not in {r[1] for r in db.execute("PRAGMA table_info(ai_jobs)")}:
+        cols = {r[1] for r in db.execute("PRAGMA table_info(ai_jobs)")}
+        if "used_model" not in cols:
             db.execute("ALTER TABLE ai_jobs ADD COLUMN used_model TEXT")
+        if "events" not in cols:
+            db.execute("ALTER TABLE ai_jobs ADD COLUMN events TEXT")   # JSON [[iso time, text], ...]: the job's timeline
         # A restart mid-job: put it back in the queue.
         db.execute("UPDATE ai_jobs SET status = 'queued', machine = NULL, started = NULL WHERE status = 'running'")
         db.commit()
@@ -351,6 +389,7 @@ class JobQueue:
         self._task: asyncio.Task | None = None
         self._checker: asyncio.Task | None = None
         self._running: dict[int, asyncio.Task] = {}
+        self.live: dict[int, dict] = {}       # running job id -> what it's doing now (phase, tokens, text so far)
 
     # ---- producers ----
     def add(self, kind: str, payload: dict, priority: int = 3, label: str | None = None, model: str | None = None) -> int:
@@ -358,25 +397,62 @@ class JobQueue:
             raise HubError(400, f"Unknown job kind {kind}")
         if priority not in PRIORITIES:
             raise HubError(400, "Priority must be 1, 2 or 3")
-        cur = self.db.execute("INSERT INTO ai_jobs (kind, priority, label, payload, model, created) VALUES (?, ?, ?, ?, ?, ?)",
-                              (kind, priority, (label or kind)[:120], json.dumps(payload), model,
-                               datetime.now().isoformat(timespec="seconds")))
+        now = datetime.now().isoformat(timespec="seconds")
+        cur = self.db.execute("INSERT INTO ai_jobs (kind, priority, label, payload, model, created, events) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                              (kind, priority, (label or kind)[:120], json.dumps(payload), model, now,
+                               json.dumps([[now, f"Queued ({PRIORITIES[priority]})" + (f" for {model}" if model else "")]])))
         self.db.commit()
         self._wake.set()
         return cur.lastrowid
 
+    def event(self, job_id: int, text: str) -> None:
+        row = self.db.execute("SELECT events FROM ai_jobs WHERE id = ?", (job_id,)).fetchone()
+        if row is None:
+            return
+        ev = json.loads(row[0] or "[]")[-40:]
+        ev.append([datetime.now().isoformat(timespec="seconds"), text])
+        self.db.execute("UPDATE ai_jobs SET events = ? WHERE id = ?", (json.dumps(ev), job_id))
+
     def get(self, job_id: int) -> dict:
+        """One job in full: its timeline, the prompt (never the image) and the whole answer."""
         row = self.db.execute("SELECT * FROM ai_jobs WHERE id = ?", (job_id,)).fetchone()
         if row is None:
             raise HubError(404, "No such job")
-        return self._row(row)
+        d = self._row(row, full=True)
+        try:
+            payload = json.loads(row["payload"])
+        except (TypeError, ValueError):
+            payload = {}
+        d["prompt"] = str(payload.get("prompt", ""))[:4000]
+        d["system"] = str(payload.get("system", ""))[:2000] or None
+        d["has_image"] = bool(payload.get("image_b64") or payload.get("image_path"))
+        if d["status"] == "queued":
+            d.update(self._queue_info().get(job_id, {}))
+        return d
 
-    def _row(self, row) -> dict:
+    def _row(self, row, full: bool = False) -> dict:
         d = dict(row)
         d.pop("payload", None)               # may hold an image; never sent to the app
         d["result"] = json.loads(d["result"]) if d.get("result") else None
+        if d["result"] and not full and isinstance(d["result"].get("text"), str):
+            d["result"] = {**d["result"], "text": d["result"]["text"][:300]}
+        d["events"] = json.loads(d["events"]) if d.get("events") else []
+        if not full:
+            d["events"] = d["events"][-1:]
         d["priority_label"] = PRIORITIES.get(d["priority"])
+        live = self.live.get(d["id"])
+        if d["status"] == "running" and live is not None:
+            d["live"] = {**live, "elapsed_s": round(time.monotonic() - live["t0"], 1)}
+            d["live"].pop("t0", None)
         return d
+
+    def _queue_info(self) -> dict[int, dict]:
+        """Each queued job's place in line and why it isn't running yet."""
+        rows = self.db.execute("SELECT id, priority, model FROM ai_jobs WHERE status = 'queued' ORDER BY priority, id").fetchall()
+        out: dict[int, dict] = {}
+        for pos, r in enumerate(rows, 1):
+            out[r["id"]] = {"position": pos, "ahead": pos - 1, "why": self._why(r["priority"], r["model"], pos > 1)}
+        return out
 
     def recent(self, limit: int = 100, status: str | None = None) -> dict:
         where, params = ("WHERE status = ?", [status]) if status else ("", [])
@@ -384,7 +460,13 @@ class JobQueue:
                                f"CASE WHEN status IN ('running','queued') THEN priority ELSE 0 END, id DESC LIMIT ?",
                                [*params, limit]).fetchall()
         counts = {r[0]: r[1] for r in self.db.execute("SELECT status, COUNT(*) FROM ai_jobs GROUP BY status")}
-        return {"jobs": [self._row(r) for r in rows], "counts": counts, "waiting_because": self.waiting_because()}
+        info = self._queue_info()
+        jobs = [{**self._row(r), **info.get(r["id"], {})} for r in rows]
+        done = self.db.execute("SELECT started, finished, result FROM ai_jobs WHERE status = 'done' AND started IS NOT NULL "
+                               "ORDER BY id DESC LIMIT 20").fetchall()
+        secs = [(datetime.fromisoformat(f) - datetime.fromisoformat(s)).total_seconds() for s, f, _ in done if f]
+        return {"jobs": jobs, "counts": counts, "waiting_because": self.waiting_because(),
+                "typical_s": round(sorted(secs)[len(secs) // 2]) if secs else None}
 
     def cancel(self, job_id: int) -> None:
         job = self.get(job_id)
@@ -393,12 +475,15 @@ class JobQueue:
         if job["status"] in ("queued", "running"):
             self.db.execute("UPDATE ai_jobs SET status = 'cancelled', finished = ? WHERE id = ?",
                             (datetime.now().isoformat(timespec="seconds"), job_id))
+            if job["status"] == "queued":
+                self.event(job_id, "Cancelled before it started")
             self.db.commit()
 
     def retry(self, job_id: int) -> None:
         if self.get(job_id)["status"] not in ("failed", "cancelled"):
             raise HubError(409, "Only failed or cancelled jobs can be retried")
         self.db.execute("UPDATE ai_jobs SET status = 'queued', attempts = 0, error = NULL, machine = NULL WHERE id = ?", (job_id,))
+        self.event(job_id, "Queued again (Retry)")
         self.db.commit()
         self._wake.set()
 
@@ -422,9 +507,11 @@ class JobQueue:
         queued = self.db.execute("SELECT priority, model FROM ai_jobs WHERE status = 'queued' ORDER BY priority, id LIMIT 1").fetchone()
         if not queued:
             return None
+        return self._why(queued[0], queued[1], False)
+
+    def _why(self, prio: int, model: str | None, behind: bool) -> str | None:
         if not self.machines.all():
-            return "No local AI machine is set up (Settings → Local AI)."
-        prio, model = queued[0], queued[1]
+            return "No local AI machine is set up (More → Local AI)."
         cands = self.machines.candidates(model or self.machines.default_model("background"), ("background", "both", "quick"))
         if not cands:
             return f"No online machine has {model or 'a model'} downloaded."
@@ -436,8 +523,10 @@ class JobQueue:
         if prio == 3 and all(m["role"] == "quick" for m in cands) and g.get("in_use"):
             return "Waiting until nobody is using the app (only the quick Mac has this model)."
         if all(self.machines.inflight.get(m["id"], 0) for m in cands):
-            return "Every machine that can do it is busy."
-        return None
+            return "Every machine that can do it is busy." + (" Jobs ahead of it go first." if behind else "")
+        if behind:
+            return "Jobs ahead of it go first."
+        return "Starting…"
 
     def _next(self) -> tuple[dict, dict, str] | None:
         gates = self.gates()
@@ -488,12 +577,16 @@ class JobQueue:
         self.db.execute("UPDATE ai_jobs SET status = 'running', machine = ?, used_model = ?, started = ?, attempts = attempts + 1 WHERE id = ?",
                         (m["name"], model, datetime.now().isoformat(timespec="seconds"), job["id"]))
         self.db.commit()
+        self.event(job["id"], f"Started on {m['name']} with {model}" + (f" (try {job['attempts'] + 1})" if job["attempts"] else ""))
+        self.db.commit()
         self.machines.inflight[m["id"]] = self.machines.inflight.get(m["id"], 0) + 1
+        self.live[job["id"]] = {"t0": time.monotonic(), "phase": "sending to the machine", "tokens": 0, "tok_s": None, "tail": ""}
         self._running[job["id"]] = asyncio.create_task(self._run(job, m, model))
 
     async def _run(self, job: dict, m: dict, model: str) -> None:
         import openai
         status, result, error = "done", None, None
+        PROGRESS.set(self.live.get(job["id"]))
         try:
             payload = json.loads(job["payload"])
             result = await asyncio.wait_for(self.handlers[job["kind"]](payload, self.machines.client(m), model), JOB_TIMEOUT)
@@ -511,9 +604,13 @@ class JobQueue:
         finally:
             self.machines.inflight[m["id"]] = max(0, self.machines.inflight.get(m["id"], 1) - 1)
             self._running.pop(job["id"], None)
+            live = self.live.pop(job["id"], None)
         current = self.db.execute("SELECT status FROM ai_jobs WHERE id = ?", (job["id"],)).fetchone()
         if current and current[0] == "cancelled":
             status = "cancelled"
+        took = f" after {time.monotonic() - live['t0']:.0f} s" if live else ""
+        self.event(job["id"], {"done": f"Finished{took}" + (f", {result.get('tokens')} tokens" if isinstance(result, dict) and result.get("tokens") else ""),
+                               "queued": f"{error}{took}: back in the queue", "cancelled": f"Cancelled{took}"}.get(status, f"Failed{took}: {error}"))
         self.db.execute("UPDATE ai_jobs SET status = ?, finished = ?, result = ?, error = ?, machine = CASE WHEN ? = 'queued' THEN NULL ELSE machine END WHERE id = ?",
                         (status, None if status == "queued" else datetime.now().isoformat(timespec="seconds"),
                          json.dumps(result) if result is not None else None, error, status, job["id"]))

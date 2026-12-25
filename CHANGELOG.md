@@ -6,6 +6,114 @@ then `.venv/bin/pip install -r requirements.txt` and restart the hub (Admin → 
 
 When opening a pull request to `main`, add a new section at the top. The version in its heading becomes the tag.
 
+## v0.7.0 — A new look: Now tab, a Home that says what matters, tidier More
+
+### Added
+- **Now tab**: what the house uses right now (power by device, heating or cooling, sprinklers, pool pump), updated
+  every 15 seconds, next to the meters: the latest 24 hours of electricity and water and two weeks of gas. Each meter
+  says how fresh it is (Smart Meter Texas is about a day late, water a few hours, gas daily).
+- **Home**: a short list of what needs attention (a door unlocked, a low battery, devices not responding, the air
+  filter, gas above what the weather explains, a missed backup) and cards for power in use
+  and yesterday's electricity (with its cost), water and gas. Tap one to go to its insight. Scenes are a row of
+  shortcuts at the top; the full list is one tap away.
+- **Tiles show the value that matters** (68°, 80%, 42 W) large. Meters and sensors get their own icons and group.
+- **Tile gestures**: tap a tile to turn it on or off, hold it for its controls, slide across a light or blind to set
+  its brightness or position. Turning something on or off offers **Undo**.
+- **Favorites** at the top of Home: hold a device (or right-click) and turn on "Show in Favorites".
+- **Lights, Climate, Security and Media** at the top of Home, each with its state. Tap one for all its devices by
+  room. Lights and Media have **All off** with Undo; Security has **Lock all** when a door is unlocked.
+- **Which version is live** is always clear: a label at the top of every tab names it, More says since
+  when, the Update sheet says whether an update is still being tried or has taken over, and a page left open through an update offers to load the new one.
+  Tap the label for what's new: the live version's notes, then the previous version's, then older ones.
+- **Speaker groups** made in Home Assistant show on Home and under Media, to play, stop or set the volume of all at once.
+- **Devices without a room** are called out at the top of Home with a proposal: one tap approves it, with Undo.
+- **Search** (⌘K, Ctrl+K or the magnifier): devices, rooms, scenes, pages, settings and actions such as "turn off
+  reading lamp". Anything else can go straight to Ask Home. Search never unlocks a door.
+
+### Security
+- The hub no longer loads **orjson**, which has critical holes and no fixed release. Libraries that would pick it up
+  use Python's own JSON instead.
+
+### Changed
+- Five tabs instead of six: Home, Now, Insights, Schedules, More. Settings and Admin live under **More**: a short
+  grouped list (Devices, Utilities, Assistant and AI, Data, Hub) with each one's status; tap for its page.
+- **Hub health** (was Admin): a one-line summary of anything wrong, four key numbers, the tools as a list, and the
+  rest folded under System details.
+- New buttons throughout: filled and tinted, with a pressed state and a spinner while working. Confirmations and
+  questions are in-app dialogs instead of the browser's pop-ups.
+- **Every Insights view (Water, Electricity, Pool, HVAC, Gas) reads summary → what to do → evidence.** One card with the verdict and
+  the four numbers that matter; then numbered actions, only those the readings point to, biggest saving first,
+  each with its "Why" folded; then the evidence: the other findings in one line each, charts and tables folded.
+- **Pool: a suggested schedule you can set in one tap.** Enter the pool's gallons once. The hub works out the flow
+  that filters it all once inside the free hours, prices it from what your pump actually drew at that flow, and
+  shows the saving against what it runs now. "Set on the pump" changes the pump's own programs (the one kept is
+  re-timed, the rest turned off), reads them back to confirm, and Undo restores them. Nothing is suggested
+  without the pool size, or when the pump already runs only in free hours at about one turnover.
+- **Leviton switches**: connect My Leviton in More → Utilities (email, password and the verification code if
+  Leviton sends one). The hub reads each Decora Smart switch and dimmer's kWh, the figures the app's Energy Trends
+  shows, about two months back and then every 30 minutes. Now shows today by hour and by switch; Electricity
+  insights show 30 days per switch with cost. Home Assistant keeps controlling the switches. Sign-in and endpoints
+  follow aioleviton and decora_wifi (MIT).
+- **AI jobs** shows what's happening: each Mac and what it's working on; running jobs with their stage (loading the
+  model, writing), how long so far, tokens per second and the answer as it's written; each waiting job's place in
+  line and why it's waiting; and for any job, what was asked, the full answer and a timeline (queued, started on
+  which Mac, finished or why it failed). Answers now stream from Ollama.
+- **The log** opens full screen, one entry per row with time, level and source; filter by Warnings or Errors, by
+  source or by text; tracebacks fold under their entry; routine HTTP request lines are hidden unless asked for;
+  a Latest button when you've scrolled up; Copy what's shown.
+- **Updates that can't take the hub down.** A new version is first started beside the running one with a copy of the
+  data. The hub switches only if that copy answers, requests wait a few seconds instead of failing, and if the new
+  version then can't start, the previous one comes back by itself. (The update that installs this still restarts the
+  old way.)
+- **Branches read like releases** in Update: notes, changes since main, and what installing one adds or leaves out.
+- **Sprinkler water by zone**: gallons and share for each zone whose flow is known. The rest is shown as not matched
+  to a zone, not guessed. Test each zone to fill it in.
+- **Pick any dates, the same way everywhere.** Now and every Insights section share one control: earlier and later
+  arrows, 1 to 90 days, or any two dates up to a year apart. Now shows one day by the hour and longer ranges by day,
+  with heating and cooling time and Leviton switches. Reports for past dates use only readings from those dates, and
+  suggestions show only for the latest ones.
+- **Try a schedule, compare, undo.** One tap changes it, the hub keeps what was there before, shows the numbers
+  before and after, and Undo puts it back.
+  - **Sprinklers: test each zone.** Every zone runs alone for 10 minutes, one every 2 hours after midnight, so the
+    hourly meter shows each zone's gallons per minute and its share of a week's watering, and names the biggest
+    user. A rain delay holds the controller's programs (they aren't rewritten) and the hub's own programs wait. It
+    won't start if a night may freeze.
+  - **Pool: skim, then filter.** The suggested schedule now skims at 55 GPM for 3 hours at the start of the free
+    window, then filters slowly for the rest of one turnover. Skimming flow and hours can be changed under Pump
+    programs. The result shows the flow the pump really reached. Undo always returns to the original programs,
+    even after a second change.
+  - **Heating and cooling: Try it.** Heat 2 °F lower for the 4 hours after free power ends, or cooling 2 °F higher
+    for the 4 hours before it starts. The previous setting comes back daily, unless someone changed it meanwhile.
+- **Chart or table, section by section.** Daily water, electricity, gas, pool pump electricity and each
+  heating/cooling system have a Chart / Table switch on the section itself, remembered per section. It replaces
+  the page-wide Show table button.
+- **Sort into rooms.** The proposal suggests a room for each device
+  from its name: an existing room when its name appears ("Kitchen speaker" goes to Kitchen), otherwise the usual
+  room for words like island, porch or vanity, or the obvious place for a pool pump or sprinklers. Rooms that
+  don't exist yet are marked new and created on apply. Every row can be unticked or given another room first;
+  devices nothing points to are listed, not guessed.
+- **Ask Home is a full screen, not a small pop-up.** On a phone it fills the screen; on a laptop it's a
+  panel on the right, so the page stays in view. The message box stays at the bottom,
+  grows with what you type, and Enter sends (Shift+Enter for a new line). Suggestions are cards, replies show
+  lists and bold, and a typing indicator shows while it thinks. The model picker and New sit in the header.
+- **Laptop layout.** From 1024 px wide the tabs become a sidebar and content widens to 1240 px. Home's
+  readings wrap instead of scrolling sideways and the tiles use more columns. Each Insights summary sits beside its
+  "What to do", and More's groups flow into two or three columns.
+- **Home tiles are consistent.** Every device tile is the same height with one type scale (name, value, detail),
+  however long the name is; "46 %" reads "46%".
+- **Water: sprinklers are read from the meter.** The share used to count only zones whose gallons per minute
+  were known, and only runs the hub had recorded, so it could show 1% when most water went to the lawn. Now
+  hours of the day that jump far above their usual use on several days count as watering (with the hour before
+  and after when a program spans two), even without a recorded run. The summary says when the meter shows
+  watering. Replayed program runs longer than 3 hours are ignored as misreads.
+- **Pool: priming isn't a fault.** The pump reports when it changes speed, which is when it primes (full speed, no
+  flow for a few minutes), so hourly readings caught it often. A priming reading now counts for 5 minutes and the
+  rest of the hour at the flow the pump settles into; the "full speed with no flow" warning is gone, and how often
+  it primes is shown as evidence.
+- **Pool**: Pentair reports about hourly while nobody watches, and each reading counted for only 5 minutes, so run
+  time, gallons and cost came out far too low. A reading now counts until the next while the pump runs.
+- Gas readings Atmos reports that no house could burn in a day (a meter swap or reset) are left out of every figure.
+
 ## v0.6.0 — Everything in Home Assistant on the hub; Energy dashboard; Atmos gas insights
 
 ### Added

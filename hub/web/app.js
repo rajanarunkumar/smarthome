@@ -14,9 +14,9 @@ const view = $("#view");
 const sheet = $("#sheet");
 const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 const DAY_LABEL = { mon: "Mon", tue: "Tue", wed: "Wed", thu: "Thu", fri: "Fri", sat: "Sat", sun: "Sun" };
-const BRAND = { cast: "Chromecast", braviatv: "Sony Bravia", samsungtv: "Samsung TV", androidtv_remote: "Android TV", apple_tv: "Apple TV",
+const BRAND = { group: "Speaker group", cast: "Chromecast", braviatv: "Sony Bravia", samsungtv: "Samsung TV", androidtv_remote: "Android TV", apple_tv: "Apple TV",
   wiim: "WiiM", dlna_dmr: "DLNA", homekit_controller: "HomeKit", matter: "Matter", ipp: "Printer", upnp: "Router", backup: "Home Assistant backup",
-  ha: "Home Assistant", webostv: "LG TV", kasa: "Kasa", hue: "Hue", sonos: "Sonos", lg: "LG", govee: "Govee", thinq: "LG ThinQ", dyson: "Dyson", ecovacs: "Ecovacs", pentair: "Pentair", schlage: "Schlage", smt: "Smart Meter Texas", water: "My Water Advisor", atmos: "Atmos Energy", rainbird: "Rain Bird", ring: "Ring", nest: "Nest", lennox: "Lennox", tuya: "Smart Life", hub: "Hub" };
+  ha: "Home Assistant", webostv: "LG TV", kasa: "Kasa", hue: "Hue", sonos: "Sonos", lg: "LG", govee: "Govee", thinq: "LG ThinQ", dyson: "Dyson", ecovacs: "Ecovacs", pentair: "Pentair", schlage: "Schlage", smt: "Smart Meter Texas", water: "My Water Advisor", atmos: "Atmos Energy", leviton: "Leviton", rainbird: "Rain Bird", ring: "Ring", nest: "Nest", lennox: "Lennox", tuya: "Smart Life", hub: "Hub" };
 // These brands have no rename API, so the hub keeps the name.
 const HUB_NAMED = new Set(["govee", "lg", "thinq", "dyson", "ecovacs", "pentair", "schlage", "smt", "water", "rainbird", "ring", "nest", "lennox", "tuya"]);
 
@@ -70,11 +70,12 @@ async function api(method, path, body, { timeout = method === "GET" ? 12000 : 20
     if (ctl.signal.aborted) throw new Error("The hub took too long to answer. Try again.");
     throw new Error("Can't reach the hub. Check Wi‑Fi or Tailscale.");
   } finally { clearTimeout(timer); signal?.removeEventListener("abort", onAbort); }
+  noteVersion(res.headers.get("X-Hub-Version"));
   const data = res.headers.get("content-type")?.includes("json") ? await res.json() : null;
   // Only the hub's own "Sign in required" means you're signed out. A brand saying 401 (Rain Bird, Ring or Nest
   // rejecting a password or code) is shown as an error instead.
   if (res.status === 401 && !path.startsWith("/api/auth/") && data?.detail === "Sign in required") {
-    state.signedIn = false; showLogin(); throw new Error("Sign in required");
+    state.signedIn = false; drawVersion(); showLogin(); throw new Error("Sign in required");
   }
   if (!res.ok) {
     const detail = data?.detail;
@@ -82,6 +83,56 @@ async function api(method, path, body, { timeout = method === "GET" ? 12000 : 20
   }
   return data;
 }
+
+// ---------- which version is answering ----------
+// Every answer names the hub's version. When it differs from the one this page was opened with, the page is out of date.
+let pageVersion = null, pageOld = false;
+// The label in the header, on every tab: the version you're using, and whether an update is on its way.
+function drawVersion() {
+  const el = document.getElementById("ver"), v = state.version;
+  if (!el) return;
+  el.hidden = !(v?.commit && state.signedIn);
+  if (el.hidden) return;
+  const [cls, text] = pageOld ? ["warn", `${pageVersion} · old page`] : v.state === "trying" ? ["busy", `${v.commit} · trying update`]
+    : v.state === "switching" ? ["busy", `${v.commit} · switching`] : v.state === "checking" ? ["busy", `${v.commit} · just updated`] : ["", `${v.commit} · live`];
+  el.className = `ver ${cls}`;
+  el.textContent = text;
+  el.setAttribute("aria-label", `Hub version ${text}. Open what's new`);
+  clearTimeout(verTimer);
+  if (v.state !== "live") verTimer = setTimeout(loadVersion, v.state === "checking" ? 8000 : 3000);
+}
+let verTimer;
+document.getElementById("ver")?.addEventListener("click", () => { if (!sheet.open) ["trying", "switching"].includes(state.version?.state) ? openUpdate() : openNotes(); });
+function noteVersion(v) {
+  if (!v) return;
+  pageVersion ??= v;
+  const old = v !== pageVersion;
+  if (old !== pageOld) { pageOld = old; drawVersion(); }
+  let bar = document.getElementById("new-version");
+  if (!old) return bar?.remove();
+  if (bar || document.getElementById("upd-wait")) return;       // the update sheet reloads by itself
+  bar = document.createElement("div");
+  bar.id = "new-version"; bar.className = "new-version"; bar.setAttribute("role", "status");
+  bar.innerHTML = `<span><b>The hub was updated.</b> This page is still the old version.</span><button class="pill small primary">Load the new one</button>`;
+  bar.querySelector("button").onclick = () => location.reload();
+  document.querySelector(".top").after(bar);
+}
+const sinceText = (t) => { const d = new Date(t * 1000), time = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  return d.toDateString() === new Date().toDateString() ? time : `${d.toLocaleDateString([], { month: "short", day: "numeric" })}, ${time}`; };
+const liveLine = () => state.version?.commit ? `Live: ${state.version.commit}, since ${sinceText(state.version.started)}` : "Releases and branches";
+async function loadVersion() {
+  try { state.version = await api("GET", "/api/version"); } catch { if (state.version && state.version.state !== "live") { clearTimeout(verTimer); verTimer = setTimeout(loadVersion, 3000); } return; }
+  const line = document.getElementById("live-line");
+  if (line) line.textContent = liveLine();
+  drawVersion();
+  const from = sessionStorage.getItem("updating");
+  if (!from || waitingForHub) return;       // still waiting: the message is for the page after the reload
+  sessionStorage.removeItem("updating");
+  const [commit, kind] = from.split(" ");
+  if (commit !== state.version.commit) toast(`You're on the new version, ${state.version.commit}`);
+  else toast(kind === "update" ? `The update didn't take. You're still on ${commit}` : `Restarted. Same version, ${commit}`);
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden && state.signedIn) loadVersion(); });
 
 let toastTimer;
 function toast(msg) {
@@ -92,6 +143,38 @@ function toast(msg) {
   toastTimer = setTimeout(() => el.classList.remove("show"), 2800);
 }
 
+// Toast with an Undo button (for changes that are easy to take back).
+function toastUndo(msg, undo) {
+  const el = $("#toast");
+  el.innerHTML = `<span>${esc(msg)}</span><button class="toast-btn">Undo</button>`;
+  el.classList.add("show", "actionable");
+  el.querySelector(".toast-btn").onclick = () => { el.classList.remove("show", "actionable"); undo(); };
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show", "actionable"), 5000);
+}
+
+// In-app replacements for confirm() and prompt(): a small sheet with the question and two buttons.
+function ask(message, { ok = "OK", cancel = "Cancel", danger = false, input = null, placeholder = "" } = {}) {
+  return new Promise((resolve) => {
+    let dlg = document.getElementById("ask");
+    if (!dlg) { dlg = document.createElement("dialog"); dlg.id = "ask"; dlg.className = "ask"; document.body.append(dlg); }
+    const [head, ...rest] = String(message).split("\n\n");
+    dlg.innerHTML = `<form method="dialog">
+      <p class="ask-title">${esc(head)}</p>${rest.length ? `<p class="ask-text">${esc(rest.join(" "))}</p>` : ""}
+      ${input !== null ? `<input class="ask-input" value="${esc(input)}" placeholder="${esc(placeholder)}" autocomplete="off">` : ""}
+      <div class="ask-btns"><button class="pill" value="cancel">${esc(cancel)}</button>
+        <button class="pill ${danger ? "danger solid" : "primary"}" value="ok">${esc(ok)}</button></div></form>`;
+    const field = dlg.querySelector(".ask-input");
+    dlg.onclose = () => resolve(dlg.returnValue === "ok" ? (field ? field.value : true) : (field ? null : false));
+    dlg.returnValue = "";
+    dlg.showModal();
+    (field || dlg.querySelector('[value="ok"]')).focus();
+    field?.select();
+    field?.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); dlg.close("ok"); } });
+  });
+}
+const askText = (message, value = "", placeholder = "") => ask(message, { input: value ?? "", placeholder, ok: "Save" });
+
 function debounce(fn, ms) {
   let t;
   return (...args) => { clearTimeout(t); t = setTimeout(() => fn(...args), ms); };
@@ -100,12 +183,13 @@ function debounce(fn, ms) {
 function setSync(text) { $("#sync").textContent = text; }
 
 // ---------- state ----------
-const state = { tab: "rooms", devices: [], rooms: [], scenes: [], schedules: [], errors: [], hue: null, status: null, signedIn: false, me: null, passkeys: [] };
+const state = { tab: "rooms", group: "lights", devices: [], favorites: [], rooms: [], scenes: [], schedules: [], errors: [], hue: null, status: null, signedIn: false, me: null, passkeys: [] };
 
 async function loadDevices({ fresh = false, signal } = {}) {
   const data = await api("GET", "/api/devices" + (fresh ? "?fresh=1" : ""), undefined, { signal, timeout: fresh ? 30000 : 12000 });
   state.devices = data.devices;
   state.rooms = data.rooms;
+  state.favorites = data.favorites || [];
   state.errors = data.errors;
   setSync("Updated " + new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }));
 }
@@ -114,23 +198,30 @@ async function loadDevices({ fresh = false, signal } = {}) {
 document.querySelectorAll(".tabs button").forEach((btn) =>
   btn.addEventListener("click", () => switchTab(btn.dataset.tab)));
 
-const TITLES = { rooms: "Home", scenes: "Scenes", schedules: "Schedules", insights: "Insights", settings: "Settings", admin: "Admin" };
+const TITLES = { rooms: "Home", now: "Now", scenes: "Scenes", group: "Devices", schedules: "Schedules", insights: "Insights", settings: "More", admin: "Hub health" };
+const NAV_TAB = { scenes: "rooms", group: "rooms", admin: "settings" };   // pages reached from another tab keep that tab lit
 let tabAbort = new AbortController();
 let renderSeq = 0;
 let shown = { tab: null, html: null };
 
+function setTitle(text) {
+  $("#title").textContent = text;
+  document.querySelector(".top").classList.toggle("long", text.length > 11);
+}
+
 function switchTab(tab) {
+  if (tab === "settings" && (state.tab !== "settings" || settingsPanel)) settingsPanel = null;
   if (tab === state.tab && shown.tab === tab) { window.scrollTo({ top: 0, behavior: "smooth" }); return render(true); }
   tabAbort.abort();                 // cancel the previous tab's reads
   tabAbort = new AbortController();
   state.tab = tab;
   shown = { tab: null, html: null };
   document.querySelectorAll(".tabs button").forEach((b) => {
-    const on = b.dataset.tab === tab;
+    const on = b.dataset.tab === (NAV_TAB[tab] || tab);
     b.classList.toggle("active", on);
     b.setAttribute("aria-current", on ? "page" : "false");
   });
-  $("#title").textContent = TITLES[tab];
+  setTitle(TITLES[tab]);
   window.scrollTo(0, 0);
   render(true);
 }
@@ -152,7 +243,14 @@ async function render(fetch = false, { fresh = false } = {}) {
   try {
     if (tab === "rooms") {
       state.devices.length ? renderRooms() : setView(skeleton());
-      if (fetch || fresh || !state.devices.length) { await loadDevices({ fresh, signal }); if (live()) renderRooms(); }
+      if (fetch || fresh || !state.devices.length) {
+        await Promise.all([loadDevices({ fresh, signal }), loadGlance(signal).then(() => { if (live() && state.devices.length) renderRooms(); })]);
+        if (live()) renderRooms();
+      }
+    }
+    if (tab === "group") {
+      state.devices.length ? renderGroup() : setView(skeleton());
+      if (fetch || fresh || !state.devices.length) { await loadDevices({ fresh, signal }); if (live()) renderGroup(); }
     }
     if (tab === "scenes") {
       state.scenes.length ? renderScenes() : setView(skeleton(4));
@@ -187,6 +285,7 @@ async function render(fetch = false, { fresh = false } = {}) {
       }
     }
     if (tab === "admin") await renderAdmin({ fetch: true, signal, live });
+    if (tab === "now") await renderNow({ fetch: true, signal, live });
   } catch (err) {
     if (err.name === "AbortError" || !live()) return;
     if (!state.signedIn) return;
@@ -240,17 +339,74 @@ const ICON_PATHS = {
   camera: '<rect x="3" y="6" width="13" height="12" rx="2"/><path d="m16 10 5-3v10l-5-3z"/>',
   sparkle: '<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8zM19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z"/>',
   power: '<path d="M12 3v8M6.3 7a8 8 0 1 0 11.4 0"/>',
+  upload: '<path d="M12 16V4M7 9l5-5 5 5M5 20h14"/>',
+  house: '<path d="M3 11 12 4l9 7v9a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/>',
+  database: '<ellipse cx="12" cy="5.5" rx="7.5" ry="2.5"/><path d="M4.5 5.5v13c0 1.4 3.4 2.5 7.5 2.5s7.5-1.1 7.5-2.5v-13M4.5 12c0 1.4 3.4 2.5 7.5 2.5s7.5-1.1 7.5-2.5"/>',
+  list: '<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/>',
+  cpu: '<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>',
+  refresh: '<path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/>',
+  heart: '<path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z"/>',
   chevron: '<path d="m9 6 6 6-6 6"/>',
 };
 ICON_PATHS.dimmer = ICON_PATHS.light;
-ICON_PATHS.sensor = ICON_PATHS.meter || ICON_PATHS.power;
+Object.assign(ICON_PATHS, {
+  flame: '<path d="M12 3c1 3.5 5 5.5 5 10a5 5 0 0 1-10 0c0-2.2 1.2-3.6 2.4-4.6.2 1.6 1 2.6 2.1 3 .1-3.2-.2-5.7.5-8.4z"/>',
+  drop: '<path d="M12 3s6 6.5 6 11a6 6 0 0 1-12 0c0-4.5 6-11 6-11z"/>',
+  printer: '<path d="M7 9V3h10v6M7 17H5a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-2"/><rect x="7" y="14" width="10" height="7" rx="1"/>',
+  gauge: '<path d="M4.5 17a8.5 8.5 0 1 1 15 0"/><path d="m12 13 4-4"/><circle cx="12" cy="13" r="1.2"/>',
+  thermo: '<path d="M10 14.5V5a2 2 0 0 1 4 0v9.5a4 4 0 1 1-4 0z"/><path d="M12 11v6"/>',
+  battery: '<rect x="3" y="7" width="16" height="10" rx="2"/><path d="M21 11v2M6 10v4"/>',
+  motion: '<circle cx="13" cy="4.5" r="1.8"/><path d="m9 21 2.5-6 2.5 2v4M8 12l2.5-4.5 3.5 1.5 2.5 3M11.5 15 10 9.5"/>',
+});
+ICON_PATHS.sensor = ICON_PATHS.gauge;
 function icon(name, cls = "ic") {
   return `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICON_PATHS[name] || ICON_PATHS.power}</svg>`;
 }
 function deviceIcon(d) {
   if (d.kind === "lock") return icon(d.on ? "lock" : "unlock");
+  if (d.kind === "meter" || d.kind === "sensor") {
+    const text = `${d.brand} ${d.name} ${(d.details || []).map((x) => x.label).join(" ")}`.toLowerCase();
+    if (/atmos|gas/.test(text)) return icon("flame");
+    if (/water|flow|leak|moisture|humidity/.test(text)) return icon("drop");
+    if (/ipp|printer|ink|toner/.test(text)) return icon("printer");
+    if (/temperature|thermo/.test(text)) return icon("thermo");
+    if (/motion|occupancy|presence/.test(text)) return icon("motion");
+    if (/smt|electric|power|energy|kwh/.test(text)) return icon("meter");
+    if (/battery/.test(text)) return icon("battery");
+    return icon("gauge");
+  }
   return icon(d.kind);
 }
+const isReadout = (d) => d.kind === "meter" || d.kind === "sensor";
+
+// The number that matters on a tile, large, with a short line under it.
+function tileValue(d) {
+  if (!d.online) return { big: "", small: "Not responding" };
+  const t = d.thermostat;
+  if (d.kind === "thermostat" && t) {
+    const set = t.mode === "COOL" ? t.cool : t.mode === "HEAT" ? t.heat : null;
+    const doing = t.hvac === "HEATING" ? "Heating" : t.hvac === "COOLING" ? "Cooling" : t.mode === "OFF" ? "Off" : "Idle";
+    return { big: t.current != null ? `${Math.round(t.current)}°` : "", small: set != null && doing !== "Off" ? `${doing} to ${Math.round(set)}°` : doing };
+  }
+  if (d.kind === "lock") return { big: d.on ? "Locked" : "Unlocked", small: d.battery != null && d.battery <= 25 ? `battery ${d.battery}%` : "" };
+  if (d.kind === "speaker") return { big: d.playing ? "Playing" : "Paused", small: d.media || "" };
+  if (d.kind === "tv") return { big: d.on ? "On" : "Off", small: d.on ? (d.media || d.source || "") : "" };
+  if (d.kind === "blind") return { big: d.level != null ? `${d.level}%` : (d.on ? "Open" : "Closed"), small: d.level != null ? (d.level ? "open" : "closed") : "" };
+  if (["light", "dimmer"].includes(d.kind)) return { big: d.on ? (d.brightness ? `${d.brightness}%` : "On") : "Off", small: d.on && d.watts ? `${Math.round(d.watts)} W` : "" };
+  if (d.kind === "plug") return { big: d.on ? (d.watts != null ? `${d.watts < 10 ? d.watts.toFixed(1) : Math.round(d.watts)} W` : "On") : "Off", small: d.on && d.watts != null ? "on" : "" };
+  if (isReadout(d)) {
+    const first = (d.details || [])[0];
+    const media = d.media || "";
+    const m = media.match(/^(.*?)(-?\d[\d.,]*\s*(?:%|°F?|°C?|[A-Za-z]{1,5})?)$/);
+    if (first && !media) return { big: first.value, small: first.label };
+    if (m) return { big: m[2].trim(), small: m[1].replace(/[·:\s]+$/, "") };
+    return { big: media.split(" · ")[0] || "–", small: media.split(" · ").slice(1).join(" · ") };
+  }
+  if (d.kind === "sprinkler") return { big: d.on ? "Watering" : "Idle", small: d.media || "" };
+  const sub = tileStatus(d);
+  return { big: d.on == null ? "" : d.on ? "On" : "Off", small: sub === "On" || sub === "Off" ? "" : sub };
+}
+const slideKind = (d) => d.online && (d.capabilities.includes("brightness") ? "brightness" : d.capabilities.includes("position") ? "position" : null);
 
 // A device is "active" when it's on, playing, running or unlocked (unlocked is a warning).
 function isActive(d) {
@@ -263,17 +419,22 @@ function isActive(d) {
 function deviceTile(d) {
   const active = isActive(d);
   const toggles = d.capabilities.includes("onoff") && d.online;
-  const glow = active && d.color ? `style="--glow:${esc(d.color)}"` : "";
+  const slide = slideKind(d);
+  const lvl = slide === "brightness" ? (d.on ? d.brightness ?? 100 : 0) : slide === "position" ? d.level ?? (d.on ? 100 : 0) : null;
+  const style = [active && d.color ? `--glow:${esc(d.color)}` : "", lvl != null ? `--lvl:${lvl}%` : ""].filter(Boolean).join(";");
   const unlocked = d.kind === "lock" && d.online && !d.on;
+  const v = tileValue(d);
   const iconHtml = toggles
     ? `<button class="tile-icon" data-toggle="${esc(d.id)}" aria-label="${esc(d.name)}: turn ${active ? "off" : "on"}" aria-pressed="${active}">${deviceIcon(d)}</button>`
     : `<span class="tile-icon">${deviceIcon(d)}</span>`;
   return `
-    <div class="dtile ${active ? "active" : ""} ${d.online ? "" : "offline"} ${unlocked ? "alert" : ""} ${d.color && active ? "tinted" : ""}" data-id="${esc(d.id)}" ${glow}>
+    <div class="dtile ${active ? "active" : ""} ${d.online ? "" : "offline"} ${unlocked ? "alert" : ""} ${d.color && active ? "tinted" : ""} ${isReadout(d) ? "readout" : ""} ${slide ? "slidable" : ""}"
+      data-id="${esc(d.id)}" ${slide ? `data-slide="${slide}"` : ""} ${toggles ? "data-tap-toggle" : ""} style="${style}">
+      ${slide ? `<span class="tile-fill" aria-hidden="true"></span>` : ""}
       ${iconHtml}
-      <button class="tile-body" data-open="${esc(d.id)}">
+      <button class="tile-body" data-open="${esc(d.id)}" aria-label="${esc(d.name)}, ${esc([v.big, v.small].filter(Boolean).join(", "))}. Open controls">
         <span class="tile-name">${esc(d.name)}</span>
-        <span class="tile-status">${esc(tileStatus(d))}</span>
+        <span class="tile-val">${v.big ? `<b>${esc(String(v.big).replace(/\s+%$/, "%"))}</b>` : ""}${v.small ? `<span>${esc(v.small)}</span>` : ""}</span>
       </button>
       ${d.kind === "sprinkler" && d.on ? `<button class="pill danger tile-act" data-stop="${esc(d.id)}">Stop</button>` : ""}
       ${unlocked ? `<button class="pill primary tile-act" data-lock="${esc(d.id)}">Lock</button>` : ""}
@@ -285,29 +446,63 @@ function tileStatus(d) {
   return deviceSub(d).split(" · ").slice(1).join(" · ") || (d.on ? "On" : "Off");
 }
 
-function homeSummary() {
-  const on = state.devices.filter((d) => d.online && ["light", "dimmer"].includes(d.kind) && d.on).length;
-  const playing = state.devices.filter((d) => d.kind === "speaker" && d.playing).map((d) => d.name);
-  const unlocked = state.devices.filter((d) => d.kind === "lock" && d.online && !d.on).length;
-  const offline = state.devices.filter((d) => !d.online).length;
-  const bits = [on ? `${on} light${on > 1 ? "s" : ""} on` : "Lights off"];
-  if (playing.length) bits.push(`${playing.join(", ")} playing`);
-  if (unlocked) bits.push(`${unlocked} unlocked`);
-  if (offline) bits.push(`${offline} not responding`);
-  return bits.join(" · ");
+let glance = null;
+async function loadGlance(signal) {
+  try { glance = await api("GET", "/api/home", undefined, { signal }); } catch (err) { if (err.name === "AbortError") throw err; }
+  if (!state.scenes.length) { try { state.scenes = await api("GET", "/api/scenes", undefined, { signal }); } catch (err) { if (err.name === "AbortError") throw err; } }
 }
 
+function glanceHtml() {
+  const alerts = [];
+  for (const d of state.devices) {
+    if (d.kind === "lock" && d.online && !d.on) alerts.push({ level: "serious", title: `${d.name} is unlocked`, act: `<button class="pill small primary" data-lock="${esc(d.id)}">Lock</button>` });
+    else if (d.battery != null && d.battery <= 15 && d.online) alerts.push({ level: "warning", title: `${d.name}: battery ${d.battery}%`, open: d.id });
+  }
+  const running = state.devices.filter((d) => d.kind === "sprinkler" && d.on);
+  for (const d of running) alerts.push({ level: "good", title: `${d.name} is watering`, text: d.media || "", act: `<button class="pill small danger" data-stop="${esc(d.id)}">Stop</button>` });
+  const offline = state.devices.filter((d) => !d.online);
+  if (offline.length) alerts.push({ level: "warning", title: offline.length === 1 ? `${offline[0].name} isn't responding` : `${offline.length} devices aren't responding`,
+    text: offline.slice(0, 4).map((d) => d.name).join(", ") + (offline.length > 4 ? "…" : "") });
+  for (const a of glance?.alerts || []) alerts.push(a);
+
+  const cards = [];
+  const w = state.devices.filter((d) => d.online && d.watts > 0 && isActive(d)).reduce((s, d) => s + d.watts, 0);
+  if (w) cards.push({ label: "Using now", value: w >= 1000 ? `${(w / 1000).toFixed(1)} kW` : `${Math.round(w)} W`, sub: "devices that report it", go: "now" });
+  for (const r of glance?.readings || []) cards.push(r);
+  const lvlIcon = { good: "✓", warning: "!", serious: "!" };
+  return { alerts: alerts.length ? `<div class="card attention">${alerts.slice(0, 5).map((a) => `
+      <div class="row rec" ${a.go ? `data-go="${esc(a.go)}"` : a.open ? `data-open="${esc(a.open)}"` : ""}>
+        <span class="status status-${a.level}" aria-hidden="true">${lvlIcon[a.level] || "!"}</span>
+        <div class="main"><span class="name">${esc(a.title)}</span>${a.text ? `<span class="sub">${esc(a.text)}</span>` : ""}</div>
+        ${a.act || (a.go || a.open ? icon("chevron", "ic chev") : "")}</div>`).join("")}</div>` : "",
+    cards: cards.length ? `<div class="glance">${cards.map((c) => `
+      <button class="gcard" ${c.go ? `data-go="${esc(c.go)}"` : ""}><span class="g-label">${esc(c.label)}</span>
+        <span class="g-value">${esc(c.value)}</span><span class="g-sub">${esc(c.sub || "")}</span></button>`).join("")}</div>` : "" };
+}
+
+function sceneStripHtml() {
+  if (!state.scenes.length) return "";
+  const pick = [...state.scenes].sort((a, b) => (b.active - a.active)).slice(0, 8);
+  return `<div class="filter-chips scene-strip" aria-label="Scenes">${pick.map((sc) => `
+      <button class="fchip ${sc.active ? "on" : ""}" data-scene="${esc(sc.id)}"><span class="swatch mini" style="--h:${sceneHue(sc.name)}" aria-hidden="true"></span>${esc(sc.name)}${sc.group ? ` <span class="muted">· ${esc(sc.group)}</span>` : ""}</button>`).join("")}
+      <button class="fchip" data-go="scenes">All scenes ${icon("chevron", "ic chev")}</button></div>`;
+}
+
+const onTiles = () => state.tab === "rooms" || state.tab === "group";
 function renderRooms() {
+  if (state.tab === "group") return renderGroup();
   const groups = state.rooms.map((r) => ({ room: r, devices: state.devices.filter((d) => d.room_id === r.id) }));
-  const unassigned = state.devices.filter((d) => d.room_id == null);
+  const readouts = state.devices.filter((d) => d.room_id == null && isReadout(d));
+  const unassigned = state.devices.filter((d) => d.room_id == null && !isReadout(d) && !d.members?.length);
   const section = (title, devices, roomId) => {
     const on = devices.filter(isActive).length;
     const canPower = devices.some((d) => d.capabilities.includes("onoff"));
     return `
-      <section class="room">
+      <section class="room" ${roomId != null ? `data-room="${roomId}"` : ""}>
         <div class="room-head">
           <h2>${esc(title)}</h2>
           <span class="room-count">${on ? `${on} on` : ""}</span>
+          ${roomId == null && title === "No room yet" ? `<span class="room-actions"><button class="chip-btn" data-rooms-suggest>${icon("sparkle", "ic")} Sort into rooms</button></span>` : ""}
           ${roomId != null && canPower ? `<span class="room-actions">
             <button class="chip-btn" data-room-power="${roomId}" data-on="true" aria-label="All on in ${esc(title)}">All on</button>
             <button class="chip-btn" data-room-power="${roomId}" data-on="false" aria-label="All off in ${esc(title)}">All off</button>
@@ -316,22 +511,31 @@ function renderRooms() {
         <div class="tile-grid">${devices.map(deviceTile).join("")}</div>
       </section>`;
   };
-  let html = `<p class="summary">${esc(homeSummary())}</p>`;
+  const favs = state.favorites.map((id) => state.devices.find((d) => d.id === id)).filter(Boolean);
+  const g = glanceHtml();
+  let html = `${groupChipsHtml()}${g.alerts}${roomlessHtml()}
+    ${favs.length ? `<section class="room favs"><div class="room-head"><h2>Favorites</h2></div><div class="tile-grid">${favs.map(deviceTile).join("")}</div></section>` : ""}
+    ${g.cards}${sceneStripHtml()}${speakerGroupsHtml()}`;
   for (const { room, devices } of groups) if (devices.length) html += section(room.name, devices, room.id);
-  if (unassigned.length) html += section("No room yet", unassigned, null) + `<p class="note">Tap a device to rename it or put it in a room.</p>`;
+  if (unassigned.length) html += section("No room yet", unassigned, null) + `<p class="note">Hold a device to rename it, put it in a room or add it to Favorites.</p>`;
+  if (readouts.length) html += section("Meters and sensors", readouts, null);
   if (!state.devices.length) html = `<p class="empty">Looking for devices… Hue, Kasa, Sonos and Schlage come from Home Assistant (Settings → Home Assistant); Govee appears on its own.</p>`;
   setView(html + errorsHtml());
 }
 
 // Redraw one tile (and the counts) in place, instead of the whole page.
 function patchTile(d) {
-  const tile = view.querySelector(`.dtile[data-id="${CSS.escape(d.id)}"]`);
-  if (!tile) return renderRooms();
-  const tmp = document.createElement("div");
-  tmp.innerHTML = deviceTile(d).trim();
-  tile.replaceWith(tmp.firstElementChild);
-  const summary = view.querySelector(".summary");
-  if (summary) summary.textContent = homeSummary();
+  const tiles = view.querySelectorAll(`.dtile[data-id="${CSS.escape(d.id)}"]`);      // a favorite shows twice
+  if (!tiles.length) return renderRooms();
+  for (const tile of tiles) {
+    const tmp = document.createElement("div");
+    tmp.innerHTML = deviceTile(d).trim();
+    tile.replaceWith(tmp.firstElementChild);
+  }
+  const chips = view.querySelector(".group-chips");
+  if (chips) chips.outerHTML = groupChipsHtml();
+  const att = view.querySelector(".attention, .glance");
+  if (att && (d.kind === "lock" || d.watts)) return renderRooms();
   shown = { tab: null, html: null };  // the page no longer matches the last full draw
 }
 function setDeviceOn(d, on) { if (d.kind === "speaker") d.playing = on; else d.on = on; }
@@ -352,9 +556,82 @@ view.addEventListener("click", async (e) => {
   pendingToggle.set(d.id, tap);
   try {
     await api("POST", `/api/devices/${encodeURIComponent(d.id)}/state`, { on: turnOn });
+    if (pendingToggle.get(d.id) === tap) toastUndo(`${d.name} ${d.kind === "speaker" ? (turnOn ? "playing" : "paused") : turnOn ? "on" : "off"}`, () => btn.isConnected ? btn.click() : view.querySelector(`[data-toggle="${CSS.escape(d.id)}"]`)?.click());
   } catch (err) {
-    if (pendingToggle.get(d.id) === tap) { setDeviceOn(d, was); if (state.tab === "rooms") patchTile(d); }
+    if (pendingToggle.get(d.id) === tap) { setDeviceOn(d, was); if (onTiles()) patchTile(d); }
     toast(`${d.name}: ${err.message}`);
+  }
+});
+
+// Tiles: tap toggles (devices that turn on and off) or opens; hold opens the controls; slide sideways sets
+// brightness or position, like the Home app.
+let gesture = null;
+view.addEventListener("pointerdown", (e) => {
+  const tile = e.target.closest(".dtile");
+  if (!tile || e.button > 0 || e.target.closest(".tile-act, .tile-icon")) return;
+  const d = state.devices.find((x) => x.id === tile.dataset.id);
+  if (!d) return;
+  gesture = { tile, d, x: e.clientX, y: e.clientY, id: e.pointerId, mode: null, value: null,
+    timer: setTimeout(() => { if (gesture && !gesture.mode) { gesture.mode = "hold"; navigator.vibrate?.(10); openDevice(d.id); } }, 480) };
+});
+view.addEventListener("pointermove", (e) => {
+  const g = gesture;
+  if (!g || e.pointerId !== g.id) return;
+  const dx = e.clientX - g.x, dy = e.clientY - g.y;
+  if (!g.mode && Math.abs(dy) > 10) { clearTimeout(g.timer); gesture = null; return; }   // scrolling
+  if (!g.mode && Math.abs(dx) > 10) {
+    clearTimeout(g.timer);
+    if (!g.tile.dataset.slide) { gesture = null; return; }
+    g.mode = "slide";
+    g.tile.classList.add("sliding");
+    g.tile.setPointerCapture(e.pointerId);
+  }
+  if (g.mode === "slide") {
+    const r = g.tile.getBoundingClientRect();
+    g.value = Math.max(0, Math.min(100, Math.round(((e.clientX - r.left) / r.width) * 100)));
+    g.tile.style.setProperty("--lvl", `${g.value}%`);
+    const big = g.tile.querySelector(".tile-val b");
+    if (big) big.textContent = `${g.value}%`;
+    e.preventDefault();
+  }
+});
+async function endGesture(e) {
+  const g = gesture;
+  if (!g || e.pointerId !== g.id) return;
+  clearTimeout(g.timer);
+  gesture = null;
+  if (g.mode === "hold") { suppressNextClick = true; return; }
+  if (g.mode !== "slide" || e.type === "pointercancel") { g.tile.classList.remove("sliding"); return; }
+  suppressNextClick = true;
+  const { d } = g, field = g.tile.dataset.slide, before = { on: d.on, brightness: d.brightness, level: d.level };
+  if (field === "brightness") { d.on = g.value > 0; if (g.value > 0) d.brightness = g.value; }
+  else { d.level = g.value; d.on = g.value > 0; }
+  patchTile(d);
+  try {
+    await api("POST", `/api/devices/${encodeURIComponent(d.id)}/state`, field === "brightness" ? (g.value > 0 ? { on: true, brightness: g.value } : { on: false }) : { position: g.value });
+  } catch (err) { Object.assign(d, before); if (onTiles()) patchTile(d); toast(`${d.name}: ${err.message}`); }
+}
+view.addEventListener("pointerup", endGesture);
+view.addEventListener("pointercancel", endGesture);
+let suppressNextClick = false;
+view.addEventListener("click", (e) => {
+  if (suppressNextClick) { suppressNextClick = false; e.stopImmediatePropagation(); e.preventDefault(); return; }
+  // a tap anywhere on a tile that turns on and off toggles it
+  const body = e.target.closest(".dtile[data-tap-toggle] .tile-body");
+  if (body) { e.stopImmediatePropagation(); body.closest(".dtile").querySelector("[data-toggle]")?.click(); }
+}, true);
+view.addEventListener("contextmenu", (e) => { if (e.target.closest(".dtile")) e.preventDefault(); });
+
+// Links from the Home tab's cards: "insights:gas", "now", "scenes", "settings:backup"
+view.addEventListener("click", (e) => {
+  const go = e.target.closest("[data-go]");
+  if (!go || e.target.closest("button:not([data-go]) , a")) return;
+  const [tab, sub] = go.dataset.go.split(":");
+  if (tab === "insights" && sub) insightView = sub;
+  switchTab(tab);
+  if (tab === "settings" && sub) {
+    settingsPanel = { backup: "Backup to your S3 bucket" }[sub] || null;
+    if (view.querySelector(".set-index")) showSettingsPanel(settingsPanel);
   }
 });
 
@@ -374,14 +651,14 @@ view.addEventListener("click", async (e) => {
   const stopBtn = e.target.closest("[data-stop]");
   if (stopBtn) {
     stopBtn.disabled = true;
-    try { await api("POST", `/api/devices/${encodeURIComponent(stopBtn.dataset.stop)}/state`, { action: "stop" }); toast("Stopped"); await loadDevices(); renderRooms(); }
+    try { await api("POST", `/api/devices/${encodeURIComponent(stopBtn.dataset.stop)}/state`, { action: "stop" }); toast("Stopped"); await loadDevices(); render(false); }
     catch (err) { toast(err.message); stopBtn.disabled = false; }
     return;
   }
   const lockBtn = e.target.closest("[data-lock]");
   if (lockBtn) {
     lockBtn.disabled = true;
-    try { await api("POST", `/api/devices/${encodeURIComponent(lockBtn.dataset.lock)}/state`, { locked: true }); toast("Locking…"); await loadDevices(); renderRooms(); }
+    try { await api("POST", `/api/devices/${encodeURIComponent(lockBtn.dataset.lock)}/state`, { locked: true }); toast("Locking…"); await loadDevices(); render(false); }
     catch (err) { toast(err.message); lockBtn.disabled = false; }
     return;
   }
@@ -391,7 +668,7 @@ view.addEventListener("click", async (e) => {
   if (roomBtn) {
     const on = roomBtn.dataset.on === "true";
     const roomId = Number(roomBtn.dataset.roomPower);
-    const targets = state.devices.filter((d) => d.room_id === roomId && d.online && d.kind !== "lock" && d.capabilities.includes("onoff"));
+    const targets = state.devices.filter((d) => d.room_id === roomId && d.online && d.kind !== "lock" && !d.members?.length && d.capabilities.includes("onoff"));
     const before = targets.map((d) => isActive(d));
     targets.forEach((d) => setDeviceOn(d, on));
     renderRooms();
@@ -400,17 +677,67 @@ view.addEventListener("click", async (e) => {
       if (!r.ok) {
         toast(`${r.failed.length} device(s) didn't respond`);
         targets.forEach((d, i) => { if (r.failed.includes(d.id)) setDeviceOn(d, before[i]); });
-        if (state.tab === "rooms") renderRooms();
+        if (onTiles()) renderRooms();
       }
     } catch (err) {
       toast(err.message);
       targets.forEach((d, i) => setDeviceOn(d, before[i]));
-      if (state.tab === "rooms") renderRooms();
+      if (onTiles()) renderRooms();
     }
   }
 });
 
 // ---------- device sheet ----------
+// ---------- the date range control (Now and every Insights section) ----------
+// A range is { days, end }: end is the last day, or null for "up to now".
+const isoDay = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const addDays = (iso, n) => { const d = new Date(`${iso}T12:00`); d.setDate(d.getDate() + n); return isoDay(d); };
+const RANGES = {};             // key -> { get, set }: set() stores the range and shows it
+const rangeQuery = (r) => `days=${r.days}${r.end ? `&end=${r.end}` : ""}`;
+const rangePresets = (key) => key === "now" ? [1, 7, 28, 90] : [7, 14, 28, 90];
+
+function rangeText(r) {
+  if (!r.end && r.days === 1) return "Latest 24 hours";
+  const last = r.end || isoDay(new Date()), first = addDays(last, 1 - r.days);
+  const f = (iso, year) => new Date(`${iso}T12:00`).toLocaleDateString([], { month: "short", day: "numeric", ...(year ? { year: "numeric" } : {}) });
+  const year = last.slice(0, 4) !== String(new Date().getFullYear()) || first.slice(0, 4) !== last.slice(0, 4);
+  return r.days === 1 ? f(last, year) : `${f(first, year && first.slice(0, 4) !== last.slice(0, 4))} – ${r.end ? f(last, year) : "today"}`;
+}
+
+function rangeBar(key) {
+  const r = RANGES[key].get();
+  return `<div class="range-bar" data-range="${key}">
+    <span class="range-nav"><button data-r-step="-1" aria-label="Earlier dates">‹</button>
+      <button data-r-pick aria-label="Choose dates, showing ${esc(rangeText(r))}">${esc(rangeText(r))}</button>
+      <button data-r-step="1" aria-label="Later dates" ${r.end ? "" : "disabled"}>›</button></span>
+    <span class="segmented">${rangePresets(key).map((n) => `<button class="${n === r.days ? "on" : ""}" data-r-days="${n}" aria-pressed="${n === r.days}" aria-label="${n === 1 ? "One day" : `${n} days`}">${n}d</button>`).join("")}</span>
+    ${r.end ? `<button class="pill small" data-r-latest>Latest</button>` : ""}</div>`;
+}
+
+document.addEventListener("click", (e) => {
+  const bar = e.target.closest("[data-range]");
+  if (!bar) return;
+  const key = bar.dataset.range, { get, set } = RANGES[key], r = get(), today = isoDay(new Date());
+  const step = e.target.closest("[data-r-step]"), days = e.target.closest("[data-r-days]");
+  const settle = (n, end) => set({ days: n, end: end && end < today ? end : null });
+  if (step) return settle(r.days, addDays(r.end || today, Number(step.dataset.rStep) * r.days));
+  if (days) return settle(Number(days.dataset.rDays), r.end);
+  if (e.target.closest("[data-r-latest]")) return set({ days: r.days, end: null });
+  if (!e.target.closest("[data-r-pick]")) return;
+  const last = r.end || today;
+  openSheet("Choose dates", `<label class="field"><span>From</span><input type="date" id="r-from" max="${today}" value="${addDays(last, 1 - r.days)}"></label>
+    <label class="field"><span>To</span><input type="date" id="r-to" max="${today}" value="${last}"></label>
+    <div class="inline"><button class="pill primary" id="r-ok">Show these dates</button></div>`);
+  $("#r-ok", sheet).addEventListener("click", () => {
+    const a = $("#r-from", sheet).value, b = $("#r-to", sheet).value;
+    const n = Math.round((new Date(`${b}T12:00`) - new Date(`${a}T12:00`)) / 86400000) + 1;
+    if (!(n >= 1) || b > today) { toast("Pick a first day, and a last day that isn't before it or in the future"); return; }
+    if (n > 366) { toast("Pick up to a year"); return; }
+    settle(n, b);
+    sheet.close();
+  });
+});
+
 function openSheet(title, body) {
   sheet.innerHTML = `
     <div class="sheet-head"><h2>${esc(title)}</h2><button class="pill" data-close>Done</button></div>
@@ -433,6 +760,8 @@ function openDevice(id) {
     <label class="field"><span>${HUB_NAMED.has(d.brand) || d.id.startsWith("ha:") ? "Name" : `Name (also changes it in the ${esc(BRAND[d.brand] || d.brand)} app)`}</span>
       <input type="text" id="f-name" value="${esc(d.name)}" maxlength="32"></label>
     <label class="field"><span>Room</span><select id="f-room">${roomOptions}</select></label>
+    <label class="row fav-row"><span class="main"><span class="name small">Show in Favorites</span></span>
+      <span class="switch"><input type="checkbox" id="f-star" ${state.favorites.includes(d.id) ? "checked" : ""}><span></span></span></label>
     ${caps.has("playback") && d.on !== false || d.kind === "speaker" ? `<div class="field"><span id="f-media">${esc(d.media || (d.kind === "tv" ? "TV" : "Nothing playing"))}</span>
       <div class="inline media">
         <button class="pill" data-play="previous" aria-label="Previous">⏮</button>
@@ -518,6 +847,14 @@ function openDevice(id) {
     if (!name || name === d.name) return;
     try { await api("PATCH", `/api/devices/${encodeURIComponent(id)}`, { name }); d.name = name; toast("Renamed"); }
     catch (err) { toast(err.message); e.target.value = d.name; }
+  });
+  $("#f-star", sheet).addEventListener("change", async (e) => {
+    const on = e.target.checked;
+    try {
+      await api("PATCH", `/api/devices/${encodeURIComponent(id)}`, { favorite: on });
+      state.favorites = on ? [...state.favorites, id] : state.favorites.filter((x) => x !== id);
+      toast(on ? "Added to Favorites" : "Removed from Favorites");
+    } catch (err) { e.target.checked = !on; toast(err.message); }
   });
   $("#f-room", sheet).addEventListener("change", async (e) => {
     const room_id = e.target.value ? Number(e.target.value) : null;
@@ -650,6 +987,7 @@ function renderScenes() {
   }
   const scenes = groups[state.sceneGroup];
   setView(`
+    <button class="back-link" data-back="rooms">${icon("chevron", "ic back")} Home</button>
     <div class="filter-chips" role="tablist" aria-label="Room">${names.map((g) => `
       <button role="tab" class="fchip ${g === state.sceneGroup ? "on" : ""}" aria-selected="${g === state.sceneGroup}" data-scene-group="${esc(g)}">${esc(g)}${groups[g].some((s) => s.active) ? ' <span class="live-dot" aria-label="a scene is on"></span>' : ""}</button>`).join("")}
     </div>
@@ -676,9 +1014,11 @@ view.addEventListener("click", async (e) => {
   if (!btn) return;
   try {
     await api("POST", `/api/scenes/${encodeURIComponent(btn.dataset.scene)}/activate`, { dynamic: !!btn.dataset.dynamic });
-    toast("Scene on");
+    const sc = state.scenes.find((x) => x.id === btn.dataset.scene);
+    toast(`${sc?.name || "Scene"} on`);
     state.scenes = await api("GET", "/api/scenes");
-    renderScenes();
+    if (state.tab === "scenes") renderScenes();
+    else if (onTiles()) { await loadDevices(); renderRooms(); }
   } catch (err) { toast(err.message); }
 });
 
@@ -739,7 +1079,7 @@ view.addEventListener("change", async (e) => {
 view.addEventListener("click", async (e) => {
   const btn = e.target.closest("[data-del-sched]");
   if (!btn) return;
-  if (!confirm("Delete this schedule? It is removed from the device too.")) return;
+  if (!(await ask("Delete this schedule? It is removed from the device too.", { ok: "Delete", danger: true }))) return;
   try {
     await api("DELETE", `/api/schedules/${encodeURIComponent(btn.dataset.delSched)}`);
     toast("Deleted"); render(true);
@@ -807,6 +1147,7 @@ function renderSettings() {
   const smt = state.status?.smt || {};
   const water = state.status?.water || {};
   const atmos = state.status?.atmos || {};
+  const leviton = state.status?.leviton || {};
   const rainbird = state.status?.rainbird || {};
   const ring = state.status?.ring || {};
   const nest = state.status?.nest || {};
@@ -953,6 +1294,14 @@ function renderSettings() {
       "Daily gas use from the <b>Atmos Energy Account Center</b>, for the Gas insights. The hub signs in like the website and only reads. Daily figures need a wireless meter.",
       `${atmos.days ?? 0} day(s) of gas${atmos.error ? ` · ${esc(atmos.error)}` : ""}`, "atmos")}
 
+    ${accountCard("Leviton switches", leviton, `
+      <div class="row key-row"><input type="email" id="leviton-email" placeholder="My Leviton email" autocomplete="off">
+        <input type="password" id="leviton-pw" placeholder="Password" autocomplete="off">
+        <input type="text" id="leviton-code" placeholder="Verification code (if Leviton sent one)" inputmode="numeric" autocomplete="one-time-code" maxlength="12">
+        <button class="pill primary" id="leviton-on">Connect</button></div>`,
+      "Each Decora Smart switch and dimmer's energy use (kWh), the figures the My Leviton app shows under Energy Trends. Home Assistant keeps controlling the switches; the hub only reads energy.",
+      `${leviton.switches ?? 0} switch(es)${leviton.error ? ` · ${esc(leviton.error)}` : ""}`, "leviton")}
+
     ${govee.account ? "" : `<div class="section-title"><span>Found automatically</span></div>
     <div class="card"><div class="row"><div class="main"><span class="name">Govee</span><span class="sub wrap">${count("govee")} light(s). Without the account, a light only shows up after you turn on <b>LAN Control</b> for it in the Govee app.</span></div></div></div>`}
 
@@ -976,8 +1325,10 @@ function renderSettings() {
     </div>
     <div class="field inline"><input type="text" id="new-room" placeholder="New room name" maxlength="40">
       <button class="pill primary" id="add-room" style="flex:none">Add room</button></div>
+    <button class="pill" data-rooms-suggest>${icon("sparkle", "ic")} Sort devices into rooms</button>
     <p class="note">Rooms live in this hub. Hue rooms are imported the first time the bridge is paired.</p>`;
 
+  panelizeSettings();
   loadStorage();
   loadBackup();
   loadSync();
@@ -988,6 +1339,7 @@ function renderSettings() {
   });
   const accountButton = (btnId, run, done) => $(btnId)?.addEventListener("click", async (e) => {
     e.target.disabled = true;
+    e.target.classList.add("busy");
     try {
       const r = await run();
       toast(done(r));
@@ -997,7 +1349,7 @@ function renderSettings() {
       document.activeElement?.blur?.();
       render(true);
     }
-    catch (err) { toast(err.message); e.target.disabled = false; }
+    catch (err) { toast(err.message); e.target.disabled = false; e.target.classList.remove("busy"); }
   });
   accountButton("#govee-on", () => api("POST", "/api/govee/account", { api_key: val("#govee-key") }),
     (r) => `Govee connected: ${r.devices} device(s)`);
@@ -1019,6 +1371,8 @@ function renderSettings() {
     (r) => `Smart Meter Texas connected: ${r.devices} meter(s)`);
   accountButton("#atmos-on", () => api("POST", "/api/atmos/account", { username: val("#atmos-user"), password: $("#atmos-pw").value, account: val("#atmos-acct") || null }),
     (r) => `Atmos Energy connected: ${r.days} day(s) this billing period. Fetching about two years of history…`);
+  accountButton("#leviton-on", () => api("POST", "/api/leviton/account", { email: val("#leviton-email"), password: $("#leviton-pw").value, code: val("#leviton-code") || null }),
+    (r) => `Leviton connected: ${r.switches} switch(es). Fetching about two months of energy…`);
   accountButton("#water-on", () => api("POST", "/api/water/account", { username: val("#water-user"), password: $("#water-pw").value }),
     (r) => `My Water Advisor connected: ${r.devices} meter(s)`);
   $("#pentair-raw")?.addEventListener("click", async () => {
@@ -1081,7 +1435,7 @@ function renderSettings() {
     try { location.href = (await api("POST", "/api/nest/link")).url; }
     catch (err) { toast(err.message); e.target.disabled = false; }
   });
-  for (const b of ["dyson", "pentair", "smt", "water", "atmos", "rainbird", "ring", "nest", "lennox"]) accountButton(`#${b}-off`, () => api("DELETE", `/api/${b}/account`), () => `${BRAND[b]} disconnected`);
+  for (const b of ["dyson", "pentair", "smt", "water", "atmos", "leviton", "rainbird", "ring", "nest", "lennox"]) accountButton(`#${b}-off`, () => api("DELETE", `/api/${b}/account`), () => `${BRAND[b]} disconnected`);
   accountButton("#govee-off", () => api("DELETE", "/api/govee/account"), () => "Govee account disconnected");
   accountButton("#thinq-off", () => api("DELETE", "/api/thinq/account"), () => "LG ThinQ disconnected");
   $("#add-room").addEventListener("click", async () => {
@@ -1091,22 +1445,115 @@ function renderSettings() {
   });
 }
 
+// Settings as a short grouped list: each card opens on its own page. The cards are drawn as before (so their buttons
+// keep working); this sorts them into pages by their section title and shows one page at a time.
+let settingsPanel = null;
+const SETTINGS_GROUPS = [
+  ["Account", ["Account"]],
+  ["Home", ["Home Assistant", "Rooms"]],
+  ["Devices", ["Govee account", "Found automatically", "LG ThinQ appliances", "Dyson", "Ring", "Lennox iComfort", "Nest thermostat", "Pentair", "Rain Bird", "Camera"]],
+  ["Utilities", ["Smart Meter Texas", "McKinney water", "Atmos Energy gas", "Leviton switches"]],
+  ["Assistant and AI", ["Ask Home (chat)", "Local AI", "Photo analysis (optional)"]],
+  ["Data", ["Backup to your S3 bucket", "Replica hubs", "Stored on this Mac"]],
+];
+const SETTINGS_LABEL = { "Govee account": "Govee", "Found automatically": "Govee (found on the network)", "LG ThinQ appliances": "LG ThinQ",
+  "Nest thermostat": "Nest", "Photo analysis (optional)": "Photo analysis", "Backup to your S3 bucket": "Backup", "Ask Home (chat)": "Ask Home",
+  "Stored on this Mac": "Stored on this Mac", "McKinney water": "McKinney water", "Atmos Energy gas": "Atmos Energy gas" };
+const SETTINGS_ERR = { Ring: "ring", "Lennox iComfort": "lennox", "Nest thermostat": "nest", "Atmos Energy gas": "atmos", "Leviton switches": "leviton", "Rain Bird": "rainbird" };
+const GROUP_HUE = { Account: 210, Home: 28, Devices: 265, Utilities: 145, "Assistant and AI": 320, Data: 190, Hub: 0 };
+
+function panelStatus(title, panel) {
+  const names = [...panel.querySelectorAll(".card .name")].map((n) => n.textContent.trim());
+  const first = names[0] || "";
+  const sub = panel.querySelector(".card .sub")?.textContent.trim() || "";
+  const err = SETTINGS_ERR[title] && state.status?.[SETTINGS_ERR[title]]?.error;
+  if (err) return { cls: "warn", text: "Problem", sub: err };
+  if (/^Connected|is on$|^Turned on/.test(first)) return { cls: "ok", text: "On", sub: sub.split(". ")[0] };
+  if (first === "Not connected" || first === "Not available") return { cls: "off", text: first === "Not available" ? "Unavailable" : "Off", sub: "" };
+  if (title === "Rooms") return { cls: "", text: String(state.rooms.length), sub: `${state.devices.filter((d) => d.room_id != null).length} devices in rooms` };
+  if (title === "Account") return { cls: "", text: "", sub: state.me?.email || "" };
+  return { cls: "", text: "", sub: "" };
+}
+
+function panelizeSettings() {
+  const panels = new Map();
+  let cur = null;
+  for (const el of [...view.children]) {
+    if (el.classList.contains("section-title")) {
+      const title = el.textContent.trim();
+      cur = document.createElement("div");
+      cur.className = "set-panel";
+      cur.dataset.panel = title;
+      el.before(cur);
+      panels.set(title, cur);
+    }
+    if (cur) cur.appendChild(el);
+  }
+  const known = new Set(SETTINGS_GROUPS.flatMap(([, t]) => t));
+  const groups = SETTINGS_GROUPS.map(([g, titles]) => [g, titles.filter((t) => panels.has(t))]);
+  const other = [...panels.keys()].filter((t) => !known.has(t));
+  if (other.length) groups.push(["Other", other]);
+  const row = (g, t) => {
+    const st = panelStatus(t, panels.get(t));
+    const label = SETTINGS_LABEL[t] || t;
+    return `<button class="row set-row" data-panel-open="${esc(t)}">
+      <span class="set-ic" style="--h:${GROUP_HUE[g] ?? 220}" aria-hidden="true">${esc(label[0])}</span>
+      <span class="main"><span class="name">${esc(label)}</span>${st.sub ? `<span class="sub">${esc(st.sub)}</span>` : ""}</span>
+      ${st.text ? `<span class="st-badge ${st.cls}">${esc(st.text)}</span>` : ""}${icon("chevron", "ic chev")}</button>`;
+  };
+  const index = document.createElement("div");
+  index.className = "set-index";
+  index.innerHTML = `<div class="set-cols">` + groups.filter(([, t]) => t.length).map(([g, titles]) => `<div class="set-group">
+    <div class="section-title"><span>${esc(g)}</span></div>
+    <div class="card">${titles.map((t) => row(g, t)).join("")}</div></div>`).join("") + `
+    <div class="set-group"><div class="section-title"><span>Hub</span></div>
+    <div class="card">
+      <button class="row set-row" data-go-admin><span class="set-ic" style="--h:0" aria-hidden="true">${icon("heart", "ic")}</span>
+        <span class="main"><span class="name">Health and tools</span><span class="sub">Status, refresh, logs, restart</span></span>${icon("chevron", "ic chev")}</button>
+      <button class="row set-row" data-update-open><span class="set-ic" style="--h:0" aria-hidden="true">${icon("upload", "ic")}</span>
+        <span class="main"><span class="name">Update the hub</span><span class="sub" id="live-line">${esc(liveLine())}</span></span>${icon("chevron", "ic chev")}</button>
+    </div</div></div>`;
+  view.prepend(index);
+  showSettingsPanel(panels.has(settingsPanel) ? settingsPanel : null);
+}
+
+function showSettingsPanel(title) {
+  settingsPanel = title;
+  view.querySelector(".set-index").hidden = !!title;
+  view.querySelectorAll(".set-panel").forEach((p) => { p.hidden = p.dataset.panel !== title; });
+  view.querySelector(".back-link")?.remove();
+  if (title) view.insertAdjacentHTML("afterbegin", `<button class="back-link" data-back="settings">${icon("chevron", "ic back")} More</button>`);
+  setTitle(title ? (SETTINGS_LABEL[title] || title) : TITLES.settings);
+}
+
+view.addEventListener("click", (e) => {
+  const open = e.target.closest("[data-panel-open]");
+  if (open) { showSettingsPanel(open.dataset.panelOpen); window.scrollTo(0, 0); return; }
+  const back = e.target.closest("[data-back]");
+  if (back) {
+    if (state.tab === "settings") { showSettingsPanel(null); window.scrollTo(0, 0); }
+    else switchTab(back.dataset.back);
+    return;
+  }
+  if (e.target.closest("[data-go-admin]")) switchTab("admin");
+});
+
 view.addEventListener("click", async (e) => {
   const ren = e.target.closest("[data-rename-room]");
   const del = e.target.closest("[data-del-room]");
   const delKey = e.target.closest("[data-del-passkey]");
   try {
-    if (delKey && confirm("Remove this Face ID passkey? You can sign in with Google and add it again.")) {
+    if (delKey && (await ask("Remove this Face ID passkey? You can sign in with Google and add it again.", { ok: "Remove", danger: true }))) {
       await api("DELETE", `/api/auth/passkeys/${encodeURIComponent(delKey.dataset.delPasskey)}`);
       if (state.passkeys.length <= 1) hint.set(false);
       render(true);
     }
     if (ren) {
       const room = state.rooms.find((r) => r.id === Number(ren.dataset.renameRoom));
-      const name = prompt("Room name", room?.name || "");
+      const name = await askText("Room name", room?.name || "");
       if (name && name.trim()) { await api("PATCH", `/api/rooms/${ren.dataset.renameRoom}`, { name: name.trim() }); render(true); }
     }
-    if (del && confirm("Delete this room? Its devices move to “No room yet”.")) {
+    if (del && (await ask("Delete this room? Its devices move to “No room yet”.", { ok: "Delete", danger: true }))) {
       await api("DELETE", `/api/rooms/${del.dataset.delRoom}`); render(true);
     }
   } catch (err) { toast(err.message); }
@@ -1265,6 +1712,7 @@ async function afterSignIn(offerPasskey) {
   state.signedIn = state.me.signed_in;
   document.querySelector(".tabs").hidden = false;
   switchTab(state.tab);
+  loadVersion();
   if (offerAppConnect()) return;
   if (offerPasskey && canPasskey() && !hint.get()) offerFaceId();
 }
@@ -1285,7 +1733,7 @@ async function offerFaceId() {
 
 async function signOut() {
   try { await api("POST", "/api/auth/logout"); } catch {}
-  state.signedIn = false; state.me = null;
+  state.signedIn = false; state.me = null; drawVersion();
   showLogin();
 }
 
@@ -1607,7 +2055,7 @@ async function loadSync() {
     const start = (force) => api("POST", "/api/sync/start", { ...mine(), force });
     try {
       try { await start(false); } catch (err) {
-        if (!/start anyway/.test(err.message) || !confirm(`${err.message}\n\nStart anyway?`)) throw err;
+        if (!/start anyway/.test(err.message) || !(await ask(`${err.message}\n\nStart anyway?`))) throw err;
         await start(true);
       }
       syncDraft = {};
@@ -1741,3 +2189,72 @@ function photoModelRow() {
     <select id="photo-model" class="model-select">${Object.entries(PHOTO_MODEL_LABELS).map(([id, label]) =>
       `<option value="${id}" ${id === m ? "selected" : ""}>${label}</option>`).join("")}</select></label>`;
 }
+
+
+// ---------- sort devices without a room into rooms: one plan to check, edit and apply ----------
+async function openRoomSuggest() {
+  let r;
+  try { r = await api("POST", "/api/rooms/suggest"); } catch (err) { toast(err.message); return; }
+  const plan = r.plan;
+  const unsure = r.unsure || [];
+  const dev = (id) => state.devices.find((d) => d.id === id);
+  openSheet("Sort into rooms", `
+    ${plan ? `<div class="row-btns"><button class="pill primary" id="rooms-apply">Approve all ${plan.changes.length}</button></div>
+    <p class="note">Proposed from each device's name. To adjust first, type another room or untick a device. Rooms marked new are created.</p>
+    <datalist id="room-names">${[...new Set([...(r.rooms || []), ...plan.changes.map((c) => c.room)])].map((n) => `<option value="${esc(n)}">`).join("")}</datalist>
+    <div class="card room-plan">${plan.changes.map((c, i) => `
+      <label class="row room-move"><input type="checkbox" data-i="${i}" checked>
+        <span class="main"><span class="name">${esc(dev(c.device_id)?.name || c.device_id)}</span><span class="sub">${esc(c.reason)}</span></span>
+        <span class="room-pick"><input type="text" list="room-names" data-room="${i}" value="${esc(c.room)}" maxlength="40" aria-label="Room">
+          ${c.new_room ? `<span class="st-badge ok" data-new="${i}">new</span>` : ""}</span></label>`).join("")}</div>`
+    : `<p class="note">${unsure.length ? "No name points to a room." : "Every device has a room."}</p>`}
+    ${unsure.length ? `<div class="section-title"><span>Couldn't tell</span></div>
+      <p class="note">Pick a room and it's saved straight away.</p>
+      <div class="card">${unsure.map((u) => `<label class="row"><span class="main"><span class="name">${esc(u.name)}</span></span>
+        <select data-place="${esc(u.device_id)}" aria-label="Room for ${esc(u.name)}"><option value="">Choose a room</option>${state.rooms.map((x) => `<option value="${x.id}">${esc(x.name)}</option>`).join("")}</select></label>`).join("")}</div>` : ""}`);
+  sheet.querySelectorAll("[data-place]").forEach((sel) => sel.addEventListener("change", async () => {
+    const room_id = sel.value ? Number(sel.value) : null;
+    try { await api("PATCH", `/api/devices/${encodeURIComponent(sel.dataset.place)}`, { room_id }); const d = dev(sel.dataset.place); if (d) d.room_id = room_id; toast("Saved"); }
+    catch (err) { toast(err.message); }
+  }));
+  if (!plan) return;
+  const known = new Set((r.rooms || []).map((n) => n.toLowerCase()));
+  sheet.querySelectorAll("[data-room]").forEach((inp) => inp.addEventListener("input", () => {
+    const i = inp.dataset.room, isNew = inp.value.trim() && !known.has(inp.value.trim().toLowerCase());
+    let b = sheet.querySelector(`[data-new="${i}"]`);
+    if (isNew && !b) inp.insertAdjacentHTML("afterend", `<span class="st-badge ok" data-new="${i}">new</span>`);
+    if (!isNew && b) b.remove();
+  }));
+  const btn = $("#rooms-apply", sheet);
+  const count = () => { const n = sheet.querySelectorAll("[data-i]:checked").length; btn.textContent = n === plan.changes.length ? `Approve all ${n}` : `Approve ${n}`; btn.disabled = !n; };
+  sheet.querySelectorAll("[data-i]").forEach((c) => c.addEventListener("change", count));
+  btn.addEventListener("click", async () => {
+    const only = [...sheet.querySelectorAll("[data-i]:checked")].map((c) => Number(c.dataset.i));
+    const rooms = {};
+    sheet.querySelectorAll("[data-room]").forEach((inp) => { const v = inp.value.trim(); if (v && v !== plan.changes[inp.dataset.room].room) rooms[inp.dataset.room] = v; });
+    btn.disabled = true; btn.textContent = "Moving…";
+    try {
+      const res = await api("POST", `/api/chat/plans/${encodeURIComponent(plan.id)}/apply`, { only, rooms });
+      const failed = res.results.filter((x) => !x.ok).length;
+      const had = new Set(state.rooms.map((x) => x.id)), moved = only.filter((_, k) => res.results[k]?.ok).map((i) => plan.changes[i].device_id);
+      state.rooms = await api("GET", "/api/rooms");
+      const idOf = Object.fromEntries(state.rooms.map((x) => [x.name.toLowerCase(), x.id]));
+      only.forEach((i, k) => {
+        if (!res.results[k]?.ok) return;
+        const d = dev(plan.changes[i].device_id);
+        if (d) d.room_id = idOf[(rooms[i] || plan.changes[i].room).toLowerCase()] ?? d.room_id;
+      });
+      sheet.close();
+      toastUndo(failed ? `${moved.length} placed, ${failed} failed` : `${moved.length} placed in rooms`, async () => {
+        try {
+          for (const id of moved) await api("PATCH", `/api/devices/${encodeURIComponent(id)}`, { room_id: null });
+          await loadDevices();
+          for (const x of state.rooms) if (!had.has(x.id) && !state.devices.some((d) => d.room_id === x.id)) await api("DELETE", `/api/rooms/${x.id}`);
+          await loadDevices(); render(false);
+          toast("Put back as they were");
+        } catch (err) { toast(err.message); }
+      });
+    } catch (err) { toast(err.message); count(); }
+  });
+}
+document.addEventListener("click", (e) => { if (e.target.closest("[data-rooms-suggest]")) openRoomSuggest(); });

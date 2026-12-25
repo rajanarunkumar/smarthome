@@ -50,10 +50,12 @@ def run(hub: Any, ha_devices: list) -> dict[str, str]:
             moved[olds[0]] = d.id
     if not moved:
         return {}
-    rooms = hub.store.room_map()
+    rooms, favorites = hub.store.room_map(), set(hub.store.favorites())
     for old, new in moved.items():
         if old in rooms and new not in rooms:
             hub.store.set_device_room(new, rooms[old])
+        if old in favorites:
+            db.execute("UPDATE OR IGNORE favorites SET device_id = ? WHERE device_id = ?", (new, old))
         db.execute("INSERT OR IGNORE INTO device_watts (device_id, watts) SELECT ?, watts FROM device_watts WHERE device_id = ?", (new, old))
     try:
         for row in db.execute("SELECT id, device_ids FROM hub_schedules").fetchall():

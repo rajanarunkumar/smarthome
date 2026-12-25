@@ -485,7 +485,7 @@ class Chat:
         self._plans[plan["id"]] = plan
         return plan
 
-    async def apply_plan(self, plan_id: str, only: list[int] | None = None) -> dict:
+    async def apply_plan(self, plan_id: str, only: list[int] | None = None, rooms: dict[int, str] | None = None) -> dict:
         plan = self._plans.get(plan_id)
         if plan is None:
             raise HubError(404, "That plan expired. Ask again in the chat.")
@@ -500,7 +500,8 @@ class Chat:
                 if c["type"] == "rename":
                     await self.hub.rename_device(c["device_id"], c["name"])
                 elif c["type"] == "move":
-                    room = self.hub.store.room_by_name(c["room"]) or self.hub.store.add_room(c["room"])
+                    name = ((rooms or {}).get(i) or c["room"]).strip()[:40]
+                    room = self.hub.store.room_by_name(name) or self.hub.store.add_room(name)
                     self.hub.store.set_device_room(c["device_id"], room["id"])
                 elif c["type"] == "create_schedule":
                     await self.hub.create_schedules(ScheduleIn(**c["spec"]))

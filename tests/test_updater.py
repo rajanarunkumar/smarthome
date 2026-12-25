@@ -14,6 +14,13 @@ def git(cwd, *args):
     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
 
+@pytest.fixture(autouse=True)
+def data_home(tmp_path_factory, monkeypatch):
+    home = tmp_path_factory.mktemp("home")
+    monkeypatch.setenv("SMARTHOME_HOME", str(home))      # update.json must never land in a real data folder
+    return home
+
+
 @pytest.fixture
 def repos(tmp_path):
     origin, work, clone = tmp_path / "origin.git", tmp_path / "work", tmp_path / "clone"
@@ -51,13 +58,20 @@ class FakePython(Updater):
 
     def __init__(self, repo):
         super().__init__(repo=repo, python=sys.executable)
-        self.pip_calls, self.restarts = [], 0
+        self.pip_calls, self.restarts, self.tried = [], 0, []
 
     async def _run(self, *args, **kw):
-        if args[:3] == (sys.executable, "-m", "pip"):
+        if args[1:3] == ("-m", "venv"):
+            return ""
+        if args[1:3] == ("-m", "pip"):
             self.pip_calls.append(args)
             return ""
         return await super()._run(*args, **kw)
+
+    async def _start_copy(self, tree, work, python):
+        self.tried.append((tree / "app.txt").read_text().strip())
+        if "broken" in self.tried[-1]:
+            raise HubError(502, "The new version doesn't start, so nothing was changed.")
 
     def restart_now(self):
         self.restarts += 1
@@ -87,7 +101,8 @@ def test_pull_installs_new_requirements_and_restarts(repos):
     job = run_update(u, "main")
     assert job["state"] == "restarting" and job["changed"] and u.restarts == 1
     assert (clone / "app.txt").read_text() == "needs a package\n"
-    assert len(u.pip_calls) == 1 and "requirements.txt" in u.pip_calls[0]
+    assert len(u.pip_calls) == 2 and "smarthome-next-" in u.pip_calls[0][-1]      # beside the running hub first
+    assert u.pip_calls[1][0] == sys.executable and u.pip_calls[1][-1] == "requirements.txt"
     assert any("Now at" in line for line in job["log"])
 
 
@@ -255,7 +270,7 @@ def test_releases_show_notes_and_which_is_running_and_install_one(repos):
         await asyncio.sleep(1.1)
         return u.job
     job = asyncio.run(go("v0.2.0"))
-    assert job["state"] == "restarting" and u.restarts == 1 and len(u.pip_calls) == 1      # new requirements installed
+    assert job["state"] == "restarting" and u.restarts == 1 and len(u.pip_calls) == 2      # tried apart, then installed
     assert (clone / "app.txt").read_text() == "v0.2.0\n"
     st = asyncio.run(u.status(fetch=False))
     assert st["release"] == "v0.2.0" and st["detached"] and not any(r["newer"] for r in st["releases"])
@@ -266,3 +281,105 @@ def test_releases_show_notes_and_which_is_running_and_install_one(repos):
     with pytest.raises(Exception):
         u.start(None, True, tag="main; rm -rf /")
     assert changelog_section("## v1.0.0 — X\n\nnotes\n## v0.9.0\nold", "v1.0.0") == ("v1.0.0 — X", "notes")
+
+
+def test_a_version_that_does_not_start_changes_nothing(repos, data_home):
+    work, clone = repos
+    before = git(clone, "rev-parse", "HEAD")
+    push_change(work, "broken")
+    u = FakePython(clone)
+    job = run_update(u, "main")
+    assert job["state"] == "failed" and "nothing was changed" in job["error"] and u.restarts == 0 and u.tried == ["broken"]
+    assert git(clone, "rev-parse", "HEAD") == before and git(clone, "worktree", "list").count("\n") == 0
+    assert not (data_home / "update.json").exists()
+
+
+def test_the_guard_goes_back_when_the_new_version_cannot_start(repos, data_home, monkeypatch):
+    from hub import deploy
+    work, clone = repos
+    before = git(clone, "rev-parse", "HEAD")
+    push_change(work, "second")
+    run_update(FakePython(clone), "main")
+    assert deploy.pending()["from"] == before and git(clone, "rev-parse", "HEAD") != before
+    deploy.confirm()                                                    # it ran long enough
+    assert deploy.pending() is None and deploy.last_result()["ok"]
+    push_change(work, "third")
+    run_update(FakePython(clone), "main")
+    second = deploy.pending()["from"]
+    assert deploy.go_back("It stopped while starting.", repo=clone)
+    assert git(clone, "rev-parse", "HEAD") == second and not deploy.pending()
+    assert deploy.last_result()["ok"] is False and deploy.last_result()["back_to"] == second[:7]
+    assert not deploy.go_back("again", repo=clone)                      # nothing left to undo: no loop
+    assert run_update(FakePython(clone), "main")["state"] == "restarting"      # and the branch can be tried again
+
+
+def test_branch_details_read_like_a_release(repos):
+    from hub.updater import new_notes
+    work, clone = repos
+    release(work, "v0.1.0", "The hub", "### Added\n- Rooms")
+    git(work, "checkout", "-q", "feature")
+    git(work, "merge", "-q", "-X", "theirs", "main", "-m", "merge")
+    old = (work / "CHANGELOG.md").read_text().split("\n", 1)[1]
+    (work / "CHANGELOG.md").write_text("# Changelog\n\n## v0.2.0 — Next\n\n### Added\n- A thing\n" + old)
+    git(work, "commit", "-qam", "Add a thing")
+    git(work, "push", "-q", "origin", "feature")
+    git(clone, "fetch", "-q", "--tags")
+    u = FakePython(clone)
+    d = asyncio.run(u.branch_details("feature"))
+    assert d["title"] == "v0.2.0 — Next" and "A thing" in d["notes"] and "Rooms" not in d["notes"]
+    assert d["release"] == "v0.1.0" and d["base"] == "main" and d["behind_base"] == 0
+    assert "Add a thing" in [c["subject"] for c in d["commits"]] and d["to_install"] >= 2 and d["count"] == 2
+    m = asyncio.run(u.branch_details("main"))
+    assert m["count"] == 0 and m["notes"] == ""
+    with pytest.raises(HubError):
+        asyncio.run(u.branch_details("--all"))
+    # same version already on main: only the entries main doesn't have
+    assert new_notes("## v1.0.0 — X\n- a\n- b\n  more", "## v1.0.0 — X\n- a") == ("v1.0.0 — X", "- b\n  more")
+
+
+def test_the_live_version_is_the_process_not_the_files(repos, monkeypatch):
+    from hub import deploy
+    work, clone = repos
+    monkeypatch.setattr(deploy, "REPO", clone)
+    monkeypatch.setattr(deploy, "_running", None)
+    first = git(clone, "rev-parse", "--short", "HEAD")
+    assert deploy.running()["commit"] == first and deploy.running()["label"] == "main"
+    push_change(work, "second")
+    git(clone, "pull", "-q")
+    assert git(clone, "rev-parse", "--short", "HEAD") != first and deploy.running()["commit"] == first
+
+
+def test_version_route_needs_sign_in_and_answers_carry_it(data_home):
+    from fastapi.testclient import TestClient
+    from hub import app as app_module, deploy
+    with TestClient(app_module.app) as client:
+        hub = app_module.app.state.hub
+        token = {"Authorization": f"Bearer {hub.secrets.access_token()}"}
+        assert client.get("/api/version").status_code == 401
+        assert "x-hub-version" not in client.get("/api/health").headers      # nothing for strangers
+        r = client.get("/api/version", headers=token)
+        assert r.json()["state"] == "live" and r.headers["x-hub-version"] == (deploy.running()["commit"] or "")
+        hub.updater.job = {"state": "running"}
+        assert client.get("/api/version", headers=token).json()["state"] == "trying"
+        hub.updater.job = None
+        deploy.expect("a", "b", "main", False)
+        assert client.get("/api/version", headers=token).json()["state"] == "checking"
+
+
+def test_version_notes_are_the_running_version_then_the_ones_before(repos):
+    work, clone = repos
+    (work / "CHANGELOG.md").write_text("# Changelog\n\n## v0.1.0 — First\n\n- Rooms\n")
+    git(work, "add", ".")
+    git(work, "commit", "-qm", "first release")
+    git(work, "tag", "v0.1.0")
+    (work / "CHANGELOG.md").write_text("# Changelog\n\n## v0.2.0 — Next\n\n- A thing\n\n## v0.1.0 — First\n\n- Rooms\n")
+    git(work, "commit", "-qam", "second")
+    git(work, "push", "-q", "--tags", "origin", "main")
+    git(clone, "pull", "-q", "--tags")
+    live = git(clone, "rev-parse", "--short", "HEAD")
+    push_change(work, "third")                      # pulled, but the hub still runs `live`
+    (clone / "CHANGELOG.md").write_text("## v9.9.9 — Not running\n- x\n")
+    r = asyncio.run(FakePython(clone).version_notes(live))
+    assert [(v["version"], v["notes"], bool(v["released"])) for v in r["versions"]] == [("v0.2.0", "- A thing", False), ("v0.1.0", "- Rooms", True)]
+    assert r["commits"][0]["subject"] == "second"
+    assert asyncio.run(FakePython(clone).version_notes(None)) == {"versions": [], "commits": []}

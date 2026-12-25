@@ -77,6 +77,7 @@ OPS: list[Op] = [
     Op("set_sprinkler_zone_schedule", "PUT", "/api/rainbird/zones/{zone}/schedule", "Set one zone's watering schedule."),
     Op("list_flow_tests", "GET", "/api/rainbird/flow-tests", "Planned and measured sprinkler flow tests (gallons per minute per zone)."),
     Op("plan_flow_tests", "POST", "/api/rainbird/flow-tests", "Plan flow tests to measure each zone's water use."),
+    Op("list_schedule_trials", "GET", "/api/trials", "Schedule changes being tried (sprinkler zone test, pool, heating/cooling) with before/after numbers."),
     Op("cancel_flow_tests", "DELETE", "/api/rainbird/flow-tests", "Cancel planned flow tests."),
     Op("list_zone_photos", "GET", "/api/rainbird/zones/{zone}/photos", "Lawn photos for a zone with their green share and assessment."),
     Op("assess_photo", "POST", "/api/photos/{photo_id}/assess", "Assess a lawn photo again."),

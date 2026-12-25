@@ -85,8 +85,8 @@ class HistoryStore:
 
     # Reading
     def runs(self, since: date) -> list[dict]:
-        rows = self.db.execute("SELECT started, zone, minutes, source FROM watering WHERE started >= ? ORDER BY started",
-                               (since.isoformat(),))
+        rows = self.db.execute("SELECT started, zone, minutes, source FROM watering WHERE started >= ? "
+                               "AND NOT (source = 'inferred' AND minutes > ?) ORDER BY started", (since.isoformat(), MAX_RUN_MIN))
         return [dict(r) for r in rows]
 
     def aligned_hourly(self, since: date, runs: list[dict] | None = None,
@@ -220,6 +220,47 @@ def missing_runs(replayed: list[dict], recorded: list[dict]) -> list[dict]:
 
 
 MAX_ZONE_GPM = 40.0  # a residential zone doesn't flow more than this; a bigger fit means bad data
+MAX_RUN_MIN = 180.0  # no zone runs longer than this in one go; a longer replayed run is a misread program
+WATERING_EXTRA_GAL = 60.0   # an hour this far above its usual household use is watering, if it recurs
+WATERING_EDGE_GAL = 25.0    # the hour before or after such an hour, the same day, holds the start or the end of it
+WATERING_MIN_DAYS = 3       # an hour of the day needs this many such days to be a watering slot, not a one-off
+
+
+def meter_watering(hourly: dict[str, float], run_hours: set[str] | None = None) -> dict:
+    """Sprinkler water read from the meter alone, without needing each zone's gallons per minute.
+
+    Watering shows as the same hours of the day jumping far above that hour's usual household use, on
+    several days (programs repeat). Usual use for an hour of the day is its 25th percentile, so a program
+    that waters every other day doesn't raise it. A jump that doesn't recur (filling a pool, a hose) isn't
+    counted unless the controller recorded watering in that hour. The hour before and after a watering hour
+    the same day count too when they're clearly above normal: a program starts and ends mid-hour.
+    Returns gallons per day, the watering slots (meter clock hours) and the hours used."""
+    run_hours = run_hours or set()
+    by_hod: dict[int, list[float]] = defaultdict(list)
+    for h, g in hourly.items():
+        by_hod[int(h[11:13])].append(g)
+    base = {h: sorted(v)[len(v) // 4] for h, v in by_hod.items()}
+    extra = {h: g - base[int(h[11:13])] for h, g in hourly.items()}
+    big = [h for h, e in extra.items() if e >= WATERING_EXTRA_GAL]
+    days_by_hod: dict[int, set[str]] = defaultdict(set)
+    for h in big:
+        days_by_hod[int(h[11:13])].add(h[:10])
+    slots = sorted(hod for hod, d in days_by_hod.items() if len(d) >= WATERING_MIN_DAYS)
+    hit = {h for h in big if int(h[11:13]) in slots} | {h for h in run_hours if extra.get(h, 0) >= 10}
+    for h in list(hit):
+        t = datetime.fromisoformat(h)
+        for n in (t - timedelta(hours=1), t + timedelta(hours=1)):
+            k = n.strftime("%Y-%m-%dT%H")
+            if k[:10] == h[:10] and extra.get(k, 0) >= WATERING_EDGE_GAL:
+                hit.add(k)
+    per_day: dict[str, float] = defaultdict(float)
+    for h in hit:
+        per_day[h[:10]] += max(extra[h], 0)
+    # Shown as when watering happens: a slot next to a bigger one is that program's start or end, not its own
+    size = {hod: sum(max(extra[h], 0) for h in hit if int(h[11:13]) == hod) for hod in slots}
+    shown = [hod for hod in slots if not any(size.get((hod + d) % 24, 0) > size[hod] for d in (-1, 1))]
+    return {"per_day": dict(per_day), "slots": shown, "hours": sorted(hit)}
+
 
 
 def baseline_by_hour_of_day(hourly: dict[str, float], busy: set[str], strict: bool = False) -> dict[int, float | None]:
@@ -349,15 +390,18 @@ def confirm_with_meter(runs: list[dict], hourly: dict[str, float], min_extra_gal
 
 
 def daily_series(days: list[str], runs: list[dict], water_daily: dict[str, float], weather: dict[str, dict],
-                 flow: dict[int, dict]) -> list[dict]:
-    """One row per day: total water, estimated sprinkler water, the rest, minutes, rain, ET."""
+                 flow: dict[int, dict], metered: dict[str, float] | None = None) -> list[dict]:
+    """One row per day: total water, estimated sprinkler water, the rest, minutes, rain, ET.
+    Sprinkler water is the larger of minutes × each zone's flow and what the meter shows (`metered`): both
+    measure the same water, and the flow estimate counts nothing for a zone whose flow isn't known yet."""
+    metered = metered or {}
     minutes: dict[str, dict[int, float]] = defaultdict(lambda: defaultdict(float))
     for run in runs:
         minutes[run["started"][:10]][run["zone"]] += run["minutes"]
     out = []
     for day in days:
         zone_minutes = minutes.get(day, {})
-        sprinkler = sum(m * flow[z]["gpm"] for z, m in zone_minutes.items() if z in flow)
+        sprinkler = max(sum(m * flow[z]["gpm"] for z, m in zone_minutes.items() if z in flow), metered.get(day, 0.0))
         total = water_daily.get(day)
         w = weather.get(day, {})
         out.append({
@@ -370,6 +414,22 @@ def daily_series(days: list[str], runs: list[dict], water_daily: dict[str, float
             "forecast": bool(w.get("forecast")),
         })
     return out
+
+
+def split_by_zone(zones: list[dict], sprinkler_gal: float | None) -> dict | None:
+    """Sprinkler water by zone: minutes × gallons per minute where a zone's flow is known. What the meter shows
+    beyond that is left unassigned rather than guessed. None until at least one zone's flow is known."""
+    known = [z for z in zones if z["gallons"]]
+    if not known or not sprinkler_gal:
+        return None
+    assigned = sum(z["gallons"] for z in known)
+    total = max(sprinkler_gal, assigned)
+    rows = [{"zone": z["zone"], "label": z["label"], "gallons": z["gallons"], "share": round(z["gallons"] / total, 3),
+             "tested": bool(z["flow_tests"])} for z in sorted(known, key=lambda z: -z["gallons"])]
+    rest = total - assigned
+    return {"zones": rows, "unassigned_gal": round(rest) if rest >= 0.05 * total else 0,
+            "unassigned_share": round(rest / total, 3) if rest >= 0.05 * total else 0,
+            "unmeasured": [z["label"] for z in zones if not z["gpm"]]}
 
 
 def overnight_leak(hourly: dict[str, float], busy: set[str], nights: int = 7) -> dict | None:
@@ -395,11 +455,11 @@ def recommendations(series: list[dict], flow: dict[int, dict], zone_minutes_week
     rain48 = sum(r["rain_in"] or 0 for r in past[-2:])
     tomorrow = next((r for r in series if r["day"] > today), None)
     if rain48 >= RAIN_SKIP_INCHES:
-        recs.append({"level": "good", "title": "Skip watering for now",
+        recs.append({"level": "good", "title": "Skip watering for now", "do": "Skip watering for a day or two",
                      "text": f"{rain48:.2f} in of rain fell in the last two days. Smart programs skip on their own; "
                              "set a 1–2 day rain delay if the controller's own programs are on."})
     elif tomorrow and (tomorrow["rain_in"] or 0) >= FORECAST_SKIP_INCHES:
-        recs.append({"level": "good", "title": "Rain is on the way",
+        recs.append({"level": "good", "title": "Rain is on the way", "do": f"Hold off watering until after {tomorrow['day']}",
                      "text": f"{tomorrow['rain_in']:.2f} in is forecast for {tomorrow['day']}. Holding off a day saves water."})
     et_week = sum(r["et0_in"] or 0 for r in last7)
     rain_week = sum(r["rain_in"] or 0 for r in last7)
@@ -413,13 +473,15 @@ def recommendations(series: list[dict], flow: dict[int, dict], zone_minutes_week
             continue
         applied = minutes * flow[zone]["gpm"] / (areas[zone] * GALLONS_PER_SQFT_INCH)
         if need_week <= 0 and applied > 0:
-            recs.append({"level": "warning", "title": f"{zone_label(zone)}: rain covered it",
+            recs.append({"level": "warning", "title": f"{zone_label(zone)}: rain covered it", "do": f"Pause {zone_label(zone)} while rain covers it",
                          "text": f"It got {applied:.2f} in from the sprinklers this week when rain alone was enough."})
         elif need_week > 0 and abs(applied - need_week) / need_week > 0.25:
             suggested = round(minutes * need_week / applied) if applied else None
             more = applied < need_week
             recs.append({"level": "warning" if not more else "serious",
                          "title": f"{zone_label(zone)}: {'under' if more else 'over'}watered",
+                         "do": (f"{zone_label(zone)}: {suggested} min a week instead of {minutes:.0f}" if suggested
+                                else f"{zone_label(zone)}: water {'more' if more else 'less'}"),
                          "text": f"About {applied:.2f} in applied vs {need_week:.2f} in needed. "
                                  + (f"Try {suggested} min a week instead of {minutes:.0f}." if suggested else "")})
     missing = [z for z in zone_minutes_week if z not in flow]
@@ -428,11 +490,11 @@ def recommendations(series: list[dict], flow: dict[int, dict], zone_minutes_week
                      "text": "Flow isn't known yet for " + ", ".join(zone_label(z) for z in missing)
                              + ". It needs a few runs while the water meter reports hourly use."})
     if any(z in flow and not areas.get(z) for z in zone_minutes_week):
-        recs.append({"level": "warning", "title": "Add zone sizes for inch-based advice",
+        recs.append({"level": "warning", "title": "Add zone sizes for inch-based advice", "do": "Enter each zone's size in square feet",
                      "text": "Enter each zone's area in square feet in the Sprinklers screen, so water can be compared "
                              "to what the lawn actually needs."})
     if leak and leak["suspect"]:
-        recs.append({"level": "serious", "title": "Possible leak",
+        recs.append({"level": "serious", "title": "Possible leak", "do": "Check toilets, the softener and the irrigation valves for a leak",
                      "text": f"Water keeps flowing overnight: about {leak['gallons_per_hour']} gal/hour between 1 and 5 AM "
                              f"on {leak['nights']} recent nights, with no watering. Check toilets, the softener, and the irrigation valves."})
     return recs
@@ -546,7 +608,8 @@ def build_insights(store: HistoryStore, zone_label, areas: dict[int, float], day
     weather = store.weather(since)
     day_list = sorted({(since + timedelta(days=n)).isoformat() for n in range(days)}
                       | {d for d in weather if d > today.isoformat()})
-    series = daily_series(day_list, runs, store.water_daily(since), weather, flow)
+    metered = meter_watering({h: g for h, g in hourly_all.items() if h[:10] >= since.isoformat()}, set(minutes_by_hour(runs)))
+    series = daily_series(day_list, runs, store.water_daily(since), weather, flow, metered["per_day"])
     week_start = (today - timedelta(days=6)).isoformat()
     week_minutes: dict[int, float] = defaultdict(float)
     zone_totals: dict[int, dict] = defaultdict(lambda: {"minutes": 0.0, "runs": 0})
@@ -589,8 +652,9 @@ def build_insights(store: HistoryStore, zone_label, areas: dict[int, float], day
             "rain_in": round(sum(r["rain_in"] or 0 for r in past), 2),
             "et0_in": round(sum(r["et0_in"] or 0 for r in past), 2),
             "minutes": round(sum(r["minutes"] for r in past)),
+            "watering_slots": metered["slots"], "metered_gal": round(sum(metered["per_day"].values())),
         },
-        "series": series, "zones": zones, "leak": leak,
+        "series": series, "zones": zones, "split": split_by_zone(zones, sprinkler if measured_days else None), "leak": leak,
         "recommendations": recommendations(series, flow, dict(week_minutes), areas, zone_label, leak, today.isoformat()),
         "need_week_in": round(need_week, 2) if need_week is not None else None, "tmean7_f": round(tmean7) if tmean7 else None,
         "has_water": bool(measured_days), "has_hourly": bool(hourly_all), "has_weather": bool(weather),

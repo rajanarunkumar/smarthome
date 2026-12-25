@@ -299,9 +299,14 @@ class HomeAssistant(Adapter):
         if reg.get("entity_category") or reg.get("hidden_by") or reg.get("disabled_by"):
             return False
         a = (self.states.get(entity_id) or {}).get("attributes") or {}
-        if a.get("is_hue_group") or isinstance(a.get("entity_id"), list):
+        if a.get("is_hue_group") or (isinstance(a.get("entity_id"), list) and not self._speaker_group(entity_id)):
             return False
         return True
+
+    def _speaker_group(self, entity_id: str) -> bool:
+        """A media player group made in HA: shown, unlike light groups, because it's how all speakers play or stop at once."""
+        a = (self.states.get(entity_id) or {}).get("attributes") or {}
+        return entity_id.startswith("media_player.") and isinstance(a.get("entity_id"), list)
 
     def _shown_here(self, entity_id: str) -> bool:
         brand = self._brand_of(entity_id)
@@ -322,7 +327,7 @@ class HomeAssistant(Adapter):
         groups = set()                       # HA devices that are Hue rooms or zones: none of their entities are devices
         for eid, st in self.states.items():
             a = st.get("attributes") or {}
-            if a.get("is_hue_group") or isinstance(a.get("entity_id"), list):
+            if a.get("is_hue_group") or (isinstance(a.get("entity_id"), list) and not self._speaker_group(eid)):
                 groups.add((self.entities.get(eid) or {}).get("device_id"))
         groups.discard(None)
         for eid in sorted(self.states):
@@ -478,9 +483,13 @@ class HomeAssistant(Adapter):
             if a.get("device_class") in ("tv", "receiver") or "tv" in eid or "television" in (reg_dev.get("model") or "").lower():
                 dev["kind"] = "tv"
             sources = [{"id": x, "label": x} for x in a.get("source_list") or []]
+            playing, media = state == "playing", a.get("media_title") or a.get("app_name") or a.get("source")
+            if self._speaker_group(eid):          # HA says only "on" when some of them play
+                n = sum((self.states.get(m) or {}).get("state") == "playing" for m in a["entity_id"])
+                dev.update(kind="speaker", members=[f"ha:{m}" for m in a["entity_id"]])
+                playing, media = n > 0, f"{n} of {len(a['entity_id'])} speakers" if n else f"{len(a['entity_id'])} speakers"
             caps = ["onoff"] + (["volume"] if "volume_level" in a or dev["kind"] == "speaker" else []) + (["mute"] if "is_volume_muted" in a else []) + ["playback"] + (["source"] if sources else [])
-            return Device(**dev, on=state not in ("off", "standby"), playing=state == "playing",
-                          media=a.get("media_title") or a.get("app_name") or a.get("source"),
+            return Device(**dev, on=state not in ("off", "standby"), playing=playing, media=media,
                           volume=round((a.get("volume_level") or 0) * 100) if a.get("volume_level") is not None else None,
                           muted=a.get("is_volume_muted"), source=a.get("source"), sources=sources, capabilities=caps)
         if domain == "vacuum":

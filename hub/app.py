@@ -38,9 +38,11 @@ from . import carryover, migration
 from .adapters.ha_adapter import HA_ONLY_BRANDS
 from .ha_control import HaControl
 from .ha_energy import HaEnergy
-from .gas import GasStore, build_gas
+from .gas import GasStore, build_gas, plausible
 from .ha_setup import HaSetup
 from .adapters.atmos_adapter import AtmosAdapter
+from .adapters.leviton_adapter import LevitonAdapter
+from .leviton import LevitonStore, match as leviton_match, summary as leviton_summary
 from .adapters.water_adapter import WaterAdvisorAdapter
 from .auth import SESSION_COOKIE, Auth
 from .cache import LoadingCache
@@ -56,12 +58,15 @@ from .config import Secrets, data_dir
 from . import weather as weather_api
 from .energy import EnergyStore, build_energy, device_power
 from .hvac import ACTIONS as HVAC_ACTIONS, HvacStore, build_hvac
-from .pool import ACTIONS as POOL_ACTIONS, PoolStore, build_pool
+from .pool import ACTIONS as POOL_ACTIONS, SKIM_GPM, SKIM_HOURS, PoolStore, build_pool
 from .tou import tou_report
 from .bills import BillStore, bills_report, import_folder, tariff_from
 from .history import HistoryStore, align_hourly, build_insights, confirm_with_meter, missing_runs
 from .irrigation import SmartPrograms
 from .flowtest import FlowTests
+from . import deploy
+from .ranges import Period
+from .trials import Trials, hvac_report, pool_report, zone_report
 from .history import minutes_by_hour
 from .photos import PHOTO_MODELS, PhotoStore, assess_with_claude, zone_advice
 from .scheduler import HubScheduler
@@ -79,7 +84,7 @@ CATCH_UP_MAX_DAYS = 90        # after a long stop, fetch at most this far back i
 COLLECT_SECONDS = 4 * 3600
 RECORD_SECONDS = 120          # thermostats (in memory, no network) and, while in use, everything cached
 IDLE_RECORD_SECONDS = 600     # other brands that feed insights, while nobody uses the app
-CLOUD_BRANDS = {"thinq", "pentair", "smt", "water", "ring", "nest", "govee", "atmos"}
+CLOUD_BRANDS = {"thinq", "pentair", "smt", "water", "ring", "nest", "govee", "atmos", "leviton"}
 CLOUD_WARM_SECONDS = 60
 INSIGHT_BRANDS = {"ha", "govee", "thinq", "pentair", "dyson", "lennox", "nest"}
 FREE_BRANDS = {"lennox", "ha"}      # state already in memory (Lennox keeps its own connection): reading it costs nothing
@@ -108,6 +113,7 @@ class Hub:
         self.smt = SmartMeterTexasAdapter(self.secrets)
         self.water = WaterAdvisorAdapter(self.secrets)
         self.atmos = AtmosAdapter(self.secrets)
+        self.leviton = LevitonAdapter(self.secrets)
         self.rainbird = RainBirdAdapter(self.secrets)
         self.ring = RingAdapter(self.secrets)
         self.nest = NestAdapter(self.secrets)
@@ -115,7 +121,7 @@ class Hub:
         self.ha = HomeAssistant(self.secrets)
         # Hue, Kasa, Sonos, Schlage, LG TV, Ecovacs and Smart Life come from Home Assistant only (HA_ONLY_BRANDS).
         self.adapters: list[Adapter] = [self.govee, self.thinq, self.dyson, self.pentair, self.smt, self.water, self.atmos,
-                                        self.rainbird, self.ring, self.nest, self.lennox, self.ha]
+                                        self.leviton, self.rainbird, self.ring, self.nest, self.lennox, self.ha]
         self.scheduler = HubScheduler(self.store.db, self._apply)
         self.adapters.append(self.scheduler)
         self.last_devices: dict[str, Device] = {}
@@ -137,6 +143,7 @@ class Hub:
         self.updater = Updater()
         self.history = HistoryStore(self.store.db)
         self.gas = GasStore(self.store.db)
+        self.leviton_store = LevitonStore(self.store.db)
         self.irrigation = SmartPrograms(self.store.db, self.history, self.rainbird)
         self.energy = EnergyStore(self.store.db)
         self.pool = PoolStore(self.store.db)
@@ -147,11 +154,13 @@ class Hub:
         self.nest.on_update = lambda device_id, name, th: self.hvac.record(device_id, name, th, datetime.now())
         self.photos = PhotoStore(self.store.db, data_dir() / "photos")
         self.flowtests = FlowTests(self.store.db, self.rainbird)
+        self.trials = Trials(self.store.db, self)
+        self.irrigation.hold = self.trials.holding_sprinklers
         self.backups = backup_mod.Backups(self.secrets, self.store.db, data_dir(),
                                           client_factory=lambda cfg: backup_mod.make_client(cfg))
         # Replica hubs (hub/sync.py): every hub serves the app; only the leader runs automations and collectors.
         self.sync = Sync(self.secrets, self.store.db, data_dir(), origins=lambda: self.auth.origins)
-        for part in (self.scheduler, self.irrigation, self.flowtests, self.backups):
+        for part in (self.scheduler, self.irrigation, self.flowtests, self.trials, self.backups):
             part.coord = self.sync
         self.sync.on_applied.append(self._synced)
         self.sync.on_leader.append(self._catch_up)
@@ -234,6 +243,12 @@ class Hub:
                 report["gas_days"] = self.gas.put(await self.atmos.daily(back=back))
             except HubError as exc:
                 problems.append(f"Gas: {exc.message}")
+        if self.leviton.active:
+            try:   # this week and today; about two months the first time
+                report["leviton_days"] = self.leviton_store.put(await self.leviton.daily(weeks=1 if self.leviton_store.count() else 9))
+            except HubError as exc:
+                self.leviton.error = exc.message
+                problems.append(f"Leviton: {exc.message}")
         if self.smt.active:
             try:
                 have = self.energy.interval_days(date.today() - timedelta(days=days + 1))
@@ -370,7 +385,7 @@ class Hub:
                     devices = [d for r in results if isinstance(r, list) for d in r]
                     brands = {b for b, r in zip(brands, results) if isinstance(r, list)}
                 scope = tuple(f"{p}:" for a in self.adapters if a.brand in brands for p in a.prefixes)
-                self.energy.observe(devices, datetime.now(), scope=scope)
+                self.energy.observe([d for d in devices if not d.members], datetime.now(), scope=scope)
                 self.hvac.record_devices(devices, datetime.now())
                 if "pentair" in brands:
                     for pump in self.pentair.readings():
@@ -459,6 +474,7 @@ class Hub:
 
     def start_background(self) -> None:
         self.flowtests.start()
+        self.trials.start()
         self.backups.start()
         self.jobs.start()
         self.camera.start()
@@ -720,8 +736,13 @@ class Hub:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    deploy.running()         # note the version now, before any pull changes the files
     hub = Hub()
     app.state.hub = hub
+    if deploy.rehearsing():  # a new version tried out before the switch: it answers, but touches no device or schedule
+        async with mcp_endpoint(app, hub):
+            yield
+        return
     await hub.sync.start()   # learn whether this hub leads before any schedule can run
     for adapter in hub.adapters:
         try:
@@ -729,10 +750,13 @@ async def lifespan(app: FastAPI):
         except Exception as exc:  # noqa: BLE001 - one brand failing must not stop the hub
             log.warning("%s did not start: %s", adapter.label, exc)
     hub.start_background()
+    settled = asyncio.get_running_loop().call_later(deploy.SETTLE_S, deploy.confirm)
     async with mcp_endpoint(app, hub):
         yield
+    settled.cancel()
     hub.irrigation.close()
     hub.flowtests.close()
+    hub.trials.close()
     hub.backups.close()
     hub.jobs.close()
     hub.ollama.close()
@@ -933,6 +957,8 @@ async def observe(request: Request, call_next):
                 hub.data_version += 1
     if not path.startswith("/api/"):
         response.headers.setdefault("Cache-Control", "no-cache")
+    elif getattr(request.state, "user", None) is not None:
+        response.headers["X-Hub-Version"] = deploy.running()["commit"] or ""     # open pages notice an update by this
     return response
 
 
@@ -975,6 +1001,20 @@ async def health():
     return {"ok": True}
 
 
+@app.get("/api/version")
+async def version(request: Request):
+    """The version answering right now: `state` is "trying" while an update is tried in a copy beside it, "switching",
+    "checking" just after a switch (it goes back by itself if it stops), or "live"."""
+    job = hub_of(request).updater.job or {}
+    state = {"running": "trying", "restarting": "switching"}.get(job.get("state")) or ("checking" if deploy.pending() else "live")
+    return {**deploy.running(), "state": state}
+
+
+@app.get("/api/version/notes")
+async def version_notes(request: Request):
+    return {"live": await version(request), **await hub_of(request).updater.version_notes(deploy.running()["commit"])}
+
+
 @app.get("/api/status")
 async def status(request: Request):
     hub = hub_of(request)
@@ -996,7 +1036,7 @@ async def status(request: Request):
 async def list_devices(request: Request, fresh: bool = False):
     hub = hub_of(request)
     devices, errors = await hub.devices(fresh=fresh)
-    return {"devices": devices, "rooms": hub.store.rooms(), "errors": errors}
+    return {"devices": devices, "rooms": hub.store.rooms(), "favorites": hub.store.favorites(), "errors": errors}
 
 
 @app.post("/api/devices/{device_id}/state")
@@ -1017,7 +1057,26 @@ async def patch_device(request: Request, device_id: str, patch: DevicePatch):
         if patch.room_id is not None and hub.store.room(patch.room_id) is None:
             raise HubError(404, "Unknown room")
         hub.store.set_device_room(device_id, patch.room_id)
+    if patch.favorite is not None:
+        hub.store.set_favorite(device_id, patch.favorite)
     return {"ok": True}
+
+
+# "All off" on Home's Lights and Media pages. Only these kinds: never locks, thermostats, pumps or appliances.
+OFF_GROUPS = {"lights": ("light", "dimmer"), "media": ("speaker", "tv")}
+
+
+@app.post("/api/groups/{group}/off")
+async def group_off(request: Request, group: str):
+    if group not in OFF_GROUPS:
+        raise HubError(404, "Unknown group")
+    hub = hub_of(request)
+    devices, _ = await hub.devices()
+    targets = [d.id for d in devices if d.kind in OFF_GROUPS[group] and not d.members and d.online and "onoff" in d.capabilities
+               and (d.playing if d.kind == "speaker" else d.on)]
+    results = await asyncio.gather(*(hub.set_state(i, StateIn(on=False)) for i in targets), return_exceptions=True)
+    failed = [i for i, r in zip(targets, results) if isinstance(r, BaseException)]
+    return {"ok": not failed, "off": [i for i in targets if i not in failed], "failed": failed}
 
 
 # Rooms
@@ -1044,6 +1103,25 @@ async def rename_room(request: Request, room_id: int, room: RoomIn):
     return {"ok": True}
 
 
+@app.post("/api/rooms/suggest")
+async def suggest_rooms(request: Request):
+    """A plan putting every device without a room into one, from its name; new rooms are created on apply."""
+    from .rooms import suggest
+    hub = hub_of(request)
+    devices, _ = await hub.devices()
+    moves, unsure = suggest([{"id": d.id, "name": d.name, "kind": d.kind, "room_id": d.room_id} for d in devices
+                             if not d.members and d.kind != "meter"],
+                            hub.store.rooms())
+    if not moves:
+        return {"plan": None, "unsure": unsure}
+    plan = await hub.chat._make_plan({"summary": "Put devices into rooms",
+                                      "changes": [{"type": "move", **m} for m in moves]})
+    new = {m["device_id"]: m["new"] for m in moves}
+    for c in plan["changes"]:
+        c["new_room"] = new.get(c["device_id"], False)
+    return {"plan": plan, "unsure": unsure, "rooms": [r["name"] for r in hub.store.rooms()]}
+
+
 @app.delete("/api/rooms/{room_id}")
 async def delete_room(request: Request, room_id: int):
     hub_of(request).store.delete_room(room_id)
@@ -1055,7 +1133,8 @@ async def set_room_state(request: Request, room_id: int, state: StateIn):
     hub = hub_of(request)
     # Locks and blinds are never part of "All on / All off" (turning the lights off shouldn't close the blinds),
     # and "All on" doesn't start the music.
-    skip = {d.id for d in hub.last_devices.values() if d.kind in ("blind", "lock") or (state.on and d.kind == "speaker")}
+    # A speaker group reaches into other rooms, so a room never switches one.
+    skip = {d.id for d in hub.last_devices.values() if d.members or d.kind in ("blind", "lock") or (state.on and d.kind == "speaker")}
     targets = [d for d, r in hub.store.room_map().items()
                if r == room_id and d not in skip]
     results = await asyncio.gather(
@@ -1417,20 +1496,238 @@ async def atmos_disconnect(request: Request):
     return {"ok": True}
 
 
-@app.get("/api/gas")
-async def gas_insights(request: Request, days: int = 28):
+class LevitonIn(BaseModel):
+    email: str = Field(min_length=3, max_length=200)
+    password: str = Field(min_length=1, max_length=200)
+    code: str | None = Field(None, max_length=12)
+
+
+@app.post("/api/leviton/account")
+async def leviton_connect(request: Request, body: LevitonIn):
+    hub = hub_of(request)
+    out = await hub.leviton.connect(body.email, body.password, body.code)
+
+    async def backfill():   # about two months of daily kWh, a week a second
+        try:
+            hub.leviton_store.put(await hub.leviton.daily(weeks=9))
+            hub.data_version += 1
+        except HubError as exc:
+            hub.leviton.error = exc.message
+            log.warning("Leviton energy history: %s", exc.message)
+    asyncio.create_task(backfill())
+    return out
+
+
+@app.delete("/api/leviton/account")
+async def leviton_disconnect(request: Request):
+    await hub_of(request).leviton.disconnect()
+    return {"ok": True}
+
+
+async def leviton_view(hub, refresh: bool = True) -> dict | None:
+    from datetime import date, datetime
+    lev = hub.leviton
+    if not lev.active:
+        return None
+    if refresh and lev.stale() and hub.sync.leader():
+        try:
+            hub.leviton_store.put(await lev.daily(weeks=1))
+        except HubError as exc:
+            lev.error = exc.message
+    devices = list(hub.last_devices.values())
+    ids = leviton_match(lev.switches, devices)
+    price = electricity_price(hub, datetime.now())
+    out = leviton_summary(hub.leviton_store, lev.switches, lev.today, ids, date.today(), price[0] if price else None)
+    return {**out, "error": lev.error}
+
+
+@app.get("/api/leviton")
+async def leviton_energy(request: Request):
+    return await leviton_view(hub_of(request)) or {"connected": False}
+
+
+@app.get("/api/leviton/raw")
+async def leviton_raw(request: Request):
+    """What Leviton's energy answers look like (keys, list lengths, first reading), to check the parsing."""
+    from .adapters.leviton_adapter import shape
+    _email(request)
+    lev = hub_of(request).leviton
+    return {"switches": lev.switches, "answers": {k: shape(v) for k, v in lev.last_raw.items()}}
+
+
+@app.get("/api/home")
+async def home_glance(request: Request):
+    """The top of the Home tab: things that need attention and yesterday's numbers. Cheap reads only."""
+    from datetime import date, datetime, timedelta
+    hub = hub_of(request)
+    today = date.today()
+    alerts: list[dict] = []
+    readings: list[dict] = []
+    if hub.backups.health().get("overdue"):
+        alerts.append({"level": "warning", "title": "Backup hasn't run", "text": "No good backup to S3 lately.", "go": "settings:backup"})
+    # HVAC filter: thermostats recorded, and no filter change in 60 days
+    if hub.hvac.samples(datetime.now() - timedelta(days=2)):
+        last = max((m["at"][:10] for m in hub.hvac.maintenance() if m["action"] == "filter"), default=None)
+        if last is None or (today - date.fromisoformat(last)).days > 60:
+            alerts.append({"level": "warning", "title": "Air filter due",
+                           "text": "No filter change logged yet." if last is None else f"Last changed {last}.", "go": "insights:hvac"})
+    # gas: warnings from the Gas view
+    if hub.gas.count():
+        g = build_gas(hub.gas.rows(today - timedelta(days=400)), {}, {}, 28, today)
+        for r in g["recommendations"]:
+            if r["level"] == "warning":
+                alerts.append({"level": "warning", "title": r["title"], "text": r["text"], "go": "insights:gas"})
+                break
+        if g["series"]:
+            last = g["series"][-1]
+            readings.append({"label": "Gas", "value": f"{last['ccf']:g} CCF", "sub": _day_label(last["day"], today), "go": "insights:gas"})
+    # electricity: the last full day from the meter, with its cost
+    row = hub.store.db.execute("SELECT substr(slot,1,10) d, SUM(kwh), COUNT(*) FROM energy_interval "
+                               "GROUP BY d HAVING COUNT(*) >= 90 ORDER BY d DESC LIMIT 1").fetchone()
+    if row:
+        day, kwh = row[0], row[1]
+        cost = 0.0
+        for (slot, k) in hub.store.db.execute("SELECT slot, kwh FROM energy_interval WHERE slot LIKE ?", (day + "%",)):
+            price = electricity_price(hub, datetime.fromisoformat(slot))
+            if price is None:
+                cost = None
+                break
+            cost += k * price[0] / 100 + price[1] / 4
+        readings.append({"label": "Electricity", "value": f"{kwh:.0f} kWh",
+                         "sub": _day_label(day, today) + (f" · ${cost:.2f}" if cost is not None else ""), "go": "insights:energy"})
+    water = hub.history.water_daily(today - timedelta(days=3))
+    if water:
+        day = max(water)
+        readings.append({"label": "Water", "value": f"{water[day]:.0f} gal", "sub": _day_label(day, today), "go": "insights:water"})
+    else:   # only hourly so far: the last 24 hours we have
+        hourly = hub.history.water_hourly(today - timedelta(days=2))
+        if hourly:
+            last = max(hourly)
+            cut = (datetime.fromisoformat(last) - timedelta(hours=23)).strftime("%Y-%m-%dT%H")
+            readings.append({"label": "Water", "value": f"{sum(g for h, g in hourly.items() if h >= cut):.0f} gal",
+                             "sub": "24 h to " + datetime.fromisoformat(last).strftime("%-I %p").lower(), "go": "insights:water"})
+    w = hub.history.weather(today).get(today.isoformat())
+    if w and w.get("tmax_f") is not None:
+        readings.insert(0, {"label": "Outside", "value": f"{w['tmax_f']:.0f}°", "sub": "high today" + (f" · {w['rain_in']:.2f} in rain" if w.get("rain_in") else "")})
+    return {"alerts": alerts, "readings": readings}
+
+
+@app.get("/api/now")
+async def now_view(request: Request, days: int = 1, end: str | None = None):
+    """The Now tab's meters: the latest day of electricity (15-minute), the last 24 hours of water we have, two
+    weeks of gas, and today's heating and cooling time. Devices themselves come from /api/devices."""
     from datetime import date, datetime, timedelta
     from .hvac import daily as hvac_daily, runs as hvac_runs
     hub = hub_of(request)
-    days = max(7, min(days, 365))
-    since = datetime.now() - timedelta(days=days + 1)
+    per = Period(days, end)
+    if per.past or per.days > 1:
+        return _meters_between(hub, per)
+    today = date.today()
+    out: dict = {}
+    last = hub.store.db.execute("SELECT MAX(slot) FROM energy_interval").fetchone()[0]
+    if last:
+        end = datetime.fromisoformat(last)
+        start = end - timedelta(hours=24) + timedelta(minutes=15)
+        rows = hub.store.db.execute("SELECT slot, kwh FROM energy_interval WHERE slot >= ? ORDER BY slot",
+                                    (start.strftime("%Y-%m-%dT%H:%M"),)).fetchall()
+        hours: dict[str, float] = {}
+        for slot, kwh in rows:
+            hours[slot[:13]] = hours.get(slot[:13], 0.0) + kwh
+        peak = max(rows, key=lambda r: r[1]) if rows else None
+        out["electricity"] = {"through": last, "hours": [{"t": h, "v": round(v, 3)} for h, v in hours.items()],
+                              "total": round(sum(r[1] for r in rows), 1), "peak_kw": round(peak[1] * 4, 2) if peak else None,
+                              "peak_at": peak[0] if peak else None, "label": _day_label(last[:10], today)}
+    water = hub.history.water_hourly(today - timedelta(days=3))
+    if water:
+        lasth = max(water)
+        cut = (datetime.fromisoformat(lasth) - timedelta(hours=23)).strftime("%Y-%m-%dT%H")
+        hrs = sorted((h, g) for h, g in water.items() if h >= cut)
+        out["water"] = {"through": lasth, "hours": [{"t": h, "v": round(g, 1)} for h, g in hrs], "total": round(sum(g for _, g in hrs)),
+                        "label": _day_label(lasth[:10], today)}
+    if hub.gas.count():
+        rows = [r for r in hub.gas.rows(today - timedelta(days=14))]
+        rows, _ = plausible(rows)
+        out["gas"] = {"days": [{"t": r["day"], "v": r["ccf"], "temp": r["avg_temp_f"]} for r in rows],
+                      "through": rows[-1]["day"] if rows else None}
+    since = datetime.combine(today, datetime.min.time())
+    samples = hub.hvac.samples(since)
+    if samples:
+        tariff = tariff_of(hub)
+        run_list = hvac_runs(samples, (int(tariff.get("free_start", 20)), int(tariff.get("free_end", 4))))
+        out["hvac_today"] = [{"device_id": dev, "heat_min": round(sum(r["heat_min"] for r in rows)),
+                              "cool_min": round(sum(r["cool_min"] for r in rows))}
+                             for dev, rows in hvac_daily(run_list, samples, {}).items()]
+    out["leviton"] = await leviton_view(hub)
+    return out
+
+
+def _meters_between(hub, per) -> dict:
+    """The Now tab's meters for chosen dates: by hour for one day, by day for more."""
+    from datetime import datetime
+    from .hvac import daily as hvac_daily, runs as hvac_runs
+    first, last = per.first.isoformat(), per.last.isoformat()
+    size = 13 if per.days == 1 else 10
+    out: dict = {"range": {"first": first, "last": last, "days": per.days}}
+
+    def points(rows, digits: int) -> list[dict]:
+        total: dict[str, float] = {}
+        for t, v in rows:
+            if first <= t[:10] <= last:
+                total[t[:size]] = total.get(t[:size], 0.0) + v
+        return [{"t": t, "v": round(v, digits)} for t, v in sorted(total.items())]
+
+    slots = hub.energy.intervals(per.first)
+    inside = {t: v for t, v in slots.items() if t[:10] <= last}
+    if inside:
+        peak = max(inside, key=inside.get)
+        pts = points(inside.items(), 3)
+        out["electricity"] = {"hours": pts, "total": round(sum(p["v"] for p in pts), 1), "through": max(inside),
+                              "peak_kw": round(inside[peak] * 4, 2), "peak_at": peak}
+    water = points((hub.history.water_hourly(per.first) if size == 13 else hub.history.water_daily(per.first)).items(), 1)
+    if water:
+        out["water"] = {"hours": water, "total": round(sum(p["v"] for p in water)), "through": water[-1]["t"]}
+    gas, _ = plausible(hub.gas.rows(per.first))
+    gas = [r for r in gas if r["day"] <= last]
+    if gas:
+        out["gas"] = {"days": [{"t": r["day"], "v": r["ccf"]} for r in gas], "total": round(sum(r["ccf"] for r in gas), 1), "through": gas[-1]["day"]}
+    samples = per.store(hub.hvac).samples(datetime.combine(per.first, datetime.min.time()))
+    if samples:
+        tariff = tariff_of(hub)
+        run_list = hvac_runs(samples, (int(tariff.get("free_start", 20)), int(tariff.get("free_end", 4))))
+        names = {s["device_id"]: s["name"] for s in samples}
+        out["hvac"] = [{"device_id": dev, "name": names[dev], "heat_min": round(sum(r["heat_min"] for r in rows)),
+                        "cool_min": round(sum(r["cool_min"] for r in rows))}
+                       for dev, rows in hvac_daily(run_list, samples, {}).items()]
+    switches: dict[str, float] = {}
+    for r in hub.leviton_store.rows(per.first):
+        if r["day"] <= last:
+            switches[r["day"]] = switches.get(r["day"], 0.0) + r["kwh"]
+    if switches:
+        out["switches"] = {"days": [{"t": d, "v": round(v, 2)} for d, v in sorted(switches.items())], "total": round(sum(switches.values()), 1)}
+    return out
+
+
+def _day_label(day: str, today) -> str:
+    from datetime import date, timedelta
+    d = date.fromisoformat(day)
+    return "today" if d == today else "yesterday" if d == today - timedelta(days=1) else d.strftime("%a %-d %b")
+
+
+@app.get("/api/gas")
+async def gas_insights(request: Request, days: int = 28, end: str | None = None):
+    from datetime import timedelta
+    from .hvac import daily as hvac_daily, runs as hvac_runs
+    hub = hub_of(request)
+    per = Period(days, end)
+    since, hvac_store = per.now - timedelta(days=per.days + 1), per.store(hub.hvac)
     tariff = tariff_of(hub)
-    run_list = hvac_runs(hub.hvac.samples(since), (int(tariff.get("free_start", 20)), int(tariff.get("free_end", 4))))
+    samples = hvac_store.samples(since)
+    run_list = hvac_runs(samples, (int(tariff.get("free_start", 20)), int(tariff.get("free_end", 4))))
     heat: dict[str, float] = {}
-    for rows in hvac_daily(run_list, hub.hvac.samples(since), {}).values():
+    for rows in hvac_daily(run_list, samples, {}).values():
         for r in rows:
             heat[r["day"]] = heat.get(r["day"], 0.0) + r["heat_min"]
-    data = build_gas(hub.gas.rows(), _tmean(hub, 400), heat, days, date.today())
+    data = build_gas(per.store(hub.gas).rows(), _tmean(hub, 800), heat, per.days, per.today)
     return {**data, "connected": hub.atmos.active, "error": hub.atmos.error}
 
 
@@ -1567,6 +1864,7 @@ class ChatIn(BaseModel):
 
 class PlanApplyIn(BaseModel):
     only: list[int] | None = None     # indexes of the changes to apply; all when omitted
+    rooms: dict[int, str] | None = None   # a different room for a "move" change, by index (the person edited it)
 
 
 @app.post("/api/chat")
@@ -1576,7 +1874,7 @@ async def chat_send(request: Request, body: ChatIn):
 
 @app.post("/api/chat/plans/{plan_id}/apply")
 async def chat_apply(request: Request, plan_id: str, body: PlanApplyIn = Body(PlanApplyIn())):
-    return await hub_of(request).chat.apply_plan(plan_id, body.only)
+    return await hub_of(request).chat.apply_plan(plan_id, body.only, body.rooms)
 
 
 # Local AI: the Macs running Ollama, and the job queue that spreads work across them
@@ -2027,14 +2325,14 @@ async def set_energy_watts(request: Request, device_id: str, body: WattsIn):
 
 
 @app.get("/api/energy")
-async def energy(request: Request, days: int = 28):
-    from datetime import date, timedelta
+async def energy(request: Request, days: int = 28, end: str | None = None):
+    from datetime import timedelta
     hub = hub_of(request)
-    days = max(7, min(days, 90))
-    weather = hub.history.weather(date.today() - timedelta(days=days + 1))
+    per = Period(days, end)
+    weather = hub.history.weather(per.today - timedelta(days=per.days + 1))
     tmean = {d: w.get("tmean_f") if w.get("tmean_f") is not None else
              ((w["tmax_f"] - 10) if w.get("tmax_f") is not None else None) for d, w in weather.items()}
-    return build_energy(hub.energy, tmean, days)
+    return {**build_energy(per.store(hub.energy), tmean, per.days, per.today), "leviton": await leviton_view(hub, refresh=False)}
 
 
 DEFAULT_TARIFF = {"free_start": 20, "free_end": 4, "energy_cents": None, "delivery_cents": None, "monthly_fee": None}
@@ -2115,12 +2413,11 @@ async def put_tariff(request: Request, body: TariffIn):
 
 
 @app.get("/api/tou")
-async def tou(request: Request, days: int = 28):
-    from datetime import date, timedelta
+async def tou(request: Request, days: int = 28, end: str | None = None):
+    from datetime import timedelta
     hub = hub_of(request)
-    days = max(7, min(days, 90))
-    since = date.today() - timedelta(days=days)
-    intervals = {s: v for s, v in hub.energy.intervals(since).items() if s[:10] < date.today().isoformat()}
+    per = Period(days, end)
+    intervals = {s: v for s, v in hub.energy.intervals(per.today - timedelta(days=per.days)).items() if s[:10] < per.today.isoformat()}
     return tou_report(intervals, tariff_of(hub)) or {"empty": True}
 
 
@@ -2137,14 +2434,98 @@ async def reconcile(request: Request):
 
 
 @app.get("/api/pool")
-async def pool(request: Request, days: int = 14):
-    from datetime import datetime
+async def pool(request: Request, days: int = 14, end: str | None = None):
     hub = hub_of(request)
+    per = Period(days, end)
     pumps = hub.pentair.readings()
     pump = pumps[0] if pumps else None
-    data = build_pool(hub.pool, pump["programs"] if pump else [], pump["reading"] if pump else None,
-                      tariff_of(hub), datetime.now(), max(7, min(days, 60)))
-    return {**data, "connected": hub.pentair.active, "pump": pump["name"] if pump else None}
+    now_too = pump and not per.past             # the pump's programs and live reading say nothing about past dates
+    data = build_pool(per.store(hub.pool), pump["programs"] if now_too else [], pump["reading"] if now_too else None,
+                      tariff_of(hub), per.now, per.days, *_pool_setup(hub))
+    return {**data, "connected": hub.pentair.active, "pump": pump["name"] if pump else None,
+            "undo": bool((hub.secrets.get("pool_setup") or {}).get("undo"))}
+
+
+def _pool_setup(hub) -> tuple[float | None, tuple[float, float]]:
+    """(gallons, (skimming GPM, skimming hours)) as set by the person."""
+    s = hub.secrets.get("pool_setup") or {}
+    return s.get("gallons"), (s.get("skim_gpm") or SKIM_GPM, s.get("skim_hours") or SKIM_HOURS)
+
+
+class PoolSetupIn(BaseModel):
+    gallons: int | None = Field(None, ge=1000, le=200000)
+    skim_gpm: int | None = Field(None, ge=30, le=120)
+    skim_hours: float | None = Field(None, ge=1, le=8)
+
+
+@app.post("/api/pool/setup")
+async def pool_setup(request: Request, body: PoolSetupIn):
+    hub = hub_of(request)
+    hub.secrets.set("pool_setup", {**(hub.secrets.get("pool_setup") or {}), **body.model_dump(exclude_unset=True)})
+    return {"ok": True}
+
+
+async def _pump_programs(hub, fresh: bool = True):
+    if fresh:
+        await hub.pentair.devices()
+    pumps = hub.pentair.readings()
+    if not pumps:
+        raise HubError(404, "No Pentair pump found")
+    return pumps[0]
+
+
+@app.post("/api/pool/plan/apply")
+async def pool_plan_apply(request: Request):
+    """Set the suggested schedule on the pump's programs, then read them back to check."""
+    from datetime import datetime
+    from .pool import program_fields, undo_fields
+    _email(request)
+    hub = hub_of(request)
+    pump = await _pump_programs(hub, fresh=False)
+    now = datetime.now()
+    plan = build_pool(hub.pool, pump["programs"], pump["reading"], tariff_of(hub), now, 14, *_pool_setup(hub))["plan"]
+    if not plan:
+        raise HubError(409, "There's no change to suggest right now")
+    payload, undo = {}, {}
+    for c in plan["changes"]:
+        payload.update(program_fields(c))
+        undo.update(undo_fields(c))
+    setup = hub.secrets.get("pool_setup") or {}
+    if (setup.get("undo") or {}).get("device") == pump["id"]:
+        undo.update(setup["undo"]["fields"])      # a second change: Undo still goes back to the original programs
+    # saved before writing: if the pump takes the change but its answer is lost, Undo is still there
+    hub.secrets.set("pool_setup", {**setup, "undo": {"device": pump["id"], "fields": undo}})
+    try:
+        await hub.pentair.write_fields(pump["id"], payload)
+    except HubError as exc:
+        if exc.status < 500:                      # refused outright: nothing changed on the pump
+            hub.secrets.set("pool_setup", setup)
+        raise
+    hub.trials.close_pool("replaced", now)
+    hub.trials.add("pool", {"runs": plan["runs"], "skim_gpm": plan["runs"][0]["gpm"]}, now)
+    await asyncio.sleep(3)
+    after = {p["number"]: p for p in (await _pump_programs(hub))["programs"]}
+    ok = all(after.get(c["number"], {}).get("enabled") == c["enabled"]
+             and (c.get("target") is None or (abs(after[c["number"]]["target"] - c["target"]) < 0.6
+                                             and after[c["number"]]["start_min"] == c["start_min"]))
+             for c in plan["changes"])
+    log.info("Pool plan applied (%s): %s", "verified" if ok else "not confirmed yet", payload)
+    return {"verified": ok, "changes": len(plan["changes"])}
+
+
+@app.post("/api/pool/plan/undo")
+async def pool_plan_undo(request: Request):
+    from datetime import datetime
+    _email(request)
+    hub = hub_of(request)
+    setup = hub.secrets.get("pool_setup") or {}
+    undo = setup.get("undo")
+    if not undo:
+        raise HubError(409, "Nothing to undo")
+    await hub.pentair.write_fields(undo["device"], undo["fields"])
+    hub.secrets.set("pool_setup", {**setup, "undo": None})
+    hub.trials.close_pool("undone", datetime.now())
+    return {"ok": True}
 
 
 class PoolLogIn(BaseModel):
@@ -2168,27 +2549,28 @@ async def pool_log_delete(request: Request, log_id: int):
     return {"ok": True}
 
 
-def _tmean(hub, days: int) -> dict:
+def _tmean(hub, days: int, today=None) -> dict:
     from datetime import date, timedelta
-    weather = hub.history.weather(date.today() - timedelta(days=days + 1))
+    weather = hub.history.weather((today or date.today()) - timedelta(days=days + 1))
     return {d: w.get("tmean_f") if w.get("tmean_f") is not None else
             ((w["tmax_f"] - 10) if w.get("tmax_f") is not None else None) for d, w in weather.items()}
 
 
 @app.get("/api/hvac")
-async def hvac(request: Request, days: int = 14):
-    from datetime import date, datetime, timedelta
+async def hvac(request: Request, days: int = 14, end: str | None = None):
+    from datetime import timedelta
     hub = hub_of(request)
-    days = max(7, min(days, 60))
+    per = Period(days, end)
+    back = max(per.days, 60)
     devices, _ = await hub.devices(interactive=False)
     stats = [{"id": d.id, "name": d.name, "brand": d.brand, "online": d.online, **(d.thermostat or {})}
              for d in devices if d.kind == "thermostat"]
-    since = date.today() - timedelta(days=60)
-    activity = hub.energy.activity(since)
+    since, meter = per.today - timedelta(days=60), per.store(hub.energy)
+    activity = meter.activity(since)
     ids = {t["id"] for t in stats} | {a["device_id"] for a in activity if a["kind"] == "thermostat"}
     # kW per thermostat from the meter: solved with every tracked device, so the pool or dryer isn't blamed on the AC.
-    kw = {d: v["kw"] for d, v in device_power(hub.energy.intervals(since), activity, known_watts=hub.energy.known_watts()).items() if d in ids}
-    data = build_hvac(hub.hvac, stats, tariff_of(hub), _tmean(hub, 60), kw, datetime.now(), days)
+    kw = {d: v["kw"] for d, v in device_power(meter.intervals(since), activity, known_watts=hub.energy.known_watts()).items() if d in ids}
+    data = build_hvac(per.store(hub.hvac), stats, tariff_of(hub), _tmean(hub, back, per.today), kw, per.now, per.days)
     return {**data, "connected": {"nest": hub.nest.active, "lennox": hub.lennox.active}}
 
 
@@ -2197,6 +2579,81 @@ class HvacLogIn(BaseModel):
     device_id: str | None = Field(None, max_length=120)
     note: str | None = Field(None, max_length=200)
     at: str | None = Field(None, pattern=r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$")
+
+
+# Try a schedule: start it, compare before and after, keep it or undo it (hub/trials.py)
+class TrialIn(BaseModel):
+    kind: Literal["sprinkler", "hvac"]
+    minutes: int = Field(10, ge=5, le=20)                 # sprinklers: how long each zone runs
+    device_id: str | None = Field(None, max_length=120)   # heating and cooling: which thermostat
+    side: Literal["heat", "cool"] | None = None
+    offset: float = Field(2, ge=1, le=4)
+
+
+@app.get("/api/trials")
+async def list_trials(request: Request):
+    from datetime import date, datetime, timedelta
+    from .pool import energy_by_day, priming
+    hub = hub_of(request)
+    tariff, now = tariff_of(hub), datetime.now()
+    window = (int(tariff.get("free_start", 20)), int(tariff.get("free_end", 4)))
+    out, hvac_days = [], None
+    for t in hub.trials.all():
+        started, d = datetime.fromisoformat(t["started"]), t["data"]
+        report = None
+        if t["status"] == "undone" and started < now - timedelta(days=7):
+            continue
+        if t["kind"] == "sprinkler":
+            tests = hub.trials._tests(t)
+            report = zone_report(tests, {int(z): m for z, m in d["weekly_min"].items()}, hub.rainbird.zone_label)
+        elif t["kind"] == "pool":
+            samples = hub.pool.samples(started - timedelta(days=15))
+            fees = 1 + (tariff.get("fees_pct") or 0) / 100
+            rates = ((tariff.get("night_delivery_cents", tariff.get("delivery_cents")) or 0) * fees,
+                     ((tariff.get("energy_cents") or 0) + (tariff.get("delivery_cents") or 0)) * fees) if tariff.get("delivery_cents") else None
+            report = pool_report(energy_by_day(samples, window), [s for s in samples if s["running"] and not priming(s) and s["target_kind"] == "gpm"], started, rates, d["skim_gpm"])
+        elif t["kind"] == "hvac":
+            if hvac_days is None:
+                hvac_days = {s["id"]: s["days"] for s in build_hvac(hub.hvac, [], tariff, _tmean(hub, 60), {}, now, 60)["systems"]}
+            report = hvac_report(hvac_days.get(d["device"], []), _tmean(hub, 60), d["side"], started)
+        out.append({"id": t["id"], "kind": t["kind"], "status": t["status"], "started": t["started"], "ended": t["ended"],
+                    **{k: d.get(k) for k in ("name", "device", "side", "offset", "start_h", "end_h", "ends", "nights", "minutes", "runs") if d.get(k) is not None},
+                    "held": bool(d.get("held")), "report": report})
+    return {"trials": out}
+
+
+@app.post("/api/trials")
+async def start_trial(request: Request, body: TrialIn):
+    from datetime import datetime
+    _email(request)
+    hub, now = hub_of(request), datetime.now()
+    if body.kind == "sprinkler":
+        t = await hub.trials.start_sprinkler(body.minutes, now)
+        return {"id": t["id"], "nights": t["data"]["nights"]}
+    if not body.device_id or not body.side:
+        raise HubError(400, "Pick a thermostat")
+    tariff = tariff_of(hub)
+    start, end = int(tariff.get("free_start", 20)), int(tariff.get("free_end", 4))
+    hours = (end, end + 4) if body.side == "heat" else (start - 4, start)
+    if not 0 <= hours[0] < hours[1] <= 24:
+        raise HubError(409, "Your plan's free hours don't leave room for this change")
+    t = await hub.trials.start_hvac(body.device_id, body.side, body.offset, hours, now)
+    return {"id": t["id"]}
+
+
+@app.post("/api/trials/{trial_id}/undo")
+async def undo_trial(request: Request, trial_id: int):
+    from datetime import datetime
+    _email(request)
+    await hub_of(request).trials.undo(trial_id, datetime.now())
+    return {"ok": True}
+
+
+@app.post("/api/trials/{trial_id}/keep")
+async def keep_trial(request: Request, trial_id: int):
+    _email(request)
+    hub_of(request).trials.keep(trial_id)
+    return {"ok": True}
 
 
 @app.post("/api/hvac/maintenance")
@@ -2215,10 +2672,10 @@ async def hvac_log_delete(request: Request, log_id: int):
 
 
 @app.get("/api/insights")
-async def insights(request: Request, days: int = 28):
+async def insights(request: Request, days: int = 28, end: str | None = None):
     hub = hub_of(request)
-    days = max(7, min(days, 90))
-    data = build_insights(hub.history, hub.rainbird.zone_label, hub.rainbird.zone_areas(), days,
+    per = Period(days, end)
+    data = build_insights(per.store(hub.history), hub.rainbird.zone_label, hub.rainbird.zone_areas(), per.days, today=per.last,
                           measured=hub.flowtests.measured_gpm(), photo_advice=hub.photo_advice,
                           water_diag=hub.water.diagnostics, watch_error=hub.rainbird.watch_error,
                           tz_name=(hub.secrets.get("location") or {}).get("timezone", "America/Chicago"))
@@ -2405,6 +2862,7 @@ STORED_SETTINGS = {
     "smt": ("Smart Meter Texas username and password", "password"),
     "water": ("My Water Advisor email and password", "password"),
     "atmos": ("Atmos Energy email and password", "password"),
+    "leviton": ("My Leviton email, password and session", "password"),
     "rainbird": ("Rain Bird controller address and password, zone names and sizes", "password"),
     "ring": ("Ring sign-in token (not the password)", "key"),
     "gemini": ("Google Gemini API key (Ask Home)", "key"),
@@ -2424,9 +2882,9 @@ STORED_SETTINGS = {
     "tariff": ("Electricity plan: free hours and prices from your bill", "config"),
 }
 DATA_GROUPS = {
-    "Rooms and names": ["rooms", "device_rooms", "device_names"],
+    "Rooms and names": ["rooms", "device_rooms", "device_names", "favorites"],
     "Sign-in": ["sessions", "passkeys", "app_tokens"],
-    "Schedules and programs": ["hub_schedules", "irrigation_programs", "irrigation_decisions", "flow_tests"],
+    "Schedules and programs": ["hub_schedules", "irrigation_programs", "irrigation_decisions", "flow_tests", "trials"],
     "Water, sprinklers and weather history": ["watering", "water_hourly", "water_daily", "weather"],
     "Electricity history": ["energy_interval", "device_activity"],
     "Gas history": ["gas_daily"],
@@ -2726,7 +3184,13 @@ class UpdateIn(BaseModel):
 @app.get("/api/admin/update")
 async def admin_update_status(request: Request, fetch: bool = True):
     _email(request)
-    return await hub_of(request).updater.status(fetch=fetch)
+    return {**await hub_of(request).updater.status(fetch=fetch), "live": await version(request)}
+
+
+@app.get("/api/admin/update/branch")
+async def admin_update_branch(request: Request, name: str):
+    _email(request)
+    return await hub_of(request).updater.branch_details(name)
 
 
 @app.post("/api/admin/update")

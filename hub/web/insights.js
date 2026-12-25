@@ -4,8 +4,8 @@
 
 const SVGNS = "http://www.w3.org/2000/svg";
 const photoUrl = (id) => `/api/photos/${encodeURIComponent(id)}`;
-let insightDays = 28;
-let insightTable = false;
+let insightRange = { days: 28, end: null };
+RANGES.ins = { get: () => insightRange, set: (r) => { insightRange = r; renderInsights(true).catch((err) => toast(err.message)); } };
 let insightView = "water";
 
 function fmtNum(n, digits = 0) {
@@ -123,6 +123,41 @@ function legend(items) {
 
 const STATUS_ICON = { good: "✓", warning: "!", serious: "!!" };
 
+// ---------- one Chart / Table switch for every section that shows numbers by day ----------
+// vizSection() returns the section; mountViz() draws the charts that are showing. The choice is remembered per section.
+const VIZ_DRAW = new Map();
+function vizMode(key) { try { return localStorage.getItem(`viz:${key}`) || "chart"; } catch { return "chart"; } }
+function vizSection(key, title, { chart, table, draw, note = "" }) {
+  VIZ_DRAW.set(key, draw);
+  const m = vizMode(key);
+  return `<div class="viz-sec" data-viz="${key}">
+    <div class="section-title"><span>${esc(title)}</span>
+      <span class="segmented viz-seg" role="tablist" aria-label="Show as">
+        <button class="${m === "chart" ? "on" : ""}" data-viz-mode="chart" role="tab">Chart</button>
+        <button class="${m === "table" ? "on" : ""}" data-viz-mode="table" role="tab">Table</button></span></div>
+    <div class="viz-chart" ${m === "table" ? "hidden" : ""}>${chart}</div>
+    <div class="viz-tbl" ${m === "chart" ? "hidden" : ""}>${table}</div>${note}</div>`;
+}
+function mountViz(root = view) {
+  root.querySelectorAll(".viz-sec").forEach((sec) => {
+    if (vizMode(sec.dataset.viz) !== "chart" || sec.dataset.drawn) return;
+    if (sec.closest("details:not([open])")) return;
+    sec.dataset.drawn = "1";
+    try { VIZ_DRAW.get(sec.dataset.viz)?.(sec); } catch (err) { console.error(err); }
+  });
+}
+document.addEventListener("toggle", (e) => { if (e.target.open && e.target.querySelector?.(".viz-sec")) mountViz(e.target); }, true);
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-viz-mode]");
+  if (!b) return;
+  const sec = b.closest(".viz-sec"), m = b.dataset.vizMode;
+  try { localStorage.setItem(`viz:${sec.dataset.viz}`, m); } catch {}
+  sec.querySelectorAll("[data-viz-mode]").forEach((x) => x.classList.toggle("on", x === b));
+  sec.querySelector(".viz-chart").hidden = m !== "chart";
+  sec.querySelector(".viz-tbl").hidden = m !== "table";
+  mountViz(sec.parentElement);
+});
+
 function insightControls() {
   return `
     <div class="filters">
@@ -133,18 +168,14 @@ function insightControls() {
         <button class="${insightView === "hvac" ? "on" : ""}" data-view="hvac" role="tab">HVAC</button>
         <button class="${insightView === "gas" ? "on" : ""}" data-view="gas" role="tab">Gas</button>
       </span>
-      ${[14, 21, 28].map((n) => `<button class="pill ${n === insightDays ? "primary" : ""}" data-days="${n}" aria-label="Last ${n} days">${n / 7} wk</button>`).join("")}
     </div>
-    <div class="filters">
-      <button class="pill" id="ins-table">${insightTable ? "Show charts" : "Show table"}</button>
-      <button class="pill" id="ins-backfill" title="Fetch the last 4 weeks of water, electricity, weather and sprinkler history">Fetch last 4 weeks</button>
+    <div class="filters">${rangeBar("ins")}
+      <button class="pill small" id="ins-backfill" title="Fetch the last 4 weeks of water, electricity, weather and sprinkler history">Fetch last 4 weeks</button>
     </div>`;
 }
 
 function bindInsightControls() {
-  view.querySelectorAll("[data-days]").forEach((b) => b.addEventListener("click", () => { insightDays = Number(b.dataset.days); renderInsights(true); }));
   view.querySelectorAll("[data-view]").forEach((b) => b.addEventListener("click", () => { insightView = b.dataset.view; renderInsights(true); }));
-  $("#ins-table")?.addEventListener("click", () => { insightTable = !insightTable; renderInsights(false); });
   $("#ins-backfill")?.addEventListener("click", async (e) => {
     e.target.disabled = true; e.target.textContent = "Fetching… (about a minute)";
     try {
@@ -162,7 +193,7 @@ async function renderInsights(fetch = true) {
   if (insightView === "pool") return renderPool(fetch);
   if (insightView === "hvac") return renderHvac(fetch);
   if (insightView === "gas") return renderGas(fetch);
-  if (fetch) state.insights = await api("GET", `/api/insights?days=${insightDays}`);
+  if (fetch) [state.insights] = await Promise.all([api("GET", `/api/insights?${rangeQuery(insightRange)}`), loadTrials()]);
   if (state.tab !== "insights") return;  // the user moved on while this loaded
   const ins = state.insights;
   const css = getComputedStyle(document.documentElement);
@@ -178,17 +209,9 @@ async function renderInsights(fetch = true) {
       <div class="row key-row"><input type="text" id="loc-q" placeholder="City, State (e.g. McKinney, TX)">
       <button class="pill primary" id="loc-save">Save</button></div></div>`}
     ${insightControls()}
-    ${nothing ? `<p class="empty">Nothing to show yet. Connect McKinney water and Rain Bird in Settings, set your location, then tap <b>Fetch last 4 weeks</b>.</p>` : `
-    <div class="tiles">
-      <div class="tile"><span class="tile-label">Water used</span><span class="tile-value">${compact(s.total_gal)}</span><span class="tile-sub">gallons, ${ins.days} days</span></div>
-      <div class="tile"><span class="tile-label">Sprinklers</span><span class="tile-value">${s.sprinkler_share == null ? "–" : `${Math.round(s.sprinkler_share * 100)}%`}</span><span class="tile-sub">${compact(s.sprinkler_gal)} gal, ${fmtDuration(s.minutes)}</span></div>
-      <div class="tile"><span class="tile-label">Rain</span><span class="tile-value">${fmtNum(s.rain_in, 2)}</span><span class="tile-sub">inches</span></div>
-      <div class="tile"><span class="tile-label">Evaporation</span><span class="tile-value">${fmtNum(s.et0_in, 2)}</span><span class="tile-sub">inches (lawn loses about 70%)</span></div>
-    </div>
-    ${ins.recommendations.length ? `<div class="section-title"><span>Suggestions</span></div>
-    <div class="card">${ins.recommendations.map((r) => `
-      <div class="row rec"><span class="status status-${r.level}" aria-hidden="true">${STATUS_ICON[r.level]}</span>
-        <div class="main"><span class="name">${esc(r.title)}</span><span class="sub wrap">${esc(r.text)}</span></div></div>`).join("")}</div>` : ""}
+    ${nothing ? insightRange.end ? `<p class="empty">No water or weather readings for these dates.</p>` : `<p class="empty">Nothing to show yet. Connect McKinney water and Rain Bird in Settings, set your location, then tap <b>Fetch last 4 weeks</b>.</p>` : `
+    ${waterBrief(ins)}
+    ${trialsHtml("sprinkler")}
     <div id="ins-body"></div>`}`;
 
   $("#loc-save")?.addEventListener("click", async (e) => {
@@ -200,38 +223,64 @@ async function renderInsights(fetch = true) {
   const body = $("#ins-body");
   if (!body) return;
 
-  if (insightTable) {
-    body.innerHTML = `<div class="table-wrap"><table class="viz-table"><thead><tr>
-      <th>Day</th><th>Water (gal)</th><th>Sprinklers (gal)</th><th>Everything else (gal)</th><th>Sprinklers ran</th><th>Rain (in)</th><th>Evaporation (in)</th><th>High (°F)</th></tr></thead>
-      <tbody>${ins.series.map((r) => `<tr><td>${esc(shortDay(r.day))}${r.forecast ? " (forecast)" : ""}</td><td>${fmtNum(r.total_gal)}</td><td>${fmtNum(r.sprinkler_gal)}</td><td>${fmtNum(r.other_gal)}</td><td>${fmtDuration(r.minutes)}</td><td>${fmtNum(r.rain_in, 2)}</td><td>${fmtNum(r.et0_in, 2)}</td><td>${fmtNum(r.tmax_f)}</td></tr>`).join("")}</tbody></table></div>`;
-  } else {
-    body.innerHTML = `
-      <div class="section-title"><span>Daily water use</span></div>
-      <div class="card pad chart" id="chart-water">${legend([["Everything else", C.other], ["Sprinklers (estimated)", C.sprinkler]])}</div>
+  body.innerHTML = vizSection("water", "Daily water", {
+    chart: `<div class="card pad chart" data-c="water">${legend([["Everything else", C.other], ["Sprinklers (estimated)", C.sprinkler]])}</div>
       <div class="section-title"><span>Weather</span></div>
-      <div class="card pad chart" id="chart-weather">${legend([["Rain", C.rain], ["Evaporation", C.et, "line"]])}</div>
-      <p class="note">Faded columns are the forecast. Evaporation is how much water a lawn loses to sun, heat and wind.</p>`;
-    if (ins.has_water) {
-      columnChart($("#chart-water"), { days: past.map((r) => r.day), unit: "gal", label: "Daily water use in gallons",
-        stacks: [{ name: "Everything else", color: C.other, values: past.map((r) => r.other_gal ?? r.total_gal) },
-                 { name: "Sprinklers (estimated)", color: C.sprinkler, values: past.map((r) => r.sprinkler_gal) }] });
-    } else $("#chart-water").insertAdjacentHTML("beforeend", `<p class="note">Connect McKinney water in Settings.</p>`);
-    if (ins.has_weather) {
-      columnChart($("#chart-weather"), { days: ins.series.map((r) => r.day), unit: "in", digits: 2, label: "Daily rain and evaporation in inches",
-        forecast: (d) => ins.series.find((r) => r.day === d)?.forecast,
-        stacks: [{ name: "Rain", color: C.rain, values: ins.series.map((r) => r.rain_in) }],
-        line: { name: "Evaporation", color: C.et, values: ins.series.map((r) => r.et0_in) } });
-    } else $("#chart-weather").insertAdjacentHTML("beforeend", `<p class="note">Set your location above.</p>`);
-  }
-  body.insertAdjacentHTML(ins.checks?.some((c) => c.ok === false) ? "afterbegin" : "beforeend", checksHtml(ins));
-  body.insertAdjacentHTML("beforeend", zonesHtml(ins) + `
-    <div id="flow-box"></div>
-    ${ins.leak ? `<p class="note">Overnight use (1–5 AM, no watering): about ${fmtNum(ins.leak.gallons_per_hour, 1)} gal/hour over ${ins.leak.nights} nights${ins.leak.suspect ? ", which is high" : ", normal"}.</p>` : ""}`);
+      <div class="card pad chart" data-c="weather">${legend([["Rain", C.rain], ["Evaporation", C.et, "line"]])}</div>
+      <p class="note">Faded columns are the forecast. Evaporation is how much water a lawn loses to sun, heat and wind.</p>`,
+    table: `<div class="table-wrap"><table class="viz-table"><thead><tr>
+      <th>Day</th><th>Water (gal)</th><th>Sprinklers (gal)</th><th>Everything else (gal)</th><th>Sprinklers ran</th><th>Rain (in)</th><th>Evaporation (in)</th><th>High (°F)</th></tr></thead>
+      <tbody>${ins.series.map((r) => `<tr><td>${esc(shortDay(r.day))}${r.forecast ? " (forecast)" : ""}</td><td>${fmtNum(r.total_gal)}</td><td>${fmtNum(r.sprinkler_gal)}</td><td>${fmtNum(r.other_gal)}</td><td>${fmtDuration(r.minutes)}</td><td>${fmtNum(r.rain_in, 2)}</td><td>${fmtNum(r.et0_in, 2)}</td><td>${fmtNum(r.tmax_f)}</td></tr>`).join("")}</tbody></table></div>`,
+    draw: (sec) => {
+      const w = sec.querySelector('[data-c="water"]'), wx = sec.querySelector('[data-c="weather"]');
+      if (ins.has_water) {
+        columnChart(w, { days: past.map((r) => r.day), unit: "gal", label: "Daily water use in gallons",
+          stacks: [{ name: "Everything else", color: C.other, values: past.map((r) => r.other_gal ?? r.total_gal) },
+                   { name: "Sprinklers (estimated)", color: C.sprinkler, values: past.map((r) => r.sprinkler_gal) }] });
+      } else w.insertAdjacentHTML("beforeend", `<p class="note">Connect McKinney water in Settings.</p>`);
+      if (ins.has_weather) {
+        columnChart(wx, { days: ins.series.map((r) => r.day), unit: "in", digits: 2, label: "Daily rain and evaporation in inches",
+          forecast: (d) => ins.series.find((r) => r.day === d)?.forecast,
+          stacks: [{ name: "Rain", color: C.rain, values: ins.series.map((r) => r.rain_in) }],
+          line: { name: "Evaporation", color: C.et, values: ins.series.map((r) => r.et0_in) } });
+      } else wx.insertAdjacentHTML("beforeend", `<p class="note">Set your location above.</p>`);
+    },
+  });
+  mountViz(body);
+  const bad = ins.checks?.some((c) => c.ok === false);
+  body.insertAdjacentHTML("beforeend", `
+    ${splitHtml(ins)}
+    <details class="ev" open><summary>Zones</summary><div class="ev-body">${zonesHtml(ins)}</div></details>
+    <details class="ev"><summary>Measure gallons per minute</summary><div class="ev-body"><div id="flow-box"></div></div></details>
+    ${ins.checks?.length ? `<details class="ev" ${bad ? "open" : ""}><summary>Data check${bad ? " (something to fix)" : ""}</summary><div class="ev-body">${checksHtml(ins)}</div></details>` : ""}`);
   bindZoneCards(ins);
   renderFlowTests(ins);
 }
 
 // ---------- data check: why the water-to-sprinkler link is or isn't captured ----------
+function waterBrief(ins) {
+  const s = ins.summary, recs = ins.recommendations || [];
+  const acts = sortActions(recs.filter((r) => r.do));
+  const share = s.sprinkler_share == null ? null : Math.round(s.sprinkler_share * 100);
+  // most of the water goes to the lawn, but no zone's flow has been measured: a test finds which one
+  if (share >= 30 && ins.has_runs && !trialOpen("sprinkler").length && !ins.zones.some((z) => z.flow_tests)) acts.push({ level: "neutral", do: "Find the zone that uses the most water",
+    title: `Sprinklers are ${share}% of your water, but the zones haven't been measured one by one.`,
+    text: "Each zone runs alone for 10 minutes, one every 2 hours after midnight, when the house uses almost no water. The meter's hourly readings then show each zone's gallons per minute and its share of a week's watering.",
+    button: `<button class="pill primary" data-zone-test>Test each zone</button>` });
+  const evidence = recs.filter((r) => !r.do);
+  if (ins.leak && !ins.leak.suspect) evidence.push({ level: "good", title: `Overnight use is normal: about ${fmtNum(ins.leak.gallons_per_hour, 1)} gal/hour`,
+    text: `1–5 AM with no watering, over ${ins.leak.nights} nights.` });
+  return briefHtml({
+    level: worstLevel(acts.map((a) => a.level)),
+    headline: `${compact(s.total_gal)} gallons in ${ins.days} days${share != null ? `, ${share}% on sprinklers` : ""}`,
+    sub: `${insightRange.end ? `${rangeText(insightRange)}. ` : ""}${s.watering_slots?.length ? `The meter shows watering at ${s.watering_slots.map((h) => `${h % 12 || 12} ${h < 12 ? "AM" : "PM"}`).join(" and ")}. ` : ""}`
+      + `${fmtNum(s.rain_in, 2)} in of rain, ${fmtNum(s.et0_in, 2)} in of evaporation${ins.need_week_in != null ? `. The lawn needed ${fmtNum(ins.need_week_in, 2)} in ${insightRange.end ? "over the last 7 of those days" : "last week"}.` : "."}`,
+    numbers: [["Per day", `${compact(s.total_gal / Math.max(ins.days, 1))} gal`], ["Sprinklers", share == null ? "–" : `${share}%`, `${compact(s.sprinkler_gal)} gal, ${fmtDuration(s.minutes)}`],
+      ["Rain", `${fmtNum(s.rain_in, 2)} in`], ["Evaporation", `${fmtNum(s.et0_in, 2)} in`, "lawn loses about 70%"]],
+    actions: acts,
+  }) + evidenceHtml(evidence, []);
+}
+
 function checksHtml(ins) {
   if (!ins.checks?.length) return "";
   const missing = ins.checks.filter((c) => c.ok === false).length;
@@ -251,6 +300,20 @@ function flowText(z) {
   if (z.gpm == null) return `<span class="muted">gal/min: learning</span>`;
   if (z.gpm_source === "flow test") return `${fmtNum(z.gpm, 1)} gal/min <span class="muted">(flow test${z.flow_tests > 1 ? `, ${z.flow_tests} runs` : ""})</span>`;
   return `${fmtNum(z.gpm, 1)}${z.plus_minus != null ? ` ± ${fmtNum(z.plus_minus, 1)}` : ""} gal/min <span class="muted">(estimated from ${z.samples} hours)</span>`;
+}
+
+// Where the sprinkler water goes, zone by zone; what no measured zone explains stays its own row.
+function splitHtml(ins) {
+  const sp = ins.split;
+  if (!sp) return "";
+  const rows = [...sp.zones.map((z) => ({ name: z.label, sub: z.tested ? "" : "flow estimated", ...z })),
+    ...(sp.unassigned_gal ? [{ name: "Not matched to a zone", sub: sp.unmeasured.length ? `${sp.unmeasured.join(", ")} not measured yet` : "runs the hub didn't see", gallons: sp.unassigned_gal, share: sp.unassigned_share, rest: true }] : [])];
+  const top = Math.max(...rows.map((r) => r.share));
+  return `<div class="section-title"><span>Sprinkler water by zone</span></div>
+    <div class="card">${rows.map((r) => `<div class="row power-row ${r.rest ? "rest" : ""}" style="--share:${Math.max(2, r.share / top * 100).toFixed(1)}%">
+      <span class="tile-icon small">${icon("sprinkler")}</span>
+      <span class="main"><span class="name">${esc(r.name)}</span>${r.sub ? `<span class="sub wrap">${esc(r.sub)}</span>` : ""}<span class="power-bar" aria-hidden="true"></span></span>
+      <span class="sub-value">${compact(r.gallons)} gal · ${Math.round(r.share * 100)}%</span></div>`).join("")}</div>`;
 }
 
 function zonesHtml(ins) {
@@ -384,7 +447,7 @@ function fmtSlot(start, end) {
 }
 
 async function renderEnergy(fetch = true) {
-  if (fetch) state.energy = await api("GET", `/api/energy?days=${insightDays}`);
+  if (fetch) state.energy = await api("GET", `/api/energy?${rangeQuery(insightRange)}`);
   if (state.tab !== "insights") return;
   const en = state.energy;
   const css = getComputedStyle(document.documentElement);
@@ -392,17 +455,8 @@ async function renderEnergy(fetch = true) {
               fridges: (css.getPropertyValue("--viz-4") || css.getPropertyValue("--viz-5")).trim() || "#8a6fd1" };
   const s = en.summary;
   view.innerHTML = `${insightControls()}
-    ${!en.has_energy ? `<p class="empty">No electricity data yet. Connect Smart Meter Texas in Settings, then tap <b>Fetch last 4 weeks</b>. Smart Meter Texas posts each day's 15-minute data the next day.</p>` : `
-    <div class="tiles">
-      <div class="tile"><span class="tile-label">Electricity</span><span class="tile-value">${compact(s.total_kwh)}</span><span class="tile-sub">kWh, ${en.series.length} days</span></div>
-      <div class="tile"><span class="tile-label">Heating and cooling</span><span class="tile-value">${s.hvac_kwh == null || !s.total_kwh ? "–" : `${Math.round((s.hvac_kwh / s.total_kwh) * 100)}%`}</span><span class="tile-sub">${s.hvac_kwh == null ? "estimating from weather" : `${compact(s.hvac_kwh)} kWh, estimated`}</span></div>
-      <div class="tile"><span class="tile-label">Always on</span><span class="tile-value">${en.baseline ? fmtPower(en.baseline.watts) : fmtPower(en.standby_w)}</span><span class="tile-sub">${en.baseline ? "weekday 12–4 PM" : "overnight minimum"}</span></div>
-      <div class="tile"><span class="tile-label">Highest 15 minutes</span><span class="tile-value">${s.peak_kw == null ? "–" : fmtPower(s.peak_kw * 1000)}</span><span class="tile-sub">average over 15 minutes</span></div>
-    </div>
-    ${en.recommendations.length ? `<div class="section-title"><span>Suggestions</span></div>
-    <div class="card">${en.recommendations.map((r) => `
-      <div class="row rec"><span class="status status-${r.level}" aria-hidden="true">${STATUS_ICON[r.level]}</span>
-        <div class="main"><span class="name">${esc(r.title)}</span><span class="sub wrap">${esc(r.text)}</span></div></div>`).join("")}</div>` : ""}
+    ${!en.has_energy ? insightRange.end ? `<p class="empty">No electricity readings for these dates.</p>` : `<p class="empty">No electricity data yet. Connect Smart Meter Texas in Settings, then tap <b>Fetch last 4 weeks</b>. Smart Meter Texas posts each day's 15-minute data the next day.</p>` : `
+    ${energyBrief(en)}
     <div id="en-body"></div>`}`;
   bindInsightControls();
   const body = $("#en-body");
@@ -410,23 +464,22 @@ async function renderEnergy(fetch = true) {
     if (en.has_energy === false) planHtml().then((html) => { if (state.tab === "insights" && insightView === "energy") view.insertAdjacentHTML("beforeend", html); }).catch(() => {});
     return;
   }
-  planHtml().then((html) => { if (body.isConnected) body.insertAdjacentHTML("afterbegin", html); }).catch((err) => toast(err.message));
+  planHtml().then((html) => { if (body.isConnected) body.insertAdjacentHTML("beforeend", `<details class="ev"><summary>Bills, plan and free hours</summary><div class="ev-body">${html}</div></details>`); }).catch((err) => toast(err.message));
   const temp = (d) => { const r = en.series.find((x) => x.day === d); return r && r.tmean_f != null ? ` · ${Math.round(r.tmean_f)}°F` : ""; };
-  if (insightTable) {
-    body.innerHTML = `<div class="table-wrap"><table class="viz-table"><thead><tr><th>Day</th><th>Total (kWh)</th><th>Tracked devices</th><th>Fridges and freezers</th><th>Heating and cooling (est.)</th><th>Everything else</th><th>Mean temp (°F)</th></tr></thead>
-      <tbody>${en.series.map((r) => `<tr><td>${esc(shortDay(r.day))}</td><td>${fmtNum(r.total_kwh, 1)}</td><td>${fmtNum(r.devices_kwh, 1)}</td><td>${fmtNum(r.appliances_kwh, 1)}</td><td>${fmtNum(r.hvac_kwh, 1)}</td><td>${fmtNum(r.other_kwh, 1)}</td><td>${fmtNum(r.tmean_f)}</td></tr>`).join("")}</tbody></table></div>`;
-  } else {
-    body.innerHTML = `<div class="section-title"><span>Daily electricity</span></div>
-      <div class="card pad chart" id="chart-energy">${legend([["Tracked devices", C.devices], ...(en.fixed_loads.length ? [["Fridges and freezers", C.fridges]] : []), ["Heating and cooling (estimated)", C.hvac], ["Everything else", C.other]])}</div>
-      <p class="note">Heating and cooling is estimated from how daily use rises with outside temperature${en.hvac ? ` (fit R² ${en.hvac.r2})` : ""}. Hover a day for its temperature.</p>`;
-    columnChart($("#chart-energy"), { days: en.series.map((r) => r.day), unit: "kWh", digits: 1, label: "Daily electricity in kWh", note: temp,
+  body.innerHTML = vizSection("energy", "Daily electricity", {
+    chart: `<div class="card pad chart" data-c="energy">${legend([["Tracked devices", C.devices], ...(en.fixed_loads.length ? [["Fridges and freezers", C.fridges]] : []), ["Heating and cooling (estimated)", C.hvac], ["Everything else", C.other]])}</div>`,
+    table: `<div class="table-wrap"><table class="viz-table"><thead><tr><th>Day</th><th>Total (kWh)</th><th>Tracked devices</th><th>Fridges and freezers</th><th>Heating and cooling (est.)</th><th>Everything else</th><th>Mean temp (°F)</th></tr></thead>
+      <tbody>${en.series.map((r) => `<tr><td>${esc(shortDay(r.day))}</td><td>${fmtNum(r.total_kwh, 1)}</td><td>${fmtNum(r.devices_kwh, 1)}</td><td>${fmtNum(r.appliances_kwh, 1)}</td><td>${fmtNum(r.hvac_kwh, 1)}</td><td>${fmtNum(r.other_kwh, 1)}</td><td>${fmtNum(r.tmean_f)}</td></tr>`).join("")}</tbody></table></div>`,
+    note: `<p class="note">Heating and cooling is estimated from how daily use rises with outside temperature${en.hvac ? ` (fit R² ${en.hvac.r2})` : ""}. Hover a day for its temperature.</p>`,
+    draw: (sec) => columnChart(sec.querySelector('[data-c="energy"]'), { days: en.series.map((r) => r.day), unit: "kWh", digits: 1, label: "Daily electricity in kWh", note: temp,
       stacks: [{ name: "Tracked devices", color: C.devices, values: en.series.map((r) => r.devices_kwh) },
                ...(en.fixed_loads.length ? [{ name: "Fridges and freezers", color: C.fridges, values: en.series.map((r) => r.appliances_kwh || 0) }] : []),
                { name: "Heating and cooling (estimated)", color: C.hvac, values: en.series.map((r) => r.hvac_kwh || 0) },
-               { name: "Everything else", color: C.other, values: en.series.map((r) => r.other_kwh) }] });
-  }
+               { name: "Everything else", color: C.other, values: en.series.map((r) => r.other_kwh) }] }),
+  });
+  mountViz(body);
   body.insertAdjacentHTML("beforeend", `
-    <div class="section-title"><span>Always-on appliances</span></div>
+    <details class="ev"><summary>Always-on appliances</summary><div class="ev-body">
     <div class="card" id="fixed-loads">${en.fixed_loads.map((f) => `
       <div class="row"><div class="main"><span class="name small">${esc(f.name)}</span>
         <span class="sub wrap">${esc(f.type_label)} · ${fmtEnergy(f.kwh_year_used)} a year ${f.source === "typical" ? "(typical)" : "(label)"} · ${fmtPower(f.kwh_year_used * 1000 / 8760)} average</span></div>
@@ -436,14 +489,15 @@ async function renderEnergy(fetch = true) {
         <select id="fixed-type">${Object.entries(en.appliance_types).map(([k, t]) => `<option value="${k}">${esc(t.label)} (~${t.kwh_year} kWh/yr)</option>`).join("")}</select>
         <input type="number" id="fixed-kwh" placeholder="kWh/yr from label (optional)" min="10" max="5000">
         <button class="pill primary" id="fixed-add">Add</button></div>
-    </div>
-    <div class="section-title"><span>Biggest spikes</span></div>
+    </div></div></details>
+    <details class="ev"><summary>Biggest spikes</summary><div class="ev-body">
     ${en.spikes.length ? `<div class="card">${en.spikes.map((e) => `
       <div class="row"><div class="main"><span class="name small">${esc(fmtSlot(e.start, e.end))}</span>
         <span class="sub wrap">${e.running.length ? `Running: ${esc(e.running.join(", "))}` : "Nothing tracked was running: likely the AC or furnace, an oven or the water heater"}</span></div>
         <span class="sub-value">${fmtPower(e.peak_kw * 1000)} · ${fmtEnergy(e.kwh)}</span></div>`).join("")}</div>`
-      : `<p class="note">No spikes stand out yet.</p>`}
-    <div class="section-title"><span>Devices</span></div>
+      : `<p class="note">No spikes stand out yet.</p>`}</div></details>
+    ${en.leviton ? `<details class="ev"><summary>Lights and switches (Leviton)</summary><div class="ev-body">${levitonInsight(en.leviton)}</div></details>` : ""}
+    <details class="ev"><summary>Devices</summary><div class="ev-body">
     ${en.devices.length ? `<div class="table-wrap"><table class="viz-table"><thead><tr><th>Device</th><th>Time on</th><th>Power</th><th>Energy</th><th></th></tr></thead>
       <tbody>${en.devices.map((d) => `<tr><td>${esc(d.name)}</td><td>${fmtDuration(d.hours * 60)}</td><td>${
         d.status === "entered" ? `${fmtPower(d.kw * 1000)} <span class="muted">entered</span>`
@@ -453,7 +507,25 @@ async function renderEnergy(fetch = true) {
         : d.status === "small" ? `<span class="muted">too small to measure</span>` : `<span class="muted">learning</span>`}</td><td>${fmtEnergy(d.kwh)}</td>
         <td><button class="pill small" data-watts="${esc(d.id)}" data-watts-name="${esc(d.name)}" data-watts-now="${d.watts ?? ""}">${d.watts ? "Edit W" : "Set W"}</button></td></tr>`).join("")}</tbody></table></div>
       <p class="note">Power is worked out by matching when each device ran against the meter's 15-minute readings. The hub records device activity from now on; electricity arrives a day late from Smart Meter Texas.</p>`
-      : `<p class="note">No device activity recorded yet. The hub notes every 2 minutes which devices are running (washer, dryer, pool pump, AC, plugs, TV) from now on.</p>`}`);
+      : `<p class="note">No device activity recorded yet. The hub notes every 2 minutes which devices are running (washer, dryer, pool pump, AC, plugs, TV) from now on.</p>`}</div></details>`);
+}
+
+function energyBrief(en) {
+  const s = en.summary, n = en.series.length, recs = en.recommendations || [];
+  const acts = sortActions(recs.filter((r) => r.do));
+  const always = en.baseline ? en.baseline.watts : en.standby_w;
+  const hvacPct = s.hvac_kwh != null && s.total_kwh ? Math.round((s.hvac_kwh / s.total_kwh) * 100) : null;
+  const lev = en.leviton?.total;
+  const sub = [hvacPct != null ? `Heating and cooling about ${hvacPct}%` : null, always ? `${fmtPower(always)} always on` : null,
+    lev?.month_kwh ? `Lights and switches ${fmtNum(lev.month_kwh, 0)} kWh in 30 days` : null].filter(Boolean).join(" · ");
+  return briefHtml({
+    level: worstLevel(acts.map((a) => a.level)),
+    headline: `${compact(s.total_kwh)} kWh in ${n} day${n === 1 ? "" : "s"}, about ${fmtNum(s.total_kwh / Math.max(n, 1), 0)} a day`,
+    sub,
+    numbers: [["Per day", `${fmtNum(s.total_kwh / Math.max(n, 1), 0)} kWh`], ["Heating and cooling", hvacPct == null ? "–" : `${hvacPct}%`, s.hvac_kwh == null ? "estimating" : "estimated"],
+      ["Always on", always ? fmtPower(always) : "–"], ["Peak 15 min", s.peak_kw == null ? "–" : fmtPower(s.peak_kw * 1000)]],
+    actions: acts,
+  }) + evidenceHtml(recs.filter((r) => !r.do), []);
 }
 
 // Always-on appliances (fridges, freezers, coolers): yearly kWh from the label or a typical figure.
@@ -470,7 +542,7 @@ document.addEventListener("click", async (e) => {
       await api("DELETE", `/api/energy/appliances/${del.dataset.fixedDel}`);
     } else {
       const f = state.energy.fixed_loads.find((x) => String(x.id) === edit.dataset.fixedEdit);
-      const kwh = prompt(`kWh per year for ${f.name} (from its yellow EnergyGuide label; empty for the typical figure)`, f.kwh_year ?? "");
+      const kwh = await askText(`kWh per year for ${f.name} (from its yellow EnergyGuide label; empty for the typical figure)`, f.kwh_year ?? "");
       if (kwh === null) return;
       await api("PUT", `/api/energy/appliances/${f.id}`, { name: f.name, type: f.type, kwh_year: kwh.trim() ? Number(kwh) : null });
     }
@@ -480,7 +552,7 @@ document.addEventListener("click", async (e) => {
 
 // Power when on, entered by the owner (e.g. an incandescent chandelier): counted exactly instead of guessed.
 async function editWatts(id, name, now) {
-  const answer = prompt(`Power used by ${name} when on, in watts (empty to clear).\nExample: 2 chandeliers with 8 × 60 W bulbs = 960`, now || "");
+  const answer = await askText(`Power used by ${name} when on, in watts (empty to clear).\nExample: 2 chandeliers with 8 × 60 W bulbs = 960`, now || "");
   if (answer === null) return false;
   const watts = answer.trim() ? Number(answer.trim()) : null;
   if (watts !== null && !(watts >= 1 && watts <= 20000)) { toast("Enter a number of watts between 1 and 20000"); return false; }
@@ -500,33 +572,163 @@ document.addEventListener("click", async (e) => {
 // ---------- Gas (Atmos Energy, daily): always-on use, heating, and the furnace ----------
 let gasData = null;
 async function renderGas(fetch = true) {
-  if (fetch || !gasData) gasData = await api("GET", `/api/gas?days=${insightDays}`);
+  if (fetch || !gasData) gasData = await api("GET", `/api/gas?${rangeQuery(insightRange)}`);
   if (state.tab !== "insights" || insightView !== "gas") return;
   const g = gasData, s = g.summary || {};
   const css = getComputedStyle(document.documentElement);
   const C = { base: css.getPropertyValue("--viz-1").trim(), heat: css.getPropertyValue("--viz-2").trim(), exp: css.getPropertyValue("--viz-4").trim() };
   view.innerHTML = `${insightControls()}
     ${!g.has_gas ? `<p class="empty">${g.connected ? "Fetching gas history from Atmos Energy… check back in a minute." : "Connect Atmos Energy in Settings to see your gas use."}${g.error ? ` ${esc(g.error)}` : ""}</p>` : `
-    <div class="tiles">
-      <div class="tile"><span class="tile-label">Gas used</span><span class="tile-value">${fmtNum(s.total_ccf)}</span><span class="tile-sub">CCF, ${g.series.length} days</span></div>
-      <div class="tile"><span class="tile-label">Per day</span><span class="tile-value">${fmtNum(s.per_day, 1)}</span><span class="tile-sub">CCF</span></div>
-      <div class="tile"><span class="tile-label">Always on</span><span class="tile-value">${s.always_on_share == null ? "–" : `${Math.round(s.always_on_share * 100)}%`}</span><span class="tile-sub">${g.model ? `${fmtNum(g.model.base, 1)} CCF a day` : "needs warmer days"}</span></div>
-      <div class="tile"><span class="tile-label">Furnace</span><span class="tile-value">${s.ccf_per_heat_hour == null ? "–" : fmtNum(s.ccf_per_heat_hour, 2)}</span><span class="tile-sub">CCF per hour of heating</span></div>
-    </div>
-    ${g.recommendations.length ? `<div class="section-title"><span>What the gas says</span></div>
-    <div class="card">${g.recommendations.map((r) => `
-      <div class="row rec"><span class="status status-${r.level}" aria-hidden="true">${STATUS_ICON[r.level]}</span>
-        <div class="main"><span class="name">${esc(r.title)}</span><span class="sub wrap">${esc(r.text)}</span></div></div>`).join("")}</div>` : ""}
-    ${insightTable ? `<div class="table-wrap"><table class="viz-table"><thead><tr><th>Day</th><th>Gas (CCF)</th><th>Always on</th><th>Heating</th><th>Expected</th><th>Avg temp (°F)</th><th>Heating time</th></tr></thead>
-      <tbody>${g.series.map((r) => `<tr><td>${esc(shortDay(r.day))}</td><td>${fmtNum(r.ccf, 1)}</td><td>${fmtNum(r.always_on, 1)}</td><td>${fmtNum(r.heating, 1)}</td><td>${fmtNum(r.expected, 1)}</td><td>${fmtNum(r.temp_f)}</td><td>${r.heat_min ? fmtDuration(r.heat_min) : "–"}</td></tr>`).join("")}</tbody></table></div>`
-    : `<div class="section-title"><span>Daily gas</span></div>
-      <div class="card pad chart" id="chart-gas">${legend([["Always on", C.base], ["Heating", C.heat], ["Expected for the weather", C.exp, "line"]])}</div>
-      <p class="note">Daily readings from Atmos Energy, usually a day or two behind. Since ${esc(g.first_day)}: ${g.stored_days} days stored.</p>`}`}`;
+    ${gasBrief(g)}
+    ${vizSection("gas", "Daily gas", {
+      chart: `<div class="card pad chart" data-c="gas">${legend([["Always on", C.base], ["Heating", C.heat], ["Expected for the weather", C.exp, "line"]])}</div>`,
+      table: `<div class="table-wrap"><table class="viz-table"><thead><tr><th>Day</th><th>Gas (CCF)</th><th>Always on</th><th>Heating</th><th>Expected</th><th>Avg temp (°F)</th><th>Heating time</th></tr></thead>
+        <tbody>${g.series.map((r) => `<tr><td>${esc(shortDay(r.day))}</td><td>${fmtNum(r.ccf, 1)}</td><td>${fmtNum(r.always_on, 1)}</td><td>${fmtNum(r.heating, 1)}</td><td>${fmtNum(r.expected, 1)}</td><td>${fmtNum(r.temp_f)}</td><td>${r.heat_min ? fmtDuration(r.heat_min) : "–"}</td></tr>`).join("")}</tbody></table></div>`,
+      note: `<p class="note">Daily readings from Atmos Energy, usually a day or two behind. Since ${esc(g.first_day)}: ${g.stored_days} days stored.</p>`,
+      draw: (sec) => columnChart(sec.querySelector('[data-c="gas"]'), { days: g.series.map((r) => r.day), unit: "CCF", digits: 1, label: "Daily gas in CCF",
+        stacks: [{ name: "Always on", color: C.base, values: g.series.map((r) => r.always_on ?? r.ccf) },
+                 { name: "Heating", color: C.heat, values: g.series.map((r) => r.heating) }],
+        line: { name: "Expected for the weather", color: C.exp, values: g.series.map((r) => r.expected) } }),
+    })}`}`;
+
   bindInsightControls();
-  if (g.has_gas && !insightTable) {
-    columnChart($("#chart-gas"), { days: g.series.map((r) => r.day), unit: "CCF", digits: 1, label: "Daily gas in CCF",
-      stacks: [{ name: "Always on", color: C.base, values: g.series.map((r) => r.always_on ?? r.ccf) },
-               { name: "Heating", color: C.heat, values: g.series.map((r) => r.heating) }],
-      line: { name: "Expected for the weather", color: C.exp, values: g.series.map((r) => r.expected) } });
-  }
+  mountViz();
 }
+
+function gasBrief(g) {
+  const s = g.summary || {}, recs = g.recommendations || [];
+  const acts = sortActions(recs.filter((r) => r.do));
+  const n = g.series.length;
+  return briefHtml({
+    level: worstLevel(acts.map((a) => a.level)),
+    headline: `${fmtNum(s.total_ccf)} CCF of gas in ${n} days, ${fmtNum(s.per_day, 1)} a day`,
+    sub: [s.always_on_share != null ? `${Math.round(s.always_on_share * 100)}% always on (water heater, stove)` : null,
+      s.ccf_per_heat_hour != null ? `the furnace burns ${fmtNum(s.ccf_per_heat_hour, 2)} CCF an hour` : null].filter(Boolean).join(", ").replace(/^./, (c) => c.toUpperCase()),
+    numbers: [["Per day", `${fmtNum(s.per_day, 1)} CCF`], ["Always on", s.always_on_share == null ? "–" : `${Math.round(s.always_on_share * 100)}%`, g.model ? `${fmtNum(g.model.base, 1)} CCF a day` : "needs warmer days"],
+      ["Furnace", s.ccf_per_heat_hour == null ? "–" : `${fmtNum(s.ccf_per_heat_hour, 2)}`, "CCF per hour of heating"], ["Days stored", String(g.stored_days ?? n), g.first_day ? `since ${esc(g.first_day)}` : ""]],
+    actions: acts,
+  }) + evidenceHtml(recs.filter((r) => !r.do), []);
+}
+
+// Lights and switches measured by Leviton: last 30 days per switch, and the daily total.
+function levitonInsight(lv) {
+  if (!lv) return "";
+  const t = lv.total || {}, sw = (lv.switches || []).filter((s) => s.month_kwh > 0);
+  const top = sw.length ? sw[0].month_kwh : 1;
+  const series = (t.series || []).slice(-30), max = Math.max(...series.map((d) => d.kwh), 0.01);
+  return `<div class="section-title"><span>Lights and switches (Leviton)</span><span class="small">${(t.month_kwh ?? 0).toFixed(1)} kWh in 30 days${t.month_cost != null ? ` · about $${t.month_cost.toFixed(2)}` : ""}</span></div>
+    <div class="card pad">
+      ${series.length ? `<svg class="viz" viewBox="0 0 300 62" preserveAspectRatio="none" style="width:100%;height:80px;display:block" role="img" aria-label="Leviton switches by day">${series.map((d, i) => {
+        const w = 300 / series.length, h = Math.max((d.kwh / max) * 60, d.kwh > 0 ? 2 : 0);
+        return `<rect x="${(i * w + 1).toFixed(1)}" y="${(60 - h).toFixed(1)}" width="${Math.max(w - 2, 1).toFixed(1)}" height="${h.toFixed(1)}" rx="2" fill="var(--viz-4)"><title>${esc(d.day)}: ${d.kwh.toFixed(2)} kWh</title></rect>`;
+      }).join("")}</svg>` : ""}
+      <p class="note">Each switch and dimmer's own kWh from My Leviton${lv.error ? ` · ${esc(lv.error)}` : ""}. Today so far ${(t.today_kwh ?? 0).toFixed(2)} kWh, this week ${(t.week_kwh ?? 0).toFixed(1)} kWh.</p>
+    </div>
+    ${sw.length ? `<div class="card">${sw.map((s) => `<div class="row power-row" style="--share:${Math.max(2, (s.month_kwh / top) * 100).toFixed(1)}%">
+      <span class="main"><span class="name">${esc(s.name)}</span><span class="power-bar" aria-hidden="true"></span></span>
+      <span class="sub-value">${s.month_kwh.toFixed(1)} kWh<br><span class="muted small">${s.week_kwh.toFixed(1)} this week</span></span></div>`).join("")}</div>` : ""}`;
+}
+
+// Every Insights view reads the same way: the executive summary, then what to do (only what the data points to),
+// then the evidence, folded.
+const LEVEL_RANK = { serious: 3, warning: 2, neutral: 1, good: 0 };
+function worstLevel(levels) { return levels.reduce((a, l) => (LEVEL_RANK[l] ?? 0) > (LEVEL_RANK[a] ?? 0) ? l : a, "good"); }
+function sortActions(acts) { return acts.slice().sort((a, b) => (LEVEL_RANK[b.level] ?? 0) - (LEVEL_RANK[a.level] ?? 0) || (b.usd || 0) - (a.usd || 0)); }
+
+function briefHtml({ level = "good", headline, sub, numbers = [], actions = [] }) {
+  return `<div class="brief-wrap"><div class="brief brief-${level}">
+      <div class="brief-head"><span class="status status-${level}" aria-hidden="true">${STATUS_ICON[level] || "i"}</span>
+        <div class="main"><div class="brief-title">${esc(headline)}</div>${sub ? `<div class="sub wrap">${esc(sub)}</div>` : ""}</div></div>
+      ${numbers.length ? `<div class="brief-nums">${numbers.map(([l, v, s]) => `<div><span class="tile-label">${esc(l)}</span><b>${v}</b>${s ? `<span class="tile-sub">${s}</span>` : ""}</div>`).join("")}</div>` : ""}
+    </div>
+    ${insightRange.end ? `<div class="section-title"><span>What to do</span></div>
+    <div class="card"><div class="row"><span class="sub wrap">These are past dates. Suggestions come from the latest readings.</span></div></div></div>` : `<div class="section-title"><span>What to do</span>${actions.length ? `<span class="small">${actions.length}</span>` : ""}</div>
+    ${actions.length ? `<div class="card">${actions.map((a, i) => `<div class="row act">
+        <span class="act-n">${i + 1}</span>
+        <div class="main"><span class="name">${esc(a.do)}</span>${a.title ? `<span class="sub wrap">${esc(a.title)}</span>` : ""}
+          ${a.text || a.why_html ? `<details class="why"><summary>Why</summary>${a.why_html || `<p class="note">${esc(a.text)}</p>`}</details>` : ""}
+          ${a.button ? `<div class="act-btns">${a.button}</div>` : ""}</div>
+        ${a.usd ? `<span class="act-usd">saves ~$${Math.round(a.usd)}/mo</span>` : ""}</div>`).join("")}</div>`
+      : `<div class="card"><div class="row"><span class="sub">Nothing to do. The readings don't point to any change.</span></div></div>`}</div>`}`;
+}
+
+function evidenceHtml(findings, parts) {
+  return `<div class="section-title"><span>Evidence</span></div>
+    ${findings.length ? `<div class="card">${findings.map((r) => `<details class="row ev-row"><summary><span class="status status-${r.level === "good" ? "neutral" : r.level}" aria-hidden="true">${STATUS_ICON[r.level === "good" ? "neutral" : r.level] || "i"}</span>
+      <span class="name">${esc(r.title)}</span></summary><p class="note">${esc(r.text)}</p></details>`).join("")}</div>` : ""}
+    ${parts.filter(Boolean).map(([title, html, open]) => html ? `<details class="ev" ${open ? "open" : ""}><summary>${esc(title)}</summary><div class="ev-body">${html}</div></details>` : "").join("")}`;
+}
+
+// ---------- try a schedule: what is being tried, its numbers before and after, Keep and Undo (hub/trials.py) ----------
+let trialList = [];
+async function loadTrials() { try { trialList = (await api("GET", "/api/trials")).trials; } catch { trialList = []; } }
+const trialOpen = (kind) => trialList.filter((t) => t.kind === kind && (t.status === "running" || t.status === "kept"));
+const TRIAL_STATUS = { running: "Trying", kept: "Kept", done: "Done", undone: "Undone", replaced: "Replaced" };
+
+function trialNumbers(t) {
+  const r = t.report || {};
+  if (t.kind === "sprinkler") return `<div class="table-wrap"><table class="viz-table"><thead><tr><th>Zone</th><th>Ran</th><th>Gal/min</th><th>A week</th><th>Share</th></tr></thead><tbody>
+    ${r.rows.map((z) => `<tr${z.zone === r.culprit ? ' class="hot"' : ""}><td>${esc(z.label)}</td><td>${esc(new Date(z.start).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" }))}</td>
+      <td>${z.gpm != null ? fmtNum(z.gpm, 1) : z.status === "failed" ? `<span title="${esc(z.note || "")}">no reading</span>` : z.status === "ran" ? "waiting for the meter" : "planned"}</td>
+      <td>${z.week_gal != null ? `${compact(z.week_gal)} gal` : "–"}</td><td>${z.share != null ? `${Math.round(z.share * 100)}%` : "–"}</td></tr>`).join("")}</tbody></table></div>`;
+  const cell = (l, b, a) => `<tr><td>${l}</td><td>${b ?? "–"}</td><td>${a ?? "–"}</td></tr>`;
+  const b = r.before, a = r.after;
+  const rows = t.kind === "pool" ? [["A month", (x) => (x?.month != null ? money(x.month) : null)], ["A day", (x) => (x ? `${fmtNum(x.kwh, 1)} kWh` : null)],
+      ["In paid hours", (x) => (x ? `${fmtNum(x.paid_kwh, 1)} kWh` : null)], ["Water moved a day", (x) => (x ? `${compact(x.gallons)} gal` : null)], ["Days counted", (x) => x?.days]]
+    : [["Paid minutes per degree-day", (x) => (x ? fmtNum(x.min_per_dd, 1) : null)], ["Days counted", (x) => x?.days]];
+  return `<div class="table-wrap"><table class="viz-table"><thead><tr><th></th><th>Before</th><th>Now</th></tr></thead><tbody>${rows.map(([l, f]) => cell(l, f(b), f(a))).join("")}
+    ${r.skim_reached != null ? cell("Flow while skimming", null, `${r.skim_reached} of ${r.skim_gpm} GPM`) : ""}</tbody></table></div>`;
+}
+
+function trialTitle(t) {
+  if (t.kind === "sprinkler") return `Testing each zone alone, ${t.minutes} minutes each`;
+  if (t.kind === "pool") return (t.runs || []).map((x) => `${x.what === "skim" ? "Skim" : "Filter"} ${fmtNum(x.gpm)} GPM ${clock(x.start_min)}–${clock(x.end_min)}`).join(", ");
+  return `${t.name}: ${t.side === "heat" ? "heat" : "cooling"} ${fmtNum(t.offset)} °F ${t.side === "heat" ? "lower" : "higher"}, ${clock(t.start_h * 60)}–${clock(t.end_h * 60)}`;
+}
+
+function trialNote(t) {
+  const r = t.report || {};
+  if (r.verdict) return r.verdict;
+  if (t.kind === "sprinkler") return t.status === "running" && new Date(t.ends) > new Date()
+    ? `One zone every 2 hours after midnight, over ${t.nights} night${t.nights > 1 ? "s" : ""}. A rain delay holds your programs until it ends; they aren't changed.`
+    : r.waiting ? "Your programs are back on. Waiting for My Water Advisor to post the hours." : "The meter showed nothing extra in those hours. Check the Data check below.";
+  return t.kind === "pool" ? "The comparison starts after two full days." : `${t.held ? "Active now. " : ""}The comparison starts after three days with ${t.side === "heat" ? "heating" : "cooling"} weather.`;
+}
+
+function trialsHtml(kind) {
+  const open = trialOpen(kind), last = trialList.find((t) => t.kind === kind && t.status === "done");
+  const show = open.length ? open : last ? [last] : [];
+  if (!show.length) return "";
+  return `<div class="section-title"><span>${open.length ? "Schedule being tried" : "Last zone test"}</span></div>
+    ${show.map((t) => `<div class="card pad trial"><div class="trial-head"><b>${esc(trialTitle(t))}</b><span class="st-badge ok">${TRIAL_STATUS[t.status]}</span></div>
+      <p class="note">Since ${esc(new Date(t.started).toLocaleDateString([], { month: "short", day: "numeric" }))}. ${esc(trialNote(t))}</p>
+      ${trialNumbers(t)}
+      ${t.status === "running" || t.status === "kept" ? `<div class="row-btns">${t.kind === "sprinkler" ? `<button class="pill" data-trial-undo="${t.id}" data-kind="${kind}">Stop the test</button>`
+        : `${t.status === "running" ? `<button class="pill primary" data-trial-keep="${t.id}">Keep it</button>` : ""}<button class="pill" data-trial-undo="${t.id}" data-kind="${kind}">Undo</button>`}</div>` : ""}</div>`).join("")}`;
+}
+
+async function startTrial(btn, body, question, ok, done) {
+  if (!await ask(question, { ok })) return;
+  btn.disabled = true;
+  try { const r = await api("POST", "/api/trials", body); toast(done(r)); await renderInsights(true); }
+  catch (err) { toast(err.message); btn.disabled = false; }
+}
+
+document.addEventListener("click", async (e) => {
+  const z = e.target.closest("[data-zone-test]");
+  if (z) return startTrial(z, { kind: "sprinkler" }, "Run each zone alone for 10 minutes, one every 2 hours after midnight? A rain delay holds your own programs until the test ends, so the lawn only gets the test water.",
+    "Start tonight", (r) => `Starts after midnight, over ${r.nights} night${r.nights > 1 ? "s" : ""}`);
+  const h = e.target.closest("[data-hvac-try]");
+  if (h) return startTrial(h, { kind: "hvac", device_id: h.dataset.hvacTry, side: h.dataset.side, offset: 2 }, `${h.dataset.do}, every day? The hub puts the previous setting back at the end of those hours.`, "Try it", () => "Set. It starts the next time those hours come round");
+  const k = e.target.closest("[data-trial-keep]"), u = e.target.closest("[data-trial-undo]");
+  const b = k || u;
+  if (!b) return;
+  b.disabled = true;
+  try {
+    if (k) await api("POST", `/api/trials/${k.dataset.trialKeep}/keep`);
+    else if (u.dataset.kind === "pool") await api("POST", "/api/pool/plan/undo");
+    else await api("POST", `/api/trials/${u.dataset.trialUndo}/undo`);
+    toast(k ? "Kept. Undo stays available here" : "The previous schedule is back");
+    await renderInsights(true);
+  } catch (err) { toast(err.message); b.disabled = false; }
+});

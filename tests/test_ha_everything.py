@@ -103,3 +103,19 @@ def test_controls_and_inputs(ha):
 def test_readings_read_like_people_write_them():
     assert tidy("3431611043", "B") == ("3.43", "GB")
     assert tidy("21.456", "°F") == ("21.5", "°F") and tidy("idle", "") == ("idle", "")
+
+
+def test_speaker_groups_show_but_other_groups_do_not(ha):
+    def put(eid, state, **a):
+        ha.states[eid] = {"entity_id": eid, "state": state, "attributes": {"friendly_name": eid, **a}}
+    put("media_player.a", "playing")
+    put("media_player.b", "idle")
+    put("media_player.all_speakers", "on", entity_id=["media_player.a", "media_player.b"], volume_level=0.3)
+    put("light.all_lights", "on", entity_id=["light.desk"])
+    ha.entities["media_player.all_speakers"] = {"platform": "group"}
+    devs = {d.id: d for d in asyncio.run(ha.devices())}
+    g = devs["ha:media_player.all_speakers"]
+    assert g.members == ["ha:media_player.a", "ha:media_player.b"] and g.kind == "speaker" and g.playing and g.media == "1 of 2 speakers"
+    assert {"ha:media_player.a", "ha:media_player.b", "ha:light.desk"} <= set(devs) and "ha:light.all_lights" not in devs
+    asyncio.run(ha.set_state(g.id, StateIn(volume=20)))
+    assert ha.calls == [("media_player", "volume_set", "media_player.all_speakers", {"volume_level": 0.2})]

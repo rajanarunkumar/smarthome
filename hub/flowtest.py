@@ -25,12 +25,13 @@ ZONES_PER_NIGHT = 6
 GIVE_UP_AFTER = timedelta(days=3)
 
 
-def plan(zones: list[int], minutes: int, first_night: date) -> list[dict]:
-    """[{zone, start}] one zone per hour from 00:05, six per night."""
+def plan(zones: list[int], minutes: int, first_night: date, gap_hours: int = 1) -> list[dict]:
+    """[{zone, start}] one zone every gap_hours from 00:05, all starting before 6 AM."""
     out = []
+    per_night = ZONES_PER_NIGHT // gap_hours
     for i, zone in enumerate(zones):
-        night = first_night + timedelta(days=i // ZONES_PER_NIGHT)
-        start = datetime.combine(night, datetime.min.time()) + timedelta(hours=i % ZONES_PER_NIGHT, minutes=5)
+        night = first_night + timedelta(days=i // per_night)
+        start = datetime.combine(night, datetime.min.time()) + timedelta(hours=i % per_night * gap_hours, minutes=5)
         out.append({"zone": zone, "start": start.isoformat(timespec="minutes"), "minutes": minutes})
     return out
 
@@ -42,9 +43,17 @@ def overnight_baseline(hourly: dict[str, float], hour: int, busy: set[str], befo
     return statistics.median(values) if len(values) >= 3 else None
 
 
-def measure(test: dict, hourly: dict[str, float], busy: set[str]) -> dict | None:
-    """{"gallons", "gpm", "baseline"} once the hour is posted; None while waiting."""
-    hour_key = test["start"][:13]
+def measure(test: dict, hourly: dict[str, float], busy: set[str], others: set[str] | None = None) -> dict | None:
+    """{"gallons", "gpm", "baseline"} once the hour is posted; None while waiting. `others` are the hours the other
+    tests ran: when the next hour isn't one of them, water posted there counts too (a meter clock an hour behind)."""
+    first = _measure_hour(test, hourly, busy, test["start"][:13])
+    if first or others is None:
+        return first
+    late = (datetime.fromisoformat(test["start"]) + timedelta(hours=1)).strftime("%Y-%m-%dT%H")
+    return _measure_hour(test, hourly, busy, late) if late not in others and test["start"][:13] in hourly else None
+
+
+def _measure_hour(test: dict, hourly: dict[str, float], busy: set[str], hour_key: str) -> dict | None:
     if hour_key not in hourly:
         return None
     baseline = overnight_baseline(hourly, int(hour_key[11:13]), busy, hour_key) or 0.0
@@ -78,13 +87,13 @@ class FlowTests:
     def tests(self) -> list[dict]:
         return [dict(r) for r in self.db.execute("SELECT * FROM flow_tests ORDER BY start DESC LIMIT 60")]
 
-    def schedule(self, zones: list[int], minutes: int, now: datetime) -> list[dict]:
+    def schedule(self, zones: list[int], minutes: int, now: datetime, gap_hours: int = 1) -> list[dict]:
         if not zones:
             raise HubError(400, "Pick at least one zone.")
         if any(t["status"] == "planned" for t in self.tests()):
             raise HubError(409, "A flow test is already planned. Cancel it first.")
         first_night = now.date() + timedelta(days=1)  # tonight after midnight
-        rows = plan(zones, minutes, first_night)
+        rows = plan(zones, minutes, first_night, gap_hours)
         self.db.executemany("INSERT INTO flow_tests (id, zone, start, minutes) VALUES (:id, :zone, :start, :minutes)",
                             [{**r, "id": new_id()} for r in rows])
         self.db.commit()
@@ -119,8 +128,9 @@ class FlowTests:
 
     def update_measurements(self, hourly: dict[str, float], busy: set[str], now: datetime) -> int:
         done = 0
+        ran = {x["start"][:13] for x in self.tests()}
         for t in [x for x in self.tests() if x["status"] == "ran"]:
-            result = measure(t, hourly, busy - {t["start"][:13]})
+            result = measure(t, hourly, busy - {t["start"][:13]}, ran - {t["start"][:13]})
             if result:
                 self.db.execute("UPDATE flow_tests SET status = 'measured', gallons = ?, gpm = ?, note = ? WHERE id = ?",
                                 (result["gallons"], result["gpm"], f"Overnight use that hour is usually {result['baseline']} gal", t["id"]))

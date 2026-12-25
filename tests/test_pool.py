@@ -140,3 +140,46 @@ def test_stale_reading_is_not_live_and_repeat_is_skipped():
     assert store.record(live, START + timedelta(minutes=2)) is True
     store._last_device_time = None                       # as after a restart
     assert store.record(live, START + timedelta(minutes=4)) is False
+
+
+def test_hourly_readings_count_the_whole_hour_and_priming_only_briefly():
+    from datetime import datetime, timedelta
+    from hub.pool import energy_by_day
+    samples = []
+    start = datetime(2026, 12, 21, 0, 7)
+    for i in range(24 * 4):          # 4 days of hourly readings, running all day; it reports while priming at 12, 13 and 19
+        t = start + timedelta(hours=i)
+        prime = t.hour in (12, 13, 19)
+        samples.append({"t": t.isoformat(timespec="seconds"), "running": 1, "gpm": 0.0 if prime else 30.0,
+                        "watts": 1900.0 if prime else 700.0, "speed_pct": 100.0 if prime else 65.0})
+    full = {d["day"]: d for d in energy_by_day(samples, (20, 4))}["2026-12-22"]
+    assert abs(full["free_h"] + full["paid_h"] - 24) < 0.01
+    assert abs(full["gallons"] - (21 * 60 + 3 * 55) * 30) < 1     # each priming reading: 5 min with no flow, then 30 GPM
+    assert full["primes"] == 3 and abs(full["prime_kwh"] - 3 * 1.9 * 5 / 60) < 0.01
+    assert abs(full["free_kwh"] + full["paid_kwh"] - (3 * 1.9 * 5 / 60 + (24 - 0.25) * 0.7)) < 0.01
+
+
+def test_the_schedule_skims_then_filters_inside_the_free_hours():
+    from hub.pool import program_fields, suggest_plan, undo_fields
+    prog = lambda n, t, a, b, **k: {"number": n, "name": f"P{n}", "type": "schedule", "enabled": True, "target": t, "target_kind": "gpm", "start_min": a, "end_min": b, **k}
+    progs = [prog(13, 31, 240, 720), prog(7, 30, 720, 1200), prog(4, 60, 1200, 60)]
+    eff = [{"gpm": 30, "watts": 870}, {"gpm": 45, "watts": 1100}, {"gpm": 55, "watts": 1370}]
+    plan = suggest_plan(progs, eff, (20, 4), 20000, (7.4, 31.1), 105.0, [{"gallons": 30000}] * 7)
+    skim, slow = plan["runs"]
+    assert (skim["gpm"], skim["start_min"], skim["end_min"]) == (55, 1200, 1380)         # 8-11 PM, for the leaves
+    assert (slow["gpm"], slow["start_min"], slow["end_min"]) == (35, 1380, 240)          # then the rest of one turnover
+    assert plan["gallons_day"] >= 20000 and plan["measured"] and plan["saves"] > 70 and not plan["no_skim"]
+    first, second, off = plan["changes"]
+    assert first["number"] == 4 and first["enabled"] and second["enabled"] and not off["enabled"]
+    assert program_fields(first) == {"zp4e10": "1", "zp4e4": "550", "zp4e6": "1200", "zp4e7": "1380"}
+    assert undo_fields(first) == {"zp4e10": "1", "zp4e4": "600", "zp4e6": "1200", "zp4e7": "60"}
+    assert suggest_plan(progs, eff, (20, 4), None, None, None, []) is None               # no volume: no guess
+    # already set: nothing to suggest, even while older readings still show more water moved
+    done = [prog(4, 55, 1200, 1380), prog(7, 35, 1380, 240), prog(13, 31, 240, 720, enabled=False)]
+    assert suggest_plan(done, eff, (20, 4), 20000, (7.4, 31.1), 105.0, [{"gallons": 40000}]) is None
+    # one gentle night program never skims, and it's the only one there is
+    lone = suggest_plan([prog(4, 42, 1200, 240)], eff, (20, 4), 20000, (7.4, 31.1), 20.0, [{"gallons": 20000}])
+    assert lone["no_skim"] and [(r["gpm"], r["minutes"]) for r in lone["runs"]] == [(55, 375)]
+    # a speed (%) program is never given a flow target
+    pct = dict(prog(5, 70, 1200, 240), target_kind="speed")
+    assert suggest_plan([pct], eff, (20, 4), 20000, None, None, []) is None
