@@ -151,7 +151,7 @@ class Updater:
         for r in releases:
             r["running"] = r["tag"] == running_release
             r["newer"] = current_key is None or version_key(r["tag"]) > current_key
-        return {"release": running_release, "releases": releases, "detached": branch == "HEAD",
+        return {"name": await asyncio.to_thread(deploy.name_of, "HEAD", self.repo), "release": running_release, "releases": releases, "detached": branch == "HEAD",
                 "branch": branch, "commit": short, "subject": subject, "when": when, "dirty": dirty,
                 "ahead": ahead, "behind": behind, "incoming": incoming, "branches": branches[:40],
                 "fetch_error": fetch_error, "service": self.under_launchd(), "job": self.job, "last": deploy.last_result()}

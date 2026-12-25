@@ -492,7 +492,7 @@ class Chat:
         if plan["applied"]:
             raise HubError(409, "That plan was already applied.")
         plan["applied"] = True
-        results = []
+        results, moved = [], []
         for i, c in enumerate(plan["changes"]):
             if only is not None and i not in only:
                 continue
@@ -503,6 +503,7 @@ class Chat:
                     name = ((rooms or {}).get(i) or c["room"]).strip()[:40]
                     room = self.hub.store.room_by_name(name) or self.hub.store.add_room(name)
                     self.hub.store.set_device_room(c["device_id"], room["id"])
+                    moved.append(c["device_id"])
                 elif c["type"] == "create_schedule":
                     await self.hub.create_schedules(ScheduleIn(**c["spec"]))
                 elif c["type"] == "delete_schedule":
@@ -517,7 +518,7 @@ class Chat:
             if conv.get("plan_ids") and plan_id in conv["plan_ids"]:
                 conv.setdefault("notes", []).append(
                     f"The person applied plan {plan_id}: " + "; ".join(f"{r['label']} ({'done' if r['ok'] else 'failed: ' + r.get('error', '')})" for r in results))
-        return {"results": results}
+        return {"results": results, "sent": await self.hub.rooms_out.send(moved) if moved else None}
 
     # ---- conversation ----
     async def send(self, text: str, conversation_id: str | None = None, mode: str = "auto",

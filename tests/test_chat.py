@@ -20,6 +20,12 @@ class FakeHub:
                      dev("schlage:3", "Front door", "lock", room_id=None, on=True, capabilities=["lock"])]
         self.last_devices = {d.id: d for d in self.devs}
         self.calls = []
+        self.rooms_sent = []
+
+        async def send(ids):
+            self.rooms_sent.append(ids)
+            return {"sent": {}, "failed": [], "undo": None}
+        self.rooms_out = SimpleNamespace(send=send)
         self.rooms = [{"id": 1, "name": "Living Room"}]
         hub = self
 
