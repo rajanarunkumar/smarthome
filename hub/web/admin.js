@@ -343,7 +343,7 @@ function releasesCard(st, running) {
   return `
     <div class="section-title"><span>Releases</span></div>
     <div class="card">
-      <div class="row"><span class="sub wrap">${st.release ? `Running release <b>${esc(st.release)}</b>.` : `Running ${esc(st.branch)} at ${esc(st.commit)}${newer.length < rels.length ? ` (includes ${esc(rels.find((r) => !r.newer)?.tag || "")})` : ""}.`}
+      <div class="row"><span class="sub wrap">${st.release ? `Running release <b>${esc(st.release)}</b>.` : `Running ${esc(versionFull(st))} from ${esc(st.branch)}${newer.length < rels.length ? ` (includes ${esc(rels.find((r) => !r.newer)?.tag || "")})` : ""}.`}
         ${newer.length ? `${newer.length} newer release${newer.length === 1 ? "" : "s"}. Tap one to read its notes.` : "Nothing newer."}</span></div>
       ${rels.map((r) => `
         <details class="release" ${r === newer[newer.length - 1] || (r.running && !newer.length) ? "open" : ""}>
@@ -394,13 +394,13 @@ function liveCard(st) {
   const v = st.live, waiting = v.commit && st.commit !== v.commit;
   const [level, mark, text] = v.state === "trying" ? ["warning", "…", "An update is being tried in a separate copy. You stay on this version until it passes."]
     : v.state === "switching" ? ["warning", "…", "Switching to the new version now. This page reloads when it's live."]
-    : waiting ? ["warning", "!", `${st.commit} is downloaded but not running yet. Restart to use it.`]
+    : waiting ? ["warning", "!", `${versionFull(st)} is downloaded but not running yet. Restart to use it.`]
     : v.state === "checking" ? ["good", "✓", "You're on the new version. For its first 20 seconds the hub goes back by itself if it stops."]
     : ["good", "✓", "You're on this one. No other copy is running."];
   return `<div class="card"><div class="row rec"><span class="status status-${level}" aria-hidden="true">${mark}</span>
-    <div class="main"><span class="name">Live now: ${esc(v.commit || "unknown version")}</span>
+    <div class="main"><span class="name">Live now: ${esc(versionFull(v))}</span>
       <span class="sub wrap">${esc(text)}</span>
-      <span class="sub wrap">${esc(v.subject)} · ${esc(v.label || "")} · since ${esc(sinceText(v.started))}</span></div></div></div>`;
+      <span class="sub wrap">${esc([v.subject, v.label, `since ${sinceText(v.started)}`].filter(Boolean).join(" · "))}</span></div></div></div>`;
 }
 
 // ---------- what's new: the live version's notes, then the version before it, then older ones ----------
@@ -417,8 +417,8 @@ async function openNotes() {
   const latest = r.commits.length ? `<details class="why notes-commits"><summary>Latest changes in this build</summary>
       <ul class="update-list">${r.commits.map((c) => `<li>${esc(c.subject)} <span class="sub">${esc(c.commit)}, ${esc(c.date)}</span></li>`).join("")}</ul></details>` : "";
   body.innerHTML = `
-    <div class="card"><div class="row"><span class="main"><span class="name">${esc(now?.version || "This version")} · ${esc(v.commit || "unknown build")}</span>
-      <span class="sub">Live since ${esc(sinceText(v.started))}</span></span>
+    <div class="card"><div class="row"><span class="main"><span class="name">${esc(versionName(v))}</span>
+      <span class="sub wrap">${v.commit && v.commit !== v.name ? `Build ${esc(v.commit)} · live` : "Live"} since ${esc(sinceText(v.started))}</span></span>
       <button class="pill small" id="notes-update">Update the hub</button></div></div>
     ${prev ? `<div class="inline notes-jump"><button class="chip-btn" id="notes-prev">Jump to the previous version, ${esc(prev.version)}</button></div>` : ""}
     ${now ? `<div class="card notes-card">${section(now, "This version", true, latest)}</div>` : `<p class="note">This build has no release notes.</p>`}

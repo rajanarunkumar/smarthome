@@ -6,6 +6,13 @@ then `.venv/bin/pip install -r requirements.txt` and restart the hub (Admin → 
 
 When opening a pull request to `main`, add a new section at the top. The version in its heading becomes the tag.
 
+## v0.7.1 — Versions by name
+
+### Changed
+- **Versions are named, not coded.** The label at the top, What's new, Update and the messages say "v0.7.0" for a
+  release and "v0.7.1 preview 3" for a build on the way to the next one. The short commit code stays in the details.
+- On a phone, the version and time sit on their own line under the title, so titles are no longer cut off.
+
 ## v0.7.0 — A new look: Now tab, a Home that says what matters, tidier More
 
 ### Added

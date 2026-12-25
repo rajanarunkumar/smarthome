@@ -59,19 +59,39 @@ def _write(name: str, data: dict) -> None:
 _running: dict | None = None
 
 
+def _git(repo: Path, *args: str) -> str:
+    try:
+        r = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, timeout=10)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def name_of(rev: str = "HEAD", repo: Path | None = None) -> str | None:
+    """A commit as a person would say it: "v0.7.0" for a release, "v0.7.1 preview 3" for the third change towards the
+    next version in the changelog, "v0.7.0 +3" when the changelog has no next version, or the short commit without tags."""
+    repo = repo or REPO
+    tag, _, rest = _git(repo, "describe", "--tags", "--long", "--match", "v[0-9]*", rev).rpartition("-g")[0].rpartition("-")
+    count = int(rest) if rest.isdigit() else 0
+    if tag and not count:
+        return tag
+    log_text = _git(repo, "show", f"{rev}:CHANGELOG.md")
+    coming = next((line[3:].split(" ", 1)[0] for line in log_text.splitlines() if line.startswith("## v")), None)
+    if tag and coming in (None, tag):
+        return f"{tag} +{count}"
+    if tag:
+        return f"{coming} preview {count}"
+    return f"{coming} preview" if coming else _git(repo, "rev-parse", "--short", rev) or None
+
+
 def running() -> dict:
     """The commit this process was started from. Read once, at the start: a pull changes the files, not the process."""
     global _running
     if _running is None:
-        def git(*args: str) -> str:
-            try:
-                return subprocess.run(["git", *args], cwd=REPO, capture_output=True, text=True, timeout=10).stdout.strip()
-            except (OSError, subprocess.SubprocessError):
-                return ""
-        commit, _, subject = git("log", "-1", "--format=%h\x1f%s").partition("\x1f")
-        branch = git("rev-parse", "--abbrev-ref", "HEAD")
-        _running = {"commit": commit or None, "subject": subject, "started": time.time(),
-                    "label": branch if branch not in ("", "HEAD") else git("describe", "--tags", "--always") or None}
+        commit, _, subject = _git(REPO, "log", "-1", "--format=%h\x1f%s").partition("\x1f")
+        branch = _git(REPO, "rev-parse", "--abbrev-ref", "HEAD")
+        _running = {"commit": commit or None, "name": name_of(), "subject": subject, "started": time.time(),
+                    "label": branch if branch not in ("", "HEAD") else None}
     return _running
 
 
@@ -111,7 +131,7 @@ def go_back(reason: str, repo: Path = REPO, python: str = sys.executable) -> boo
         ok = True
     except (OSError, subprocess.SubprocessError) as exc:
         reason, ok = f"{reason} Going back failed too: {exc}", False
-    _write("update-result.json", {"ok": False, "label": m["label"], "to": m["to"], "back_to": m["from"][:7] if ok else None,
+    _write("update-result.json", {"ok": False, "label": m["label"], "to": m["to"], "back_to": (name_of(m["from"], repo) or m["from"][:7]) if ok else None,
                                   "reason": reason, "at": time.time()})
     print(f"Update to {m['label']}: {reason} " + (f"Went back to {m['from'][:7]}." if ok else ""), flush=True)
     return ok

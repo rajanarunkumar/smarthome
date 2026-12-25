@@ -925,3 +925,12 @@ svg.viz.now-bars { display: block; width: 100%; max-width: 620px !important; }
 .notes-commits { margin: 0 16px 4px; }
 .notes-jump { margin: 10px 0; }
 .notes-card { margin: 10px 0 14px; }
+/* Phone: the title gets the whole width beside the buttons; version and time go on one line under it */
+@media (max-width: 1023px) {
+  .top { flex-wrap: wrap; align-items: center; gap: 2px 8px; }
+  .top h1 { flex: 1; }
+  .top-right { display: contents; }
+  .top-status { order: 1; flex: 0 0 100%; flex-direction: row-reverse; justify-content: flex-end; align-items: center; gap: 10px; }
+  .top.long .sync { display: inline; }
+  .sync { font-size: 12px; white-space: nowrap; }
+}

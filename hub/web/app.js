@@ -86,15 +86,19 @@ async function api(method, path, body, { timeout = method === "GET" ? 12000 : 20
 
 // ---------- which version is answering ----------
 // Every answer names the hub's version. When it differs from the one this page was opened with, the page is out of date.
-let pageVersion = null, pageOld = false;
+let pageVersion = null, pageName = "", pageOld = false;
+const versionName = (v) => v?.name || v?.commit || "unknown version";
+const versionFull = (v) => v?.name && v.commit && v.name !== v.commit ? `${v.name} (${v.commit})` : versionName(v);
 // The label in the header, on every tab: the version you're using, and whether an update is on its way.
 function drawVersion() {
   const el = document.getElementById("ver"), v = state.version;
   if (!el) return;
   el.hidden = !(v?.commit && state.signedIn);
   if (el.hidden) return;
-  const [cls, text] = pageOld ? ["warn", `${pageVersion} · old page`] : v.state === "trying" ? ["busy", `${v.commit} · trying update`]
-    : v.state === "switching" ? ["busy", `${v.commit} · switching`] : v.state === "checking" ? ["busy", `${v.commit} · just updated`] : ["", `${v.commit} · live`];
+  if (v.commit === pageVersion) pageName = versionName(v);
+  const name = versionName(v);
+  const [cls, text] = pageOld ? ["warn", `${pageName || pageVersion} · old page`] : v.state === "trying" ? ["busy", `${name} · trying update`]
+    : v.state === "switching" ? ["busy", `${name} · switching`] : v.state === "checking" ? ["busy", `${name} · just updated`] : ["", `${name} · live`];
   el.className = `ver ${cls}`;
   el.textContent = text;
   el.setAttribute("aria-label", `Hub version ${text}. Open what's new`);
@@ -119,7 +123,7 @@ function noteVersion(v) {
 }
 const sinceText = (t) => { const d = new Date(t * 1000), time = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
   return d.toDateString() === new Date().toDateString() ? time : `${d.toLocaleDateString([], { month: "short", day: "numeric" })}, ${time}`; };
-const liveLine = () => state.version?.commit ? `Live: ${state.version.commit}, since ${sinceText(state.version.started)}` : "Releases and branches";
+const liveLine = () => state.version?.commit ? `Live: ${versionName(state.version)}, since ${sinceText(state.version.started)}` : "Releases and branches";
 async function loadVersion() {
   try { state.version = await api("GET", "/api/version"); } catch { if (state.version && state.version.state !== "live") { clearTimeout(verTimer); verTimer = setTimeout(loadVersion, 3000); } return; }
   const line = document.getElementById("live-line");
@@ -129,8 +133,8 @@ async function loadVersion() {
   if (!from || waitingForHub) return;       // still waiting: the message is for the page after the reload
   sessionStorage.removeItem("updating");
   const [commit, kind] = from.split(" ");
-  if (commit !== state.version.commit) toast(`You're on the new version, ${state.version.commit}`);
-  else toast(kind === "update" ? `The update didn't take. You're still on ${commit}` : `Restarted. Same version, ${commit}`);
+  if (commit !== state.version.commit) toast(`You're on the new version, ${versionName(state.version)}`);
+  else toast(kind === "update" ? `The update didn't take. You're still on ${versionName(state.version)}` : `Restarted. Same version, ${versionName(state.version)}`);
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden && state.signedIn) loadVersion(); });
 

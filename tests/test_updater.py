@@ -383,3 +383,25 @@ def test_version_notes_are_the_running_version_then_the_ones_before(repos):
     assert [(v["version"], v["notes"], bool(v["released"])) for v in r["versions"]] == [("v0.2.0", "- A thing", False), ("v0.1.0", "- Rooms", True)]
     assert r["commits"][0]["subject"] == "second"
     assert asyncio.run(FakePython(clone).version_notes(None)) == {"versions": [], "commits": []}
+
+
+def test_versions_have_names(repos):
+    from hub import deploy
+    work, _ = repos
+    log = work / "CHANGELOG.md"
+
+    def commit(text):
+        log.write_text(text)
+        git(work, "add", ".")
+        git(work, "commit", "-qm", "x")
+    assert deploy.name_of("HEAD", work) == git(work, "rev-parse", "--short", "HEAD")     # no tag, no changelog
+    first = "## v0.1.0 — First\n- a\n"
+    commit(first)
+    assert deploy.name_of("HEAD", work) == "v0.1.0 preview"
+    git(work, "tag", "v0.1.0")
+    assert deploy.name_of("HEAD", work) == "v0.1.0"
+    commit(first + "- b\n")
+    assert deploy.name_of("HEAD", work) == "v0.1.0 +1"
+    commit("## v0.2.0 — Next\n- c\n\n" + first)
+    assert deploy.name_of("HEAD", work) == "v0.2.0 preview 2"
+    assert deploy.name_of("v0.1.0", work) == "v0.1.0" and deploy.name_of("nope", work) is None
