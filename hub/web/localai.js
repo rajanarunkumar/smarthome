@@ -147,49 +147,120 @@ async function refreshChatChoices() {
 
 // Admin → AI jobs
 view.addEventListener("click", (e) => { if (e.target.closest("[data-jobs-open]")) openJobs(); });
-let jobsTimer = null;
+let jobsTimer = null, jobOpen = null;
 async function openJobs() {
-  sheet.classList.add("wide");
-  openSheet("AI jobs", `<div id="jobs"></div>`);
-  sheet.addEventListener("close", () => { clearInterval(jobsTimer); jobsTimer = null; sheet.classList.remove("wide"); }, { once: true });
-  await drawJobs(true);
-  jobsTimer = setInterval(drawJobs, 3000);
+  sheet.classList.add("full");
+  jobOpen = null;
+  openSheet("AI jobs", `
+    <div id="jobs"><p class="note">Loading…</p></div>
+    <details class="card pad job-try"><summary class="name">Try a prompt</summary>
+      <p class="note">Queues a test job. <b>Now</b> runs first on any Mac; <b>soon</b> prefers the background Mac;
+        <b>when idle</b> waits until nothing else runs, the hub isn't collecting history and, on the quick Mac, nobody is using the app.</p>
+      <div class="row key-row"><input id="job-prompt" placeholder="e.g. Say hello in five words" autocomplete="off">
+        <select id="job-prio"><option value="1">now</option><option value="2">soon</option><option value="3">when idle</option></select>
+        <button class="pill primary" id="job-add">Queue</button></div></details>`);
+  sheet.addEventListener("close", () => { clearTimeout(jobsTimer); jobsTimer = null; sheet.classList.remove("full"); }, { once: true });
+  $("#job-add", sheet).addEventListener("click", async (e) => {
+    const prompt = $("#job-prompt", sheet).value.trim();
+    if (!prompt) return;
+    e.target.classList.add("busy");
+    try { await api("POST", "/api/ai/jobs", { prompt, priority: Number($("#job-prio", sheet).value) }); $("#job-prompt", sheet).value = ""; toast("Queued"); }
+    catch (err) { toast(err.message); }
+    e.target.classList.remove("busy");
+    drawJobs();
+  });
+  $("#jobs", sheet).addEventListener("click", async (e) => {
+    const c = e.target.closest("[data-job-cancel]"), r = e.target.closest("[data-job-retry]"), o = e.target.closest("[data-job-open]"), b = e.target.closest("[data-job-back]");
+    if (c) { e.stopPropagation(); await api("POST", `/api/ai/jobs/${c.dataset.jobCancel}/cancel`).catch((x) => toast(x.message)); return drawJobs(); }
+    if (r) { e.stopPropagation(); await api("POST", `/api/ai/jobs/${r.dataset.jobRetry}/retry`).catch((x) => toast(x.message)); toast("Queued again"); return drawJobs(); }
+    if (b) { jobOpen = null; return drawJobs(); }
+    if (o) { jobOpen = Number(o.dataset.jobOpen); return drawJobs(); }
+  });
+  await drawJobs();
 }
 
-async function drawJobs(first = false) {
+const secs = (s) => s == null ? "" : s >= 90 ? `${Math.floor(s / 60)} min ${Math.round(s % 60)} s` : `${Math.round(s)} s`;
+const jobTook = (j) => j.started && j.finished ? (new Date(j.finished) - new Date(j.started)) / 1000 : null;
+const jobClock = (iso) => iso ? new Date(iso).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" }) : "";
+const STATUS_ICON_JOB = { running: "spinner", queued: "…", done: "✓", failed: "!", cancelled: "×" };
+
+function jobBadge(j) {
+  return j.status === "running" ? `<span class="spinner" aria-hidden="true"></span>`
+    : `<span class="job-st st-${esc(j.status)}" aria-hidden="true">${STATUS_ICON_JOB[j.status] || "·"}</span>`;
+}
+
+async function drawJobs() {
+  clearTimeout(jobsTimer);
   const box = $("#jobs", sheet);
-  if (!box) { clearInterval(jobsTimer); return; }
-  let r;
-  try { r = await api("GET", "/api/ai/jobs?limit=60"); } catch (err) { box.innerHTML = `<p class="note">${esc(err.message)}</p>`; return; }
-  const c = r.counts || {};
-  const keep = first ? null : { prompt: $("#job-prompt", box)?.value, prio: $("#job-prio", box)?.value, focus: document.activeElement?.id };
-  box.innerHTML = `
-    <p class="note">Work for the local Macs. <b>Now</b> runs first, <b>soon</b> goes to the background Mac,
-      <b>when idle</b> waits until nothing else is running, the hub isn't collecting history and, on the quick Mac, nobody is using the app.</p>
-    <div class="inline"><span class="sub">${["running", "queued", "done", "failed", "cancelled"].map((k) => `${k} ${c[k] || 0}`).join(" · ")}</span></div>
-    ${r.waiting_because ? `<p class="note">Queued work is waiting: ${esc(r.waiting_because)}</p>` : ""}
-    <div class="row key-row"><input id="job-prompt" placeholder="Try a prompt, e.g. “Say hello in five words”" autocomplete="off">
-      <select id="job-prio"><option value="1">now</option><option value="2">soon</option><option value="3">when idle</option></select>
-      <button class="pill primary" id="job-add">Queue</button></div>
-    <div class="grid-wrap"><table class="data-grid"><thead><tr><th>#</th><th>Job</th><th>Priority</th><th>Status</th><th>Machine</th><th>Model</th><th>Took</th><th>Result</th><th></th></tr></thead><tbody>
-      ${r.jobs.map((j) => {
-        const took = j.started && j.finished ? `${Math.round((new Date(j.finished) - new Date(j.started)) / 1000)} s` : j.status === "running" ? "…" : "";
-        return `<tr><td class="num">${j.id}</td><td title="${esc(j.label || "")}">${esc(j.label || j.kind)}</td><td>${esc(j.priority_label)}</td>
-          <td>${esc(j.status)}${j.attempts > 1 ? ` (try ${j.attempts})` : ""}</td><td>${esc(j.machine || "")}</td><td class="mono">${esc(j.used_model || j.model || "")}</td><td class="num">${took}</td>
-          <td title="${esc(j.result?.text || j.error || "")}">${esc((j.result?.text || j.error || "").slice(0, 120))}</td>
-          <td>${["queued", "running"].includes(j.status) ? `<button class="pill small" data-job-cancel="${j.id}">Cancel</button>` : ["failed", "cancelled"].includes(j.status) ? `<button class="pill small" data-job-retry="${j.id}">Retry</button>` : ""}</td></tr>`;
-      }).join("") || `<tr><td colspan="9" class="sub">No jobs yet.</td></tr>`}</tbody></table></div>`;
-  if (keep) {
-    if (keep.prompt) $("#job-prompt", box).value = keep.prompt;
-    if (keep.prio) $("#job-prio", box).value = keep.prio;
-    if (keep.focus === "job-prompt") $("#job-prompt", box).focus();
-  }
-  $("#job-add", box).addEventListener("click", async () => {
-    const prompt = $("#job-prompt", box).value.trim();
-    if (!prompt) return;
-    try { await api("POST", "/api/ai/jobs", { prompt, priority: Number($("#job-prio", box).value) }); $("#job-prompt", box).value = ""; } catch (err) { toast(err.message); }
-    drawJobs(true);
-  });
-  box.querySelectorAll("[data-job-cancel]").forEach((b) => b.addEventListener("click", async () => { await api("POST", `/api/ai/jobs/${b.dataset.jobCancel}/cancel`).catch((e) => toast(e.message)); drawJobs(true); }));
-  box.querySelectorAll("[data-job-retry]").forEach((b) => b.addEventListener("click", async () => { await api("POST", `/api/ai/jobs/${b.dataset.jobRetry}/retry`).catch((e) => toast(e.message)); drawJobs(true); }));
+  if (!box || !sheet.open) return;
+  let r, machines, one;
+  try {
+    [r, machines, one] = await Promise.all([api("GET", "/api/ai/jobs?limit=60"), api("GET", "/api/ai/machines").catch(() => ({ machines: [] })),
+      jobOpen ? api("GET", `/api/ai/jobs/${jobOpen}`).catch(() => null) : null]);
+  } catch (err) { box.innerHTML = `<p class="note">${esc(err.message)}</p>`; jobsTimer = setTimeout(drawJobs, 5000); return; }
+  if (!$("#jobs", sheet)) return;
+  const running = r.jobs.filter((j) => j.status === "running"), queued = r.jobs.filter((j) => j.status === "queued");
+  const past = r.jobs.filter((j) => !["running", "queued"].includes(j.status));
+  $(".job-try", sheet).hidden = !!one;
+  if (one) box.innerHTML = jobDetail(one, r.typical_s);
+  else box.innerHTML = `
+    <div class="job-machines">${machines.machines.map((m) => {
+      const job = running.find((j) => j.machine === m.name);
+      return `<div class="jm ${m.online ? "" : "off"} ${job ? "busy" : ""}">
+        <span class="name">${m.online ? (job ? `<span class="live-dot pulse"></span>` : `<span class="live-dot idle"></span>`) : "○"} ${esc(m.name)}</span>
+        <span class="sub">${!m.online ? "offline" : job ? `working on #${job.id}` : "idle"}${m.loaded?.length ? ` · ${esc(m.loaded.map((l) => l.model).join(", "))} in memory` : ""}</span></div>`;
+    }).join("") || `<p class="note">No Mac is set up for local AI yet (More → Local AI).</p>`}</div>
+
+    <div class="section-title"><span>Running</span><span class="small">${running.length || ""}</span></div>
+    ${running.length ? running.map((j) => {
+      const L = j.live || {};
+      const pct = r.typical_s && L.elapsed_s != null ? Math.min(95, (L.elapsed_s / r.typical_s) * 100) : null;
+      return `<div class="card pad job-live" data-job-open="${j.id}">
+        <div class="job-head">${jobBadge(j)}<span class="name">${esc(j.label || j.kind)}</span><span class="sub-value">${secs(L.elapsed_s)}</span></div>
+        <div class="sub">${esc(j.machine || "")} · <span class="mono">${esc(j.used_model || "")}</span> · ${esc(j.priority_label)}${j.attempts > 1 ? ` · try ${j.attempts}` : ""}</div>
+        <div class="job-phase"><b>${esc(L.phase ? L.phase[0].toUpperCase() + L.phase.slice(1) : "Starting")}</b>${L.first_token_s != null ? ` · first words after ${secs(L.first_token_s)}` : ""}${L.tokens ? ` · ${L.tokens} tokens${L.tok_s ? `, ${L.tok_s}/s` : ""}` : ""}</div>
+        ${pct != null ? `<div class="job-bar" title="Compared with a typical job (${secs(r.typical_s)})"><span style="width:${pct.toFixed(0)}%"></span></div>` : ""}
+        ${L.tail ? `<div class="job-tail">${esc(L.tail)}<span class="caret"></span></div>` : ""}
+        <div class="job-acts"><button class="pill small danger" data-job-cancel="${j.id}">Cancel</button></div></div>`;
+    }).join("") : `<div class="card"><div class="row"><span class="sub">Nothing running.${r.waiting_because && queued.length ? ` ${esc(r.waiting_because)}` : ""}</span></div></div>`}
+
+    ${queued.length ? `<div class="section-title"><span>Waiting</span><span class="small">${queued.length}</span></div>
+    <div class="card">${queued.map((j) => `<button class="row job-row" data-job-open="${j.id}">
+      <span class="job-pos">${j.position ?? ""}</span>
+      <span class="main"><span class="name">${esc(j.label || j.kind)}</span>
+        <span class="sub wrap">${esc(j.priority_label)} · queued ${esc(ago(j.created))}${j.why ? ` · ${esc(j.why)}` : ""}</span></span>
+      <span class="pill small" data-job-cancel="${j.id}">Cancel</span></button>`).join("")}</div>` : ""}
+
+    <div class="section-title"><span>Recent</span><span class="small">${["done", "failed", "cancelled"].map((k) => r.counts[k] ? `${r.counts[k]} ${k}` : "").filter(Boolean).join(" · ")}</span></div>
+    <div class="card">${past.length ? past.slice(0, 30).map((j) => `<button class="row job-row" data-job-open="${j.id}">
+      ${jobBadge(j)}
+      <span class="main"><span class="name">${esc(j.label || j.kind)}</span>
+        <span class="sub">${esc(j.machine || "")}${j.finished ? ` · ${esc(ago(j.finished))}` : ""}${jobTook(j) != null ? ` · took ${secs(jobTook(j))}` : ""}</span>
+        <span class="sub job-snip">${esc(j.status === "failed" ? (j.error || "") : (j.result?.text || ""))}</span></span>
+      ${icon("chevron", "ic chev")}</button>`).join("") : `<div class="row"><span class="sub">No jobs yet.</span></div>`}</div>`;
+  jobsTimer = setTimeout(drawJobs, running.length || (one && ["running", "queued"].includes(one.status)) ? 1000 : 4000);
+}
+
+function jobDetail(j, typical) {
+  const L = j.live || {};
+  const text = j.status === "running" ? L.tail : j.result?.text;
+  return `<button class="back-link" data-job-back>${icon("chevron", "ic back")} All jobs</button>
+    <div class="card pad">
+      <div class="job-head">${jobBadge(j)}<span class="name">#${j.id} ${esc(j.label || j.kind)}</span></div>
+      <div class="sub">${esc(j.status)}${j.status === "queued" && j.position ? ` · number ${j.position} in line` : ""} · ${esc(j.priority_label)}
+        ${j.machine ? ` · ${esc(j.machine)}` : ""}${j.used_model || j.model ? ` · <span class="mono">${esc(j.used_model || j.model)}</span>` : ""}</div>
+      ${j.status === "queued" && j.why ? `<p class="note">Waiting: ${esc(j.why)}</p>` : ""}
+      ${j.status === "running" ? `<div class="job-phase"><b>${esc(L.phase || "starting")}</b> · ${secs(L.elapsed_s)}${L.tokens ? ` · ${L.tokens} tokens${L.tok_s ? `, ${L.tok_s}/s` : ""}` : ""}${typical ? ` · typical job ${secs(typical)}` : ""}</div>` : ""}
+      <div class="job-acts">${["queued", "running"].includes(j.status) ? `<button class="pill small danger" data-job-cancel="${j.id}">Cancel</button>` : ""}
+        ${["failed", "cancelled"].includes(j.status) ? `<button class="pill small primary" data-job-retry="${j.id}">Retry</button>` : ""}</div>
+    </div>
+    ${j.error ? `<div class="error">${esc(j.error)}</div>` : ""}
+    <div class="section-title"><span>Asked</span>${j.has_image ? `<span class="small">with a photo</span>` : ""}</div>
+    <div class="card pad job-text">${esc(j.prompt || "(not saved)")}</div>
+    ${text ? `<div class="section-title"><span>${j.status === "running" ? "Writing…" : "Answer"}</span>
+      <span class="small">${j.result?.tokens ? `${j.result.tokens} tokens` : ""}${j.result?.first_token_s != null ? ` · first words after ${secs(j.result.first_token_s)}` : ""}</span></div>
+      <div class="card pad job-text">${esc(text)}${j.status === "running" ? `<span class="caret"></span>` : ""}</div>` : ""}
+    <div class="section-title"><span>Timeline</span></div>
+    <div class="card">${(j.events || []).map(([t, what]) => `<div class="row job-ev"><span class="sub-value mono">${esc(jobClock(t))}</span>
+      <span class="main"><span class="sub wrap">${esc(what)}</span></span></div>`).join("") || `<div class="row"><span class="sub">No timeline for jobs from before this update.</span></div>`}</div>`;
 }

@@ -27,6 +27,16 @@ When opening a pull request to `main`, add a new section at the top. The version
   rest folded under System details.
 - New buttons throughout: filled and tinted, with a pressed state and a spinner while working. Confirmations and
   questions are in-app dialogs instead of the browser's pop-ups.
+- **AI jobs** shows what's happening: each Mac and what it's working on; running jobs with their stage (loading the
+  model, writing), how long so far, tokens per second and the answer as it's written; each waiting job's place in
+  line and why it's waiting; and for any job, what was asked, the full answer and a timeline (queued, started on
+  which Mac, finished or why it failed). Answers now stream from Ollama.
+- **The log** opens full screen, one entry per row with time, level and source; filter by Warnings or Errors, by
+  source or by text; tracebacks fold under their entry; routine HTTP request lines are hidden unless asked for;
+  a Latest button when you've scrolled up; Copy what's shown.
+- **Pool**: Pentair reports about hourly while nobody watches, and each reading counted for only 5 minutes, so run
+  time, gallons and cost came out far too low. A reading now counts until the next while the pump runs. New
+  warning when the pump runs at full speed with no flow at the same times on several days.
 - Gas readings Atmos reports that no house could burn in a day (a meter swap or reset) are left out of every figure.
 
 ## v0.6.0 — Everything in Home Assistant on the hub; Energy dashboard; Atmos gas insights

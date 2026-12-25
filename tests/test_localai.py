@@ -254,3 +254,43 @@ def test_find_looks_on_this_mac_and_the_tailnet_and_optionally_the_home_network(
         assert {f["address"] for f in r["found"]} == {"http://127.0.0.1:11434", "http://10.0.0.57:11434"}
         assert len(asked) == 255 and "Tailscale isn't installed" in r["notes"][0]
     asyncio.run(go())
+
+
+def test_a_running_job_shows_its_progress_and_keeps_a_timeline():
+    async def go():
+        machines, m1, intel, down = await two_macs()
+        q = queue_with(machines, {"chat_running": False, "collecting": False, "in_use": False})
+        seen = []
+        release = asyncio.Event()
+
+        async def stream():
+            for word in ["The ", "pool ", "looks ", "fine."]:
+                yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=word))], usage=None)
+                await asyncio.sleep(0.01)
+                if word == "pool ":
+                    await release.wait()
+
+        async def create(model, messages, stream=False, **kw):
+            assert stream
+            return stream_gen()
+        stream_gen = stream
+        machines.client = lambda m: SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        first = q.add("prompt", {"prompt": "how is the pool?"}, priority=1, label="Pool check")
+        second = q.add("prompt", {"prompt": "next"}, priority=1, model="gemma4:12b")
+        q._launch(*q._next())
+        await asyncio.sleep(0.05)
+        r = q.recent()
+        running = next(j for j in r["jobs"] if j["id"] == first)
+        assert running["status"] == "running" and running["live"]["phase"] == "writing"
+        assert running["live"]["tail"] == "The pool " and running["live"]["tokens"] == 2 and running["live"]["elapsed_s"] >= 0
+        waiting = next(j for j in r["jobs"] if j["id"] == second)
+        assert waiting["position"] == 1 and waiting["why"]
+        release.set()
+        await q.drain()
+        done = q.get(first)
+        assert done["result"]["text"] == "The pool looks fine." and done["prompt"] == "how is the pool?" and not done["has_image"]
+        steps = [e[1] for e in done["events"]]
+        assert steps[0].startswith("Queued (now)") and steps[1].startswith("Started on") and steps[2].startswith("Finished")
+        q.cancel(second)
+        assert q.get(second)["events"][-1][1] == "Cancelled before it started"
+    asyncio.run(go())

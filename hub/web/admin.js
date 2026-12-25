@@ -451,18 +451,61 @@ const LOG_MAX = 1000;
 view.addEventListener("click", (e) => { if (e.target.closest("[data-log-open]")) openLog(); });
 
 async function openLog() {
+  sheet.classList.add("full");
   openSheet("Hub log", `
     <div class="log-bar">
-      <input type="search" id="log-filter" placeholder="Filter, e.g. rainbird or ERROR" autocomplete="off">
-      <label class="inline"><span>Follow</span><span class="switch"><input type="checkbox" id="log-follow" checked><span></span></span></label>
+      <input type="search" id="log-filter" placeholder="Search the log" autocomplete="off">
+      <div class="log-chips" role="group" aria-label="Show">
+        <button class="fchip on" data-log-level="all">All</button>
+        <button class="fchip" data-log-level="warn">Warnings</button>
+        <button class="fchip" data-log-level="error">Errors</button>
+        <button class="fchip" data-log-http>HTTP requests</button>
+        <select id="log-source" class="log-source" aria-label="Source"><option value="">All sources</option></select>
+      </div>
     </div>
-    <pre id="log-view" class="log-view">Loading…</pre>
-    <p class="note" id="log-info"></p>`);
-  logLines = []; logEnd = 0;
-  $("#log-filter", sheet).addEventListener("input", drawLog);
-  $("#log-follow", sheet).addEventListener("change", (e) => { if (e.target.checked) followLog(); else clearTimeout(logTimer); });
+    <div id="log-view" class="log-view" role="log" aria-live="off">Loading…</div>
+    <div class="log-foot">
+      <span class="note" id="log-info"></span>
+      <button class="pill small" id="log-copy">Copy shown</button>
+      <label class="inline log-follow"><span class="sub">Follow</span><span class="switch"><input type="checkbox" id="log-follow" checked><span></span></span></label>
+    </div>
+    <button class="pill primary log-latest" id="log-latest" hidden>↓ Latest</button>`);
+  sheet.addEventListener("close", () => { sheet.classList.remove("full"); clearTimeout(logTimer); }, { once: true });
+  logLines = []; logEnd = 0; logLevel = "all"; logHttp = false;
+  $("#log-filter", sheet).addEventListener("input", debounce(drawLog, 150));
+  $("#log-source", sheet).addEventListener("change", drawLog);
+  sheet.querySelectorAll("[data-log-level]").forEach((b) => b.addEventListener("click", () => {
+    logLevel = b.dataset.logLevel;
+    sheet.querySelectorAll("[data-log-level]").forEach((x) => x.classList.toggle("on", x === b));
+    drawLog();
+  }));
+  $("[data-log-http]", sheet).addEventListener("click", (e) => { logHttp = !logHttp; e.currentTarget.classList.toggle("on", logHttp); drawLog(); });
+  $("#log-follow", sheet).addEventListener("change", (e) => { if (e.target.checked) { followLog(); toBottom(); } else clearTimeout(logTimer); });
+  $("#log-latest", sheet).addEventListener("click", toBottom);
+  $("#log-copy", sheet).addEventListener("click", async () => {
+    const text = logShown.map((e) => e.raw).join("\n");
+    try { await navigator.clipboard.writeText(text); toast(`Copied ${logShown.length} entries`); } catch { toast("Couldn't copy"); }
+  });
+  $("#log-view", sheet).addEventListener("scroll", () => {
+    const v = $("#log-view", sheet);
+    $("#log-latest", sheet).hidden = v.scrollHeight - v.scrollTop - v.clientHeight < 60;
+  });
   await loadLog(null);
   followLog();
+}
+let logLevel = "all", logHttp = false, logShown = [];
+const LOG_RE = /^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)(?:,\d+)? (\S+) (DEBUG|INFO|WARNING|ERROR|CRITICAL) (.*)$/;
+
+// Lines into entries: a traceback or other continuation belongs to the entry above it.
+function logEntries(lines) {
+  const out = [];
+  for (const raw of lines) {
+    const m = raw.match(LOG_RE);
+    if (m) out.push({ day: m[1], time: m[2], src: m[3], level: m[4], msg: m[5], more: [], raw });
+    else if (out.length) { out[out.length - 1].more.push(raw); out[out.length - 1].raw += "\n" + raw; }
+    else out.push({ day: "", time: "", src: "", level: "INFO", msg: raw, more: [], raw });
+  }
+  return out;
 }
 
 async function loadLog(after) {
@@ -471,23 +514,53 @@ async function loadLog(after) {
     if (r.missing) { $("#log-view", sheet).textContent = `No log file yet at ${r.path}.`; return; }
     const fresh = r.text.split("\n");
     if (fresh[fresh.length - 1] === "") fresh.pop();
+    if (!fresh.length && !r.reset) return;
     logLines = r.reset ? fresh : logLines.concat(fresh);
     if (logLines.length > LOG_MAX) logLines = logLines.slice(-LOG_MAX);
     logEnd = r.end;
-    $("#log-info", sheet).textContent = `${r.path} · last ${logLines.length} lines`;
     drawLog();
   } catch (err) { const v = $("#log-view", sheet); if (v) v.textContent = err.message; }
 }
 
+const shortSrc = (s) => s.replace(/^hub\.adapters\./, "").replace(/^hub\./, "").replace(/_adapter$/, "");
 function drawLog() {
   const v = $("#log-view", sheet);
   if (!v) return;
-  const q = ($("#log-filter", sheet)?.value || "").toLowerCase();
-  const atBottom = v.scrollHeight - v.scrollTop - v.clientHeight < 40;
-  const shown = q ? logLines.filter((l) => l.toLowerCase().includes(q)) : logLines;
-  v.innerHTML = shown.map((l) => `<span class="${/\b(ERROR|CRITICAL|Traceback)\b/.test(l) ? "log-err" : /\bWARNING\b/.test(l) ? "log-warn" : ""}">${esc(l)}</span>`).join("\n") || "(nothing matches)";
-  if (atBottom || !v.dataset.seen) { v.scrollTop = v.scrollHeight; v.dataset.seen = "1"; }
+  const entries = logEntries(logLines);
+  const sources = [...new Set(entries.map((e) => shortSrc(e.src)).filter(Boolean))].sort();
+  const pick = $("#log-source", sheet);
+  if (pick && pick.options.length - 1 !== sources.length) {
+    const keep = pick.value;
+    pick.innerHTML = `<option value="">All sources</option>` + sources.map((x) => `<option ${x === keep ? "selected" : ""}>${esc(x)}</option>`).join("");
+  }
+  const q = ($("#log-filter", sheet)?.value || "").toLowerCase(), src = pick?.value || "";
+  const rank = { DEBUG: 0, INFO: 1, WARNING: 2, ERROR: 3, CRITICAL: 3 };
+  const min = { all: 0, warn: 2, error: 3 }[logLevel];
+  logShown = entries.filter((e) => rank[e.level] >= min && (logHttp || e.src !== "httpx" || rank[e.level] >= 2)
+    && (!src || shortSrc(e.src) === src) && (!q || e.raw.toLowerCase().includes(q)));
+  const hidden = entries.length - logShown.length;
+  const atBottom = v.scrollHeight - v.scrollTop - v.clientHeight < 60;
+  const today = new Date().toISOString().slice(0, 10);
+  let lastDay = "";
+  v.innerHTML = logShown.map((e) => {
+    const dayBreak = e.day && e.day !== lastDay ? `<div class="log-day">${e.day === today ? "Today" : esc(e.day)}</div>` : "";
+    lastDay = e.day || lastDay;
+    const lv = e.level === "CRITICAL" ? "ERROR" : e.level;
+    return `${dayBreak}<div class="log-row lv-${lv}">
+      <span class="log-time">${esc(e.time)}</span><span class="log-lv">${lv === "WARNING" ? "WARN" : esc(lv)}</span>
+      <span class="log-src">${esc(shortSrc(e.src))}</span><span class="log-msg">${esc(e.msg)}${e.more.length ? `<details><summary>${e.more.length} more line${e.more.length > 1 ? "s" : ""}</summary><pre>${esc(e.more.join("\n"))}</pre></details>` : ""}</span></div>`;
+  }).join("") || `<p class="note">Nothing matches.</p>`;
+  const errs = entries.filter((e) => rank[e.level] >= 3).length, warns = entries.filter((e) => e.level === "WARNING").length;
+  $("#log-info", sheet).textContent = `${logShown.length} of ${entries.length} entries · ${errs} error${errs === 1 ? "" : "s"}, ${warns} warning${warns === 1 ? "" : "s"}`
+    + (hidden && !logHttp && entries.some((e) => e.src === "httpx") ? " · HTTP requests hidden" : "");
+  if ((atBottom && $("#log-follow", sheet)?.checked) || !v.dataset.seen) { v.scrollTop = v.scrollHeight; v.dataset.seen = "1"; }
+  requestAnimationFrame(() => {
+    if (!v.isConnected) return;
+    if ($("#log-follow", sheet)?.checked && (atBottom || v.dataset.seen === "1")) { v.scrollTop = v.scrollHeight; v.dataset.seen = "2"; }
+    $("#log-latest", sheet).hidden = v.scrollHeight - v.scrollTop - v.clientHeight < 60;
+  });
 }
+function toBottom() { const v = $("#log-view", sheet); if (v) v.scrollTop = v.scrollHeight; $("#log-latest", sheet).hidden = true; }
 
 function followLog() {
   clearTimeout(logTimer);
