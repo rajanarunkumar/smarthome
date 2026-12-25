@@ -526,6 +526,13 @@ class KasaRules(Source):
 
 
 # ---- sprinklers, pool pump and thermostat: shown here, changed on their own pages ----
+def _after(start: str | None, minutes: float) -> str | None:
+    if not start or not minutes:
+        return None
+    end = int(start[:2]) * 60 + int(start[3:5]) + round(minutes)
+    return f"{end // 60 % 24:02d}:{end % 60:02d}"
+
+
 class Watering(Source):
     """Programs kept on the Rain Bird controller, and the hub's own smart programs."""
     brand, label, prefixes = "watering", "Sprinklers", ("water",)
@@ -542,6 +549,7 @@ class Watering(Source):
             out.append(Schedule(id=f"water:hub-{p['id']}", brand="rainbird", runs_on="Hub (this Mac)", origin="hub", name=p["name"], device_ids=ids,
                                 trigger=Trigger(time=min(p["starts"])) if p["starts"] else None, days=p["days"], enabled=bool(p["enabled"]),
                                 summary=f"{p['name']}: {len(zones)} zones, {sum(z['minutes'] for z in zones)} min",
+                                also=sorted(p["starts"])[1:], until=_after(min(p["starts"], default=None), sum(z["minutes"] for z in zones)),
                                 detail=(["Adjusts for the weather"] if p["smart"] else []) + (["Also starts at " + ", ".join(map(_clock, sorted(p["starts"])[1:]))] if len(p["starts"]) > 1 else []),
                                 can_delete=False, open="sprinklers"))
         common = dict(brand="rainbird", runs_on="Rain Bird controller", origin="app", device_ids=ids, can_toggle=False, can_delete=False)
@@ -551,6 +559,7 @@ class Watering(Source):
                 label = zone.get("label") or f"Zone {zone['id']}"
                 out.append(Schedule(**common, id=f"water:zone-{zone['id']}", name=label, trigger=Trigger(time=min(z["starts"])),
                                     days=z["days"] or (list(DAYS) if z["frequency"] == "CUSTOM" else []), summary=f"{label}, {z['minutes']} min", open="sprinklers",
+                                    also=sorted(z["starts"])[1:], until=_after(min(z["starts"]), z["minutes"]),
                                     detail=["Also starts at " + ", ".join(map(_clock, sorted(z["starts"])[1:]))] if len(z["starts"]) > 1 else []))
         if not any(s.id.startswith("water:zone") for s in out):
             for i, d in enumerate(dev.details or [] if dev else []):
@@ -562,9 +571,11 @@ class Watering(Source):
     @staticmethod
     def _program(value: str) -> dict:
         """The time and days from the controller's one-line description ("5:00 AM, 6:30 PM · Mon Wed Fri · 45 min")."""
-        m = re.match(r"(\d+):(\d\d) ([AP])M", value)
+        starts = sorted(f"{int(h) % 12 + 12 * (p == 'P'):02d}:{m}" for h, m, p in re.findall(r"(\d+):(\d\d) ([AP])M", value.split(" · ")[0]))
+        length = re.search(r"· (\d+) min", value)
         days = [d for d in DAYS if re.search(rf"\b{d}\b", value.split(" · ")[1], re.I)] if value.count(" · ") > 1 else []
-        return {"trigger": Trigger(time=f"{int(m[1]) % 12 + 12 * (m[3] == 'P'):02d}:{m[2]}") if m else None, "days": days}
+        return {"trigger": Trigger(time=starts[0]) if starts else None, "days": days, "also": starts[1:],
+                "until": _after(starts[0], int(length[1])) if starts and length else None}
 
     async def set_schedule_enabled(self, schedule_id: str, enabled: bool) -> None:
         p = next((p for p in self.hub.irrigation.programs() if schedule_id == f"water:hub-{p['id']}"), None)
@@ -589,6 +600,7 @@ class PoolPump(Source):
                 out.append(Schedule(id=f"pumpprog:{pump['id']}:{p['number']}", brand="pentair", runs_on="Pool pump", origin="app", name=p["name"], device_ids=[pump["id"]],
                                     device_names=[pump["name"]], trigger=Trigger(time=f"{p['start_min'] // 60 % 24:02d}:{p['start_min'] % 60:02d}") if timed else None,
                                     days=list(DAYS) if timed else [], enabled=p["enabled"], can_toggle=False, can_delete=False, open="pool",
+                                    until=f"{p['end_min'] // 60 % 24:02d}:{p['end_min'] % 60:02d}" if timed else None,
                                     summary=f"{p['name']} at {target}" + (f" until {_clock(f'{p['end_min'] // 60 % 24}:{p['end_min'] % 60:02d}')}" if timed else f" ({p['type']})")))
         return out
 

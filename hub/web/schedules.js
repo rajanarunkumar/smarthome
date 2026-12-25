@@ -1,9 +1,11 @@
 "use strict";
-// Every schedule in the house, wherever it is kept: one list by time, room or app; changed here when that's possible.
+// Every schedule in the house, wherever it is kept: a calendar (calendar.js) or a list by time, room or app; changed here when that's possible.
 
 const SCHED_KINDS = [["blinds", "Blinds", "blind"], ["lights", "Lights", "light"], ["plugs", "Plugs", "plug"], ["speakers", "Speakers and TV", "speaker"],
   ["climate", "Heating and cooling", "thermostat"], ["water", "Sprinklers", "sprinkler"], ["pool", "Pool", "pool"], ["other", "Other", "list"]];
-const schedUi = { view: localStorage.getItem("sched-view") || "time", kind: "all" };
+const schedUi = { view: localStorage.getItem("sched-look") || (matchMedia("(min-width: 1024px)").matches ? "week" : "day"), by: localStorage.getItem("sched-view") || "time", kind: "all" };
+function schedSetView(v) { schedUi.view = v; localStorage.setItem("sched-look", v); renderSchedules(); }
+const schedPickKind = () => (["blinds", "lights", "plugs", "speakers"].includes(schedUi.kind) ? schedUi.kind : null);
 const schedDev = (id) => state.devices.find((d) => d.id === id);
 const schedDevices = (s) => s.device_ids.map(schedDev).filter(Boolean);
 
@@ -53,13 +55,13 @@ function schedRow(s) {
 
 const DAY_PARTS = [["Night", 0, 5], ["Morning", 5, 12], ["Afternoon", 12, 17], ["Evening", 17, 24]];
 function schedSections(list) {
-  if (schedUi.view === "time") {
+  if (schedUi.by === "time") {
     const hour = (s) => Number(s.at.slice(0, 2));
     return [...DAY_PARTS.map(([t, a, b]) => [t, list.filter((s) => s.at && hour(s) >= a && hour(s) < b)]), ["No set time", list.filter((s) => !s.at)]];
   }
   const by = new Map();
   for (const s of list) {
-    const rooms = schedUi.view === "app" ? [schedSource(s)]
+    const rooms = schedUi.by === "app" ? [schedSource(s)]
       : [...new Set(schedDevices(s).map((d) => state.rooms.find((r) => r.id === d.room_id)?.name || "No room"))];
     for (const r of rooms.length ? rooms : ["No room"]) by.set(r, [...(by.get(r) || []), s]);
   }
@@ -73,32 +75,42 @@ function renderSchedules() {
   if (schedUi.kind !== "all" && schedUi.kind !== "blinds" && !counts[schedUi.kind]) schedUi.kind = "all";
   const list = all.filter((s) => schedUi.kind === "all" || schedKind(s) === schedUi.kind);
   const next = list.filter((s) => s.next_run).sort((a, b) => a.next_run.localeCompare(b.next_run))[0];
-  const chip = (k, label, n) => `<button class="pill small ${schedUi.kind === k ? "primary" : ""}" data-sched-kind="${k}" aria-pressed="${schedUi.kind === k}">${label}${n ? ` ${n}` : ""}</button>`;
+  const cal = schedUi.view !== "list", colors = cal && calUi.color === "kind" ? calColors() : {};
+  const chip = (k, label, n) => `<button class="pill small ${schedUi.kind === k ? "primary" : ""}" data-sched-kind="${k}" aria-pressed="${schedUi.kind === k}">${k in colors ? `<i class="cal-dot c${colors[k]}"></i>` : ""}${label}${n ? ` ${n}` : ""}</button>`;
+  const seg = (name, items, on, label) => `<span class="segmented" role="group" aria-label="${label}">${items.map(([v, l]) => `<button class="${on === v ? "on" : ""}" ${name}="${v}" aria-pressed="${on === v}">${l}</button>`).join("")}</span>`;
+  const loose = cal ? list.filter((s) => !onCalendar(s)) : [];
   const noBlinds = !blinds && (schedUi.kind === "blinds" || schedUi.kind === "all") ? `<div class="card"><div class="row"><span class="tile-ic">${icon("blind")}</span>
       <div class="main"><span class="name small">Your blinds aren't in the hub yet</span><span class="sub wrap">Add Smart Life in Home Assistant and they appear here, ready to schedule.</span></div>
       <button class="pill small" data-sched-setup>Set up</button></div></div>` : "";
   const unread = [...(info.own_app_only || []), ...(info.kasa_missing ? [`${info.kasa_missing} Kasa device${info.kasa_missing > 1 ? "s" : ""}`] : [])];
   setView(`
     <div class="row-btns sched-top"><button class="pill primary" data-sched-new>New schedule</button>
-      <span class="segmented" role="group" aria-label="Arrange by">${[["time", "Time"], ["room", "Room"], ["app", "App"]].map(([v, l]) =>
-        `<button class="${schedUi.view === v ? "on" : ""}" data-sched-view="${v}" aria-pressed="${schedUi.view === v}">${l}</button>`).join("")}</span></div>
+      ${seg("data-sched-look", [["day", "Day"], ["week", "Week"], ["list", "List"]], schedUi.view, "Show as")}</div>
     <div class="sched-kinds">${chip("all", "All", all.length)}${SCHED_KINDS.filter(([k]) => counts[k] || k === "blinds").map(([k, l]) => chip(k, l, counts[k])).join("")}</div>
     ${next ? `<p class="note sched-next">Next: <b>${esc(schedName(next))}</b>, ${esc(schedAction(next).toLowerCase())}, ${esc(schedNext(next))}</p>` : ""}
+    ${cal ? "" : `<div class="cal-opts"><span>Arrange by</span>${seg("data-sched-view", [["time", "Time"], ["room", "Room"], ["app", "App"]], schedUi.by, "Arrange by")}</div>`}
+    ${cal ? `${calendarHtml(list, schedUi.view === "week")}
+      <div class="cal-opts"><span>Colors by</span>${seg("data-sched-color", [["kind", "Type"], ["room", "Room"], ["app", "App"]], calUi.color, "Colors by")}</div>${calLegend()}<p class="note">Tap a block to see or change it, or an empty spot to add one.${calWide() ? " Drag a block to move it, where that's possible." : ""}</p>` : ""}
     ${noBlinds}
-    ${list.length ? schedSections(list).filter(([, l]) => l.length).map(([t, l]) => `<div class="section-title"><span>${esc(t)}</span></div><div class="card">${l.map(schedRow).join("")}</div>`).join("")
+    ${loose.length ? `<div class="section-title"><span>Not on the calendar</span></div><div class="card">${loose.map(schedRow).join("")}</div>` : ""}
+    ${cal ? "" : list.length ? schedSections(list).filter(([, l]) => l.length).map(([t, l]) => `<div class="section-title"><span>${esc(t)}</span></div><div class="card">${l.map(schedRow).join("")}</div>`).join("")
       : schedUi.kind === "blinds" && !blinds ? "" : `<p class="empty">${schedUi.kind === "blinds" ? "No blind schedules yet." : "No schedules yet."}</p>`}
     <p class="note">Schedules marked “This hub” need the Mac awake.${unread.length ? ` Schedules in these can't be read from outside their own apps: ${esc(unread.join(", "))}.` : ""}</p>
     ${errorsHtml()}`);
+  if (cal) calPlace();
 }
 
 view.addEventListener("click", (e) => {
   if (state.tab !== "schedules") return;
   const at = (attr) => e.target.closest(`[${attr}]`)?.getAttribute(attr);
   const v = at("data-sched-view"), k = at("data-sched-kind"), id = at("data-sched");
-  if (v) { schedUi.view = v; localStorage.setItem("sched-view", v); renderSchedules(); }
+  const look = at("data-sched-look"), color = at("data-sched-color");
+  if (look) { if (look !== schedUi.view) calUi.scroll = null; schedSetView(look); }
+  if (color) { calUi.color = color; localStorage.setItem("sched-color", color); renderSchedules(); }
+  if (v) { schedUi.by = v; localStorage.setItem("sched-view", v); renderSchedules(); }
   if (k) { schedUi.kind = k; renderSchedules(); }
   if (id) openSchedule(state.schedules.find((s) => s.id === id));
-  if (e.target.closest("[data-sched-new]")) openScheduleEditor(null, { kind: ["blinds", "lights", "plugs", "speakers"].includes(schedUi.kind) ? schedUi.kind : null });
+  if (e.target.closest("[data-sched-new]")) openScheduleEditor(null, { kind: schedPickKind() });
   if (e.target.closest("[data-sched-setup]")) goTo("settings", "Home Assistant");
 });
 view.addEventListener("change", async (e) => {
@@ -136,14 +148,14 @@ async function deleteSchedule(s) {
   try { await api("DELETE", `/api/schedules/${encodeURIComponent(s.id)}`); sheet.close(); toast("Deleted"); render(true); } catch (err) { toast(err.message); }
 }
 
-// s: change this one. copy: start from this one, made here. kind: start with this kind of device.
-function openScheduleEditor(s = null, { copy = null, kind = null } = {}) {
+// s: change this one. copy: start from this one, made here. kind, at, days: start with this kind of device, time and days.
+function openScheduleEditor(s = null, { copy = null, kind = null, at = "07:00", days = DAYS } = {}) {
   const from = s || copy, can = (f) => !s || s.edit.includes(f);
   const kinds = ["blinds", "lights", "plugs", "speakers"].filter((k) => state.devices.some(PICKABLE[k]));
   if (!from && !kinds.length) return toast("No devices to schedule yet");
   let sel = from ? schedKind(from) : kinds.includes(kind) ? kind : kinds[0];
   const picked = new Set(from?.device_ids || []);
-  const a = from?.action, t = from?.trigger || { type: "time", time: "07:00", offset_min: 0 };
+  const a = from?.action, t = from?.trigger || { type: "time", time: at, offset_min: 0 };
   const label = { blinds: "Blinds", lights: "Lights", plugs: "Plugs", speakers: "Speakers" };
   const whenHtml = (p, trig) => `<div class="inline"><select id="${p}-type" aria-label="At a time, sunrise or sunset"><option value="time">At a time</option><option value="sunrise">Sunrise</option><option value="sunset">Sunset</option></select>
       <input type="time" id="${p}-time" value="${esc(trig.time || "07:00")}" aria-label="Time">
@@ -156,7 +168,7 @@ function openScheduleEditor(s = null, { copy = null, kind = null } = {}) {
       <div class="field"><span>Which</span><div id="s-devs"></div></div>` : ""}
     <div class="field"><span>Do this</span><div id="s-act"></div></div>
     <div class="field"><span>When</span>${whenHtml("s", t)}</div>
-    <div class="field"><span>Days</span>${dayChips("s-day", from ? from.days : DAYS)}</div>
+    <div class="field"><span>Days</span>${dayChips("s-day", from ? from.days : days)}</div>
     ${from ? "" : `<label class="field inline"><span id="s-pair-l"></span><span class="switch"><input type="checkbox" id="s-pair"><span></span></span></label><div class="field" id="s-pair-when" hidden>${whenHtml("p", { type: "sunset", offset_min: 0, time: "22:00" })}</div>`}
     ${can("name") ? `<label class="field"><span>Name</span><input type="text" id="s-name" value="${esc(from?.brand === "hub" ? from.name : "")}" placeholder="Optional" maxlength="32"></label>` : ""}
     ${copy?.can_toggle && copy.enabled ? `<label class="field inline"><span>Turn off the original (${esc(copy.runs_on)}) so it doesn't run twice</span><span class="switch"><input type="checkbox" id="s-orig" checked><span></span></span></label>` : ""}

@@ -228,10 +228,11 @@ def test_sprinklers_pool_and_thermostat(hub):
     hub.irrigation = N(programs=lambda: [{"id": 7, "name": "Lawn", "starts": ["05:30"], "days": ["tue"], "zones": [{"zone": 1, "minutes": 10}], "enabled": 0, "smart": 1}])
     mine, theirs = asyncio.run(src.Watering(hub).schedules())
     assert (mine.trigger.time, mine.enabled, theirs.trigger.time, theirs.days) == ("05:30", False, "05:00", ["mon", "wed", "fri"])
+    assert (mine.until, theirs.also, theirs.until) == ("05:40", ["18:30"], "05:45")
     hub.pentair = N(active=True, readings=lambda: [{"id": "pentair:1", "name": "Pump", "programs": [
         {"number": 1, "name": "Skim", "type": "schedule", "enabled": True, "target": 40.0, "target_kind": "gpm", "start_min": 1320, "end_min": 60}]}])
     p = asyncio.run(src.PoolPump(hub).schedules())[0]
-    assert (p.trigger.time, p.summary, p.open) == ("22:00", "Skim at 40 gpm until 1:00 AM", "pool")
+    assert (p.trigger.time, p.summary, p.open) == ("22:00", "Skim at 40 gpm until 1:00 AM", "pool") and p.until == "01:00"
     period = lambda sec, h, c: N(enabled=True, startTime=sec, hsp=h, csp=c)  # noqa: E731
     from lennoxs30api.lennox_schedule import lennox_schedule      # the library's own class: its field names, not ours
     week = lennox_schedule(2)

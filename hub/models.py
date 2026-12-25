@@ -145,6 +145,8 @@ class Schedule(BaseModel):
     where: str | None = None           # the app to change it in, when that isn't here
     open: Literal["pool", "sprinklers"] | None = None     # the page here that changes it
     at: str | None = None              # its clock time today (sunrise and sunset worked out)
+    also: list[str] = []               # other start times on the same days
+    until: str | None = None           # when the first run ends, for what runs for a set time
     next_run: str | None = None
 
 

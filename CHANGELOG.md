@@ -12,6 +12,9 @@ When opening a pull request to `main`, add a new section at the top. The version
 - **The Schedules tab shows schedules wherever they are kept:** Kasa plugs and switches, Hue app automations, Sonos alarms,
   timed Home Assistant automations, the sprinkler controller, the pool pump, the Lennox program and this hub. Arrange
   them by time, room or app, and filter by kind.
+- **A calendar for them,** by day or by week, or the plain list. What turns on and off is one block from start to end,
+  sprinklers and the pool pump show how long they run, night is shaded from sunset to sunrise, and a line marks now.
+  Colors go by type, room or app. Tap a block to change it or an empty spot to add one; with a mouse, drag it to another time.
 - **Change them where they live.** Kasa schedules: action, time and days. Home Assistant automations with one start time:
   time and days, leaving the rest as it is. Hue automations and Sonos alarms: on and off. The others open the page, or
   name the app, that changes them. A schedule that can't be edited can often be copied to this hub, turning off the original.
