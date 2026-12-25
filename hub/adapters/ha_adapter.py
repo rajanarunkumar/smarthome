@@ -31,8 +31,17 @@ BRAND_PLATFORMS: dict[str, tuple[str, ...]] = {
 # Brands the hub has no connector for any more: their devices always come from HA.
 HA_ONLY_BRANDS = {"hue", "kasa", "sonos", "schlage", "lg", "ecovacs", "tuya"}
 CONTROL_DOMAINS = {"light", "switch", "cover", "climate", "lock", "media_player", "vacuum", "fan", "camera"}
+# Everything else a device has: shown on that device as readings and controls, or as a sensor device of its own.
+AUX_DOMAINS = {"sensor", "binary_sensor", "select", "number", "button", "remote", "event", "input_boolean"}
+# Main entity of a device first (a TV's media player before its remote).
+PRIORITY = ["lock", "climate", "cover", "media_player", "vacuum", "fan", "light", "switch", "camera"]
 KIND = {"light": "light", "switch": "plug", "cover": "blind", "climate": "thermostat", "lock": "lock",
         "media_player": "speaker", "vacuum": "vacuum", "fan": "purifier", "camera": "camera"}
+BINARY = {"door": ("Open", "Closed"), "window": ("Open", "Closed"), "opening": ("Open", "Closed"), "garage_door": ("Open", "Closed"),
+          "motion": ("Motion", "Clear"), "occupancy": ("Occupied", "Clear"), "presence": ("Home", "Away"), "moisture": ("Wet", "Dry"),
+          "connectivity": ("Connected", "Disconnected"), "plug": ("Plugged in", "Unplugged"), "battery": ("Low", "OK"),
+          "problem": ("Problem", "OK"), "running": ("Running", "Not running"), "power": ("On", "Off")}
+ENTITY_ID = r"^[a-z_]+\.[a-z0-9_]+$"
 HVAC_TO_HUB = {"heat": "HEAT", "cool": "COOL", "heat_cool": "HEATCOOL", "auto": "HEATCOOL", "off": "OFF"}
 HUB_TO_HVAC = {"HEAT": "heat", "COOL": "cool", "HEATCOOL": "heat_cool", "OFF": "off"}
 BACKOFF_MAX = 300
@@ -265,29 +274,56 @@ class HomeAssistant(Adapter):
         platforms = BRAND_PLATFORMS.get(brand, ())
         return sorted(eid for eid in self.states if self.is_device(eid) and self.platform(eid) in platforms)
 
-    def is_device(self, entity_id: str) -> bool:
-        """A thing a person controls: not a setting or diagnostic toggle (Sonos crossfade, a plug's LED), not hidden
-        or disabled in HA, and not a Hue room or zone (HA lists those as lights, which would show every bulb twice
-        and count its power twice)."""
-        if entity_id.split(".", 1)[0] not in CONTROL_DOMAINS:
-            return False
+    def _shown(self, entity_id: str) -> bool:
+        """Not a setting or diagnostic toggle (Sonos crossfade, a plug's LED), not hidden or disabled in HA, not a Hue
+        room or zone (HA lists those as lights, which would show every bulb twice and count its power twice), and not
+        a duplicate of a brand the hub reads directly (Rain Bird, LG ThinQ, Govee…)."""
         reg = self.entities.get(entity_id) or {}
         if reg.get("entity_category") or reg.get("hidden_by") or reg.get("disabled_by"):
             return False
         a = (self.states.get(entity_id) or {}).get("attributes") or {}
-        return not (a.get("is_hue_group") or isinstance(a.get("entity_id"), list))
+        if a.get("is_hue_group") or isinstance(a.get("entity_id"), list):
+            return False
+        brand = self._brand_of(entity_id)
+        return brand is None or brand in self.moved
+
+    def is_device(self, entity_id: str) -> bool:
+        """A thing a person controls, shown as a device of its own."""
+        return entity_id.split(".", 1)[0] in CONTROL_DOMAINS and self._shown(entity_id)
 
     def _brand_of(self, entity_id: str) -> str | None:
         p = self.platform(entity_id)
         return next((b for b, ps in BRAND_PLATFORMS.items() if p in ps), None)
 
-    async def devices(self) -> list[Device]:
-        out = []
+    def _groups(self) -> dict[str, list[str]]:
+        """Hub device id → the HA entities it shows: its main entity first, then the device's sensors, selects, buttons…
+        A device with no control of its own (a printer, the router) becomes a sensor device."""
+        by_dev: dict[str, list[str]] = {}
         for eid in sorted(self.states):
-            if not self.is_device(eid) or self._brand_of(eid) not in self.moved:
+            dom = eid.split(".", 1)[0]
+            if dom not in CONTROL_DOMAINS and dom not in AUX_DOMAINS or not self._shown(eid):
                 continue
-            out.append(self._to_device(eid))
+            dev = (self.entities.get(eid) or {}).get("device_id") or f"entity:{eid}"
+            by_dev.setdefault(dev, []).append(eid)
+        out: dict[str, list[str]] = {}
+        for eids in by_dev.values():
+            mains = sorted((e for e in eids if e.split(".", 1)[0] in CONTROL_DOMAINS),
+                           key=lambda e: PRIORITY.index(e.split(".", 1)[0]))
+            aux = [e for e in eids if e.split(".", 1)[0] not in CONTROL_DOMAINS]
+            if mains:
+                for m in mains:
+                    out[f"ha:{m}"] = [m]
+                out[f"ha:{mains[0]}"] += aux
+            else:
+                out[f"ha:{aux[0]}"] = aux
         return out
+
+    def _device_name(self, eid: str) -> str:
+        reg = self.devices_reg.get((self.entities.get(eid) or {}).get("device_id")) or {}
+        return reg.get("name_by_user") or reg.get("name") or self.name(eid)
+
+    async def devices(self) -> list[Device]:
+        return [self._to_device(eids) for eids in self._groups().values()]
 
     # Scenes (Hue scenes and any other HA scene of a brand served from HA)
     async def scenes(self) -> list[Scene]:
@@ -310,14 +346,70 @@ class HomeAssistant(Adapter):
                                      "target": {"entity_id": eid}, "service_data": {"dynamic": True}})
         await self.call_service("scene", "turn_on", eid)
 
-    def _to_device(self, eid: str) -> Device:
+    def _to_device(self, eids: list[str]) -> Device:
+        d = self._main_device(eids[0], sensor_only=eids[0].split(".", 1)[0] not in CONTROL_DOMAINS)
+        if len(eids) > 1 or d.kind == "sensor":
+            self._attach(d, eids if d.kind == "sensor" else eids[1:])
+        return d
+
+    def _label(self, eid: str, device_name: str) -> str:
+        name = self.name(eid)
+        return name[len(device_name):].strip(" -·:") or name if name.lower().startswith(device_name.lower()) else name
+
+    def _attach(self, d: Device, aux: list[str]) -> None:
+        """Readings (sensors) and controls (selects, numbers, buttons, a TV's remote) of the same HA device."""
+        dev_name = self._device_name(aux[0]) if d.kind == "sensor" else d.name
+        for eid in aux:
+            st = self.states[eid]
+            a, value, dom = st.get("attributes") or {}, st.get("state"), eid.split(".", 1)[0]
+            label = self._label(eid, dev_name)
+            if value in ("unavailable", "unknown", None) and dom not in ("button", "event"):
+                continue
+            if dom == "sensor":
+                unit, dc = a.get("unit_of_measurement") or "", a.get("device_class")
+                if dc == "power" and unit == "W" and d.watts is None:
+                    try:
+                        d.watts = round(float(value), 1)
+                    except ValueError:
+                        pass
+                if dc == "battery" and unit == "%" and d.battery is None:
+                    try:
+                        d.battery = round(float(value))
+                    except ValueError:
+                        pass
+                if dc == "timestamp":
+                    value = value[:16].replace("T", " ")
+                d.details.append({"label": label, "value": f"{value} {unit}".strip()})
+            elif dom == "binary_sensor":
+                on, off = BINARY.get(a.get("device_class") or "", ("On", "Off"))
+                d.details.append({"label": label, "value": on if value == "on" else off})
+            elif dom == "event":
+                if value not in ("unknown", "unavailable", None):
+                    d.details.append({"label": label, "value": f"{a.get('event_type') or 'event'} at {value[11:16]}"})
+            elif dom == "select":
+                d.controls.append({"id": eid, "type": "select", "label": label, "value": value, "options": list(a.get("options") or [])})
+            elif dom == "number":
+                d.controls.append({"id": eid, "type": "number", "label": label, "value": value, "min": a.get("min"),
+                                   "max": a.get("max"), "step": a.get("step"), "unit": a.get("unit_of_measurement")})
+            elif dom == "button":
+                d.controls.append({"id": eid, "type": "button", "label": label})
+            elif dom in ("remote", "input_boolean"):
+                d.controls.append({"id": eid, "type": "switch", "label": label, "value": value == "on"})
+        if d.kind == "sensor":
+            d.media = " · ".join(x["value"] for x in d.details[:2]) or None
+
+    def _main_device(self, eid: str, sensor_only: bool = False) -> Device:
         st = self.states[eid]
         a = st.get("attributes") or {}
         domain, state = eid.split(".", 1)[0], st.get("state")
         online = state not in ("unavailable", "unknown")
         reg_dev = self.devices_reg.get((self.entities.get(eid) or {}).get("device_id")) or {}
-        dev = dict(id=f"ha:{eid}", brand=self._brand_of(eid) or "ha", name=self.name(eid), kind=KIND[domain],
-                   model=reg_dev.get("model"), model_id=reg_dev.get("model_id"), online=online)
+        dev = dict(id=f"ha:{eid}", brand=self._brand_of(eid) or self.platform(eid) or "ha", name=self.name(eid),
+                   kind="sensor" if sensor_only else KIND[domain], model=reg_dev.get("model"), model_id=reg_dev.get("model_id"),
+                   online=online)
+        if sensor_only:
+            dev.update(name=self._device_name(eid), online=True)
+            return Device(**dev, capabilities=[])
         if domain in ("light", "switch", "fan"):
             caps = ["onoff"]
             bri = a.get("brightness")
@@ -346,22 +438,29 @@ class HomeAssistant(Adapter):
         if domain == "lock":
             return Device(**dev, on=state == "locked", media=state.title(), capabilities=["lock"])
         if domain == "media_player":
-            return Device(**dev, on=state not in ("off", "standby"), playing=state == "playing", media=a.get("media_title"),
+            if a.get("device_class") in ("tv", "receiver") or "tv" in eid or "television" in (reg_dev.get("model") or "").lower():
+                dev["kind"] = "tv"
+            sources = [{"id": x, "label": x} for x in a.get("source_list") or []]
+            caps = ["onoff"] + (["volume"] if "volume_level" in a or dev["kind"] == "speaker" else []) + (["mute"] if "is_volume_muted" in a else []) + ["playback"] + (["source"] if sources else [])
+            return Device(**dev, on=state not in ("off", "standby"), playing=state == "playing",
+                          media=a.get("media_title") or a.get("app_name") or a.get("source"),
                           volume=round((a.get("volume_level") or 0) * 100) if a.get("volume_level") is not None else None,
-                          capabilities=["onoff", "volume", "playback"])
+                          muted=a.get("is_volume_muted"), source=a.get("source"), sources=sources, capabilities=caps)
         if domain == "vacuum":
             return Device(**dev, on=state == "cleaning", media=state.title(), battery=a.get("battery_level"),
                           actions=[{"id": "clean", "label": "Clean"}, {"id": "dock", "label": "Dock"}], capabilities=["actions"])
         return Device(**dev, media=state, capabilities=[])
 
     def names(self) -> dict[str, str]:
-        return {f"ha:{eid}": self.name(eid) for eid in self.states if self.is_device(eid) and self._brand_of(eid) in self.moved}
+        return {i: self._device_name(e[0]) if e[0].split(".", 1)[0] not in CONTROL_DOMAINS else self.name(e[0]) for i, e in self._groups().items()}
 
     async def set_state(self, device_id: str, state: StateIn) -> None:
         eid = device_id.split(":", 1)[1]
         domain = eid.split(".", 1)[0]
         if eid not in self.states:
             raise HubError(404, "Unknown Home Assistant entity")
+        if state.control:
+            return await self._control(device_id, state.control, state.value)
         if domain == "lock":
             if state.locked is None:
                 raise HubError(400, "Locks lock or unlock.")
@@ -385,6 +484,12 @@ class HomeAssistant(Adapter):
             return await self.call_service("vacuum", "start" if state.action == "clean" else "return_to_base", eid)
         if domain == "media_player" and state.volume is not None:
             return await self.call_service("media_player", "volume_set", eid, {"volume_level": state.volume / 100})
+        if domain == "media_player" and state.source:
+            if state.source not in ((self.states[eid].get("attributes") or {}).get("source_list") or []):
+                raise HubError(400, "That isn't one of its inputs.")
+            return await self.call_service("media_player", "select_source", eid, {"source": state.source})
+        if domain == "media_player" and state.muted is not None:
+            return await self.call_service("media_player", "volume_mute", eid, {"is_volume_muted": state.muted})
         if domain == "media_player" and state.playback:
             return await self.call_service("media_player", {"play": "media_play", "pause": "media_pause", "next": "media_next_track",
                                                             "previous": "media_previous_track"}[state.playback], eid)
@@ -394,6 +499,31 @@ class HomeAssistant(Adapter):
             return await self.call_service(domain if domain in ("light", "switch", "fan", "media_player") else "homeassistant",
                                            "turn_on" if state.on else "turn_off", eid)
         raise HubError(400, "Home Assistant devices can't do that from the hub; use the HA app.")
+
+    async def _control(self, device_id: str, control: str, value: Any) -> None:
+        """One of a device's extra controls. Only entities that belong to this device, and never a lock."""
+        if control not in (self._groups().get(device_id) or []) \
+                or control.split(".", 1)[0] not in ("select", "number", "button", "remote", "input_boolean"):
+            raise HubError(404, "That control isn't on this device.")
+        dom, a = control.split(".", 1)[0], (self.states[control].get("attributes") or {})
+        if dom == "select":
+            if value not in (a.get("options") or []):
+                raise HubError(400, "Pick one of the options.")
+            return await self.call_service("select", "select_option", control, {"option": value})
+        if dom == "number":
+            try:
+                v = float(value)
+            except (TypeError, ValueError) as exc:
+                raise HubError(400, "A number, please.") from exc
+            lo, hi = a.get("min"), a.get("max")
+            if lo is not None and v < lo or hi is not None and v > hi:
+                raise HubError(400, f"Between {lo} and {hi}.")
+            return await self.call_service("number", "set_value", control, {"value": v})
+        if dom == "button":
+            return await self.call_service("button", "press", control)
+        if not isinstance(value, bool):
+            raise HubError(400, "On or off.")
+        return await self.call_service(dom, "turn_on" if value else "turn_off", control)
 
     async def status(self) -> dict:
         cfg = self.config

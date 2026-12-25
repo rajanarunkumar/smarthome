@@ -14,7 +14,9 @@ const view = $("#view");
 const sheet = $("#sheet");
 const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 const DAY_LABEL = { mon: "Mon", tue: "Tue", wed: "Wed", thu: "Thu", fri: "Fri", sat: "Sat", sun: "Sun" };
-const BRAND = { kasa: "Kasa", hue: "Hue", sonos: "Sonos", lg: "LG", govee: "Govee", thinq: "LG ThinQ", dyson: "Dyson", ecovacs: "Ecovacs", pentair: "Pentair", schlage: "Schlage", smt: "Smart Meter Texas", water: "My Water Advisor", rainbird: "Rain Bird", ring: "Ring", nest: "Nest", lennox: "Lennox", tuya: "Smart Life", hub: "Hub" };
+const BRAND = { cast: "Chromecast", braviatv: "Sony Bravia", samsungtv: "Samsung TV", androidtv_remote: "Android TV", apple_tv: "Apple TV",
+  wiim: "WiiM", dlna_dmr: "DLNA", homekit_controller: "HomeKit", matter: "Matter", ipp: "Printer", upnp: "Router", backup: "Home Assistant backup",
+  ha: "Home Assistant", webostv: "LG TV", kasa: "Kasa", hue: "Hue", sonos: "Sonos", lg: "LG", govee: "Govee", thinq: "LG ThinQ", dyson: "Dyson", ecovacs: "Ecovacs", pentair: "Pentair", schlage: "Schlage", smt: "Smart Meter Texas", water: "My Water Advisor", rainbird: "Rain Bird", ring: "Ring", nest: "Nest", lennox: "Lennox", tuya: "Smart Life", hub: "Hub" };
 // These brands have no rename API, so the hub keeps the name.
 const HUB_NAMED = new Set(["govee", "lg", "thinq", "dyson", "ecovacs", "pentair", "schlage", "smt", "water", "rainbird", "ring", "nest", "lennox", "tuya"]);
 
@@ -210,7 +212,7 @@ function deviceSub(d) {
   else if (d.kind === "tv") parts.push(d.on ? (d.media ? `On · ${d.media}` : "On") : "Off");
   else if (d.kind === "blind") parts.push(d.media || (d.on ? "Open" : "Closed"));
   else if (["doorbell", "camera"].includes(d.kind)) parts.push([d.media, d.battery != null && d.battery <= 25 ? `battery ${d.battery}%` : ""].filter(Boolean).join(" · "));
-  else if (["appliance", "purifier", "pool", "meter", "sprinkler", "thermostat"].includes(d.kind)) parts.push(d.media || (d.on == null ? "Idle" : d.on ? "On" : "Off"));
+  else if (["appliance", "purifier", "pool", "meter", "sprinkler", "thermostat", "sensor"].includes(d.kind)) parts.push(d.media || (d.on == null ? "Idle" : d.on ? "On" : "Off"));
   else if (d.kind === "lock") parts.push([d.media, d.battery != null && d.battery <= 25 ? `battery ${d.battery}%` : ""].filter(Boolean).join(" · "));
   else if (d.kind === "vacuum") parts.push([d.media, d.battery != null ? `${d.battery}% battery` : ""].filter(Boolean).join(" · "));
   else if (d.on && d.brightness) parts.push(`${d.brightness}%`);
@@ -241,6 +243,7 @@ const ICON_PATHS = {
   chevron: '<path d="m9 6 6 6-6 6"/>',
 };
 ICON_PATHS.dimmer = ICON_PATHS.light;
+ICON_PATHS.sensor = ICON_PATHS.meter || ICON_PATHS.power;
 function icon(name, cls = "ic") {
   return `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICON_PATHS[name] || ICON_PATHS.power}</svg>`;
 }
@@ -483,6 +486,12 @@ function openDevice(id) {
       <input type="range" id="f-level" min="1" max="${d.level_max ?? 10}" value="${d.level ?? 5}"></label>` : ""}
     ${d.details.length ? `<div class="field"><span>${d.kind === "sprinkler" ? "Programs on the controller" : "Readings"}</span><div class="card">${d.details.map((x) => `
       <div class="row"><span class="main"><span class="name small">${esc(x.label)}</span></span><span class="sub-value">${esc(x.value)}</span></div>`).join("")}</div></div>` : ""}
+    ${d.controls?.length ? `<div class="field"><span>Controls</span><div class="card">${d.controls.map((c) => `
+      <div class="row"><span class="main"><span class="name small">${esc(c.label)}</span></span>${
+        c.type === "select" ? `<select data-ctl="${esc(c.id)}" aria-label="${esc(c.label)}">${c.options.map((o) => `<option ${o === c.value ? "selected" : ""}>${esc(o)}</option>`).join("")}</select>`
+        : c.type === "number" ? `<input type="number" data-ctl="${esc(c.id)}" aria-label="${esc(c.label)}" value="${esc(c.value ?? "")}" ${c.min != null ? `min="${c.min}"` : ""} ${c.max != null ? `max="${c.max}"` : ""} ${c.step != null ? `step="${c.step}"` : ""}>${c.unit ? ` <span class="sub">${esc(c.unit)}</span>` : ""}`
+        : c.type === "button" ? `<button class="pill" data-ctl-press="${esc(c.id)}">Press</button>`
+        : `<span class="switch"><input type="checkbox" data-ctl="${esc(c.id)}" aria-label="${esc(c.label)}" ${c.value ? "checked" : ""}><span></span></span>`}</div>`).join("")}</div></div>` : ""}
     ${d.battery != null ? `<p class="note">Battery ${d.battery}%</p>` : ""}
     ${caps.has("brightness") ? `<label class="field"><span>Brightness <b id="f-bri-v">${d.brightness ?? 100}%</b></span>
       <input type="range" id="f-bri" min="1" max="100" value="${d.brightness ?? 100}"></label>` : ""}
@@ -526,6 +535,9 @@ function openDevice(id) {
     send({ volume: Number(e.target.value) });
   });
   $("#f-mute", sheet)?.addEventListener("change", (e) => send({ muted: e.target.checked }));
+  sheet.querySelectorAll("[data-ctl]").forEach((el) => el.addEventListener("change", () =>
+    send({ control: el.dataset.ctl, value: el.type === "checkbox" ? el.checked : el.type === "number" ? Number(el.value) : el.value })));
+  sheet.querySelectorAll("[data-ctl-press]").forEach((el) => el.addEventListener("click", () => send({ control: el.dataset.ctlPress })));
   const fav = $("#f-fav", sheet);
   if (fav) {
     api("GET", `/api/devices/${encodeURIComponent(id)}/favorites`).then((list) => {
