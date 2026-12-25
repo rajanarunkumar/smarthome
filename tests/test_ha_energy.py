@@ -76,3 +76,24 @@ def test_nothing_when_home_assistant_is_offline():
     ha = FakeHa()
     ha.connected = False
     assert asyncio.run(HaEnergy(ha, db(), Settings()).sync())["ok"] is False and ha.calls == []
+
+
+def test_electricity_cost_uses_paid_and_free_hour_prices_and_joins_the_grid_source():
+    from datetime import datetime as dt
+    ha, store = FakeHa(), db()          # 1 kWh an hour from midnight to 9 AM
+
+    def price(t: dt):                   # free 8 PM–4 AM: 5¢ delivery only; paid: 20¢; $0.01 an hour fixed
+        return (5.0 if t.hour < 4 else 20.0), 0.01
+    asyncio.run(HaEnergy(ha, store, Settings(), price=price).sync())
+    [cost] = imports(ha, "electricity_cost")
+    assert cost["metadata"]["unit_of_measurement"] == "USD"
+    assert cost["stats"][0]["sum"] == 0.06                                   # 1 kWh × 5¢ + 1¢
+    assert cost["stats"][-1]["sum"] == round(4 * 0.06 + 6 * 0.21, 4)        # 4 free hours, 6 paid
+    assert ha.prefs["energy_sources"][0]["stat_cost"] == "smarthome:electricity_cost"
+
+
+def test_cost_is_added_to_a_grid_source_the_hub_set_up_earlier():
+    ours = {"energy_sources": [{"type": "grid", "stat_energy_from": "smarthome:electricity", "stat_cost": None}], "device_consumption": []}
+    ha = FakeHa(prefs=ours)
+    out = asyncio.run(HaEnergy(ha, db(), Settings(), price=lambda t: (10.0, 0)).sync())
+    assert "electricity cost" in out["dashboard"] and ha.prefs["energy_sources"][0]["stat_cost"] == "smarthome:electricity_cost"

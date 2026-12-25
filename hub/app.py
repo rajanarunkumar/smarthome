@@ -125,7 +125,7 @@ class Hub:
         self.camera = Camera(self.secrets, self.store.db, data_dir() / "camera", jobs=self.jobs)
         self.ha_setup = HaSetup(self.ha)
         self.ha_control = HaControl(self.ha, self.secrets)
-        self.ha_energy = HaEnergy(self.ha, self.store.db, self.secrets)
+        self.ha_energy = HaEnergy(self.ha, self.store.db, self.secrets, price=lambda t: electricity_price(self, t))
         self.ha.on_change = lambda eid, old, new: self.device_cache.invalidate("ha")
         self.apply_migration()
         self.lennox.idle = lambda: not self.in_use()
@@ -1982,6 +1982,31 @@ async def energy(request: Request, days: int = 28):
 
 
 DEFAULT_TARIFF = {"free_start": 20, "free_end": 4, "energy_cents": None, "delivery_cents": None, "monthly_fee": None}
+
+
+def electricity_price(hub, t) -> tuple[float, float] | None:
+    """(¢ per kWh, $ fixed per hour) at local time t, for the Energy dashboard's cost: the TXU bill covering that
+    day, else the latest bill, with prices set in Settings on top. None without prices."""
+    from .bills import tariff_from
+    from .pool import in_free
+    day = t.date().isoformat()
+    bills = getattr(hub, "_bills_cache", None)
+    if bills is None or bills[0] < time.monotonic() - 300:
+        hub._bills_cache = bills = (time.monotonic(), hub.bills.all())
+    bill = next((b for b in bills[1] if (b.get("period_start") or "") <= day <= (b.get("period_end") or "")), None)
+    if bill is None:
+        tariff = tariff_of(hub)
+    else:
+        manual = {k: v for k, v in (hub.secrets.get("tariff") or {}).items() if v is not None}
+        tariff = {**DEFAULT_TARIFF, **tariff_from(bill), **manual}
+    energy, delivery = tariff.get("energy_cents"), tariff.get("delivery_cents")
+    if energy is None or delivery is None:
+        return None
+    night = tariff.get("night_delivery_cents", delivery)
+    fees = 1 + (tariff.get("fees_pct") or 0) / 100
+    free = in_free(t, (int(tariff.get("free_start", 20)), int(tariff.get("free_end", 4))))
+    cents = (night if free else energy + delivery) * fees
+    return cents, (tariff.get("monthly_fee") or 0) * 12 / 8766
 
 
 def tariff_of(hub) -> dict:
