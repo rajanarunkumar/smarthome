@@ -21,10 +21,10 @@ const GROUPS = {
     }, on: () => false, warn: (l) => l.some((d) => d.kind === "lock" && (!d.online || !d.on)) },
   media: { label: "Media", icon: "speaker", has: (d) => d.kind === "speaker" || d.kind === "tv", off: "All off", status: (l) => { const n = l.filter(isActive).length; return n ? `${n} on` : "Off"; }, on: (l) => l.some(isActive) },
 };
-const groupDevices = (key) => state.devices.filter((d) => GROUPS[key].has(d) && !d.members?.length);
-const speakerGroups = () => state.devices.filter((d) => d.members?.length);
+const groupDevices = (key) => state.devices.filter((d) => GROUPS[key].has(d) && !d.group);
+const speakerGroups = () => state.devices.filter((d) => d.group);
 const speakerGroupsHtml = () => speakerGroups().length ? `<section class="room"><div class="room-head"><h2>Speaker groups</h2></div><div class="tile-grid">${speakerGroups().map(deviceTile).join("")}</div></section>` : "";
-const roomless = () => state.devices.filter((d) => d.room_id == null && !isReadout(d) && !d.members?.length);
+const roomless = () => state.devices.filter((d) => d.room_id == null && !isReadout(d) && !d.group);
 function roomlessHtml() {
   const l = roomless();
   return l.length ? `<div class="card attention"><div class="row rec"><span class="status status-warning" aria-hidden="true">!</span>
@@ -42,6 +42,20 @@ function groupChipsHtml() {
   return `<div class="group-chips">${chips}</div>`;
 }
 
+const groupsFound = (apps) => apps.map((a) => `${a.app}: ${!a.connected ? "not connected in Home Assistant" : a.groups.length ? a.groups.join(", ") : "no groups found"}`).join(" · ");
+view.addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-groups-sync]");
+  if (!b) return;
+  b.disabled = true; b.textContent = "Syncing…";
+  try {
+    const r = await api("POST", "/api/speaker-groups/sync", undefined, { timeout: 60000 });
+    await loadDevices();
+    if (state.tab === "group") renderGroup();
+    toast(groupsFound(r.apps));
+  } catch (err) { toast(err.message); }
+  if (b.isConnected) { b.disabled = false; b.textContent = "Sync"; }
+});
+
 function openGroup(key) { state.group = key; switchTab("group"); }
 
 function renderGroup() {
@@ -54,7 +68,8 @@ function renderGroup() {
       ${g.off ? `<button class="pill" data-group-off="${state.group}" ${g.on(list) ? "" : "disabled"}>${g.off}</button>` : ""}
       ${open.length ? `<button class="pill primary" data-lock-all>Lock all</button>` : ""}
       ${state.group === "climate" ? `<button class="pill" data-go="insights:hvac">Heating and cooling insights</button>` : ""}</div>
-    ${state.group === "media" ? speakerGroupsHtml() : ""}
+    ${state.group === "media" ? `${speakerGroupsHtml()}<div class="card groups-sync"><div class="row"><span class="main"><span class="name small">Google Home and Alexa groups</span>
+      <span class="sub wrap" id="groups-found">Make them in those apps; they show here.</span></span><button class="pill small" data-groups-sync>Sync</button></div></div>` : ""}
     ${rooms.map(([name, l]) => `<section class="room"><div class="room-head"><h2>${esc(name)}</h2></div><div class="tile-grid">${l.map(deviceTile).join("")}</div></section>`).join("")}${errorsHtml()}`);
 }
 

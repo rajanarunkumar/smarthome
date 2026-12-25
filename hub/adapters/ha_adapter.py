@@ -63,6 +63,12 @@ HUB_TO_HVAC = {"HEAT": "heat", "COOL": "cool", "HEATCOOL": "heat_cool", "OFF": "
 BACKOFF_MAX = 300
 
 
+# Speaker groups made in the Google Home and Alexa apps: the integrations that bring them, and how they mark a group.
+GROUP_APPS = {"Google Home": ("cast",), "Alexa": ("alexa_devices", "alexa_media")}
+ALEXA_GROUP_TYPE = "A3C9PE6TNYLTCH"
+CAN_TURN_OFF, CAN_STOP = 256, 4096           # media_player supported_features
+
+
 def norm(name: str | None) -> str:
     return re.sub(r"[^a-z0-9]", "", (name or "").lower())
 
@@ -328,6 +334,45 @@ class HomeAssistant(Adapter):
         a = (self.states.get(entity_id) or {}).get("attributes") or {}
         return entity_id.startswith("media_player.") and isinstance(a.get("entity_id"), list)
 
+    def group_app(self, entity_id: str) -> str | None:
+        """Where a speaker group was made, or None for anything that isn't one."""
+        if self._speaker_group(entity_id):
+            return "Home Assistant"
+        if not entity_id.startswith("media_player."):
+            return None
+        platform = self.platform(entity_id)
+        reg = self.devices_reg.get((self.entities.get(entity_id) or {}).get("device_id")) or {}
+        model = (reg.get("model") or "").lower()
+        if platform == "cast" and model == "google cast group":
+            return "Google Home"
+        if platform in GROUP_APPS["Alexa"] and (reg.get("model_id") == ALEXA_GROUP_TYPE or model == "speaker group"):
+            return "Alexa"
+        return None
+
+    def speaker_groups(self) -> list[dict]:
+        """Per app: whether Home Assistant is connected to it, and the groups it brings."""
+        out = []
+        for app, platforms in GROUP_APPS.items():
+            players = [e for e in self.states if e.startswith("media_player.") and self.platform(e) in platforms]
+            out.append({"app": app, "connected": any(self.platform(e) in platforms for e in self.entities),
+                        "groups": sorted(self.name(e) for e in players if self.group_app(e) and self._shown_here(e))})
+        return out
+
+    async def sync_speaker_groups(self, wait: float = 20) -> list[dict]:
+        """Have Home Assistant read the Google and Alexa speakers again, so a group made a moment ago appears."""
+        for platforms in GROUP_APPS.values():
+            for platform in platforms:
+                eid = next((e for e in self.entities if self.platform(e) == platform and not self.entities[e].get("disabled_by")), None)
+                if eid:
+                    await self.call_service("homeassistant", "reload_config_entry", eid)
+        end = time.monotonic() + wait
+        while time.monotonic() < end:         # Google speakers are found again one by one
+            await asyncio.sleep(min(2, wait))
+            if all(g["groups"] for g in self.speaker_groups() if g["connected"]):
+                break
+        self._schedule_registry_reload()
+        return self.speaker_groups()
+
     def _shown_here(self, entity_id: str) -> bool:
         brand = self._brand_of(entity_id)
         return self._shown(entity_id) and (brand is None or brand in self.moved or brand not in self.served_by_hub())
@@ -506,8 +551,10 @@ class HomeAssistant(Adapter):
             playing, media = state == "playing", a.get("media_title") or a.get("app_name") or a.get("source")
             if self._speaker_group(eid):          # HA says only "on" when some of them play
                 n = sum((self.states.get(m) or {}).get("state") == "playing" for m in a["entity_id"])
-                dev.update(kind="speaker", members=[f"ha:{m}" for m in a["entity_id"]])
+                dev.update(kind="speaker", group="Home Assistant", members=[f"ha:{m}" for m in a["entity_id"]])
                 playing, media = n > 0, f"{n} of {len(a['entity_id'])} speakers" if n else f"{len(a['entity_id'])} speakers"
+            elif app := self.group_app(eid):
+                dev.update(kind="speaker", group=app)
             caps = ["onoff"] + (["volume"] if "volume_level" in a or dev["kind"] == "speaker" else []) + (["mute"] if "is_volume_muted" in a else []) + ["playback"] + (["source"] if sources else [])
             return Device(**dev, on=state not in ("off", "standby"), playing=playing, media=media,
                           volume=round((a.get("volume_level") or 0) * 100) if a.get("volume_level") is not None else None,
@@ -561,6 +608,10 @@ class HomeAssistant(Adapter):
                                                             "previous": "media_previous_track"}[state.playback], eid)
         if state.brightness is not None and domain == "light":
             return await self.call_service("light", "turn_on", eid, {"brightness_pct": state.brightness})
+        if domain == "media_player" and state.on is False:         # an Alexa speaker can't be turned off, only stopped
+            can = (self.states[eid].get("attributes") or {}).get("supported_features") or 0
+            if can & CAN_STOP and not can & CAN_TURN_OFF:
+                return await self.call_service("media_player", "media_stop", eid)
         if state.on is not None:
             return await self.call_service(domain if domain in ("light", "switch", "fan", "media_player") else "homeassistant",
                                            "turn_on" if state.on else "turn_off", eid)

@@ -309,7 +309,7 @@ function errorsHtml() {
 
 // ---------- rooms ----------
 function deviceSub(d) {
-  const parts = [BRAND[d.brand] || d.brand];
+  const parts = [d.group ? `${d.group} group` : BRAND[d.brand] || d.brand];
   if (!d.online) parts.push("Not responding");
   else if (d.kind === "speaker") parts.push(d.playing ? (d.media ? `Playing ${d.media}` : "Playing") : "Paused");
   else if (d.kind === "tv") parts.push(d.on ? (d.media ? `On · ${d.media}` : "On") : "Off");
@@ -497,7 +497,7 @@ function renderRooms() {
   if (state.tab === "group") return renderGroup();
   const groups = state.rooms.map((r) => ({ room: r, devices: state.devices.filter((d) => d.room_id === r.id) }));
   const readouts = state.devices.filter((d) => d.room_id == null && isReadout(d));
-  const unassigned = state.devices.filter((d) => d.room_id == null && !isReadout(d) && !d.members?.length);
+  const unassigned = state.devices.filter((d) => d.room_id == null && !isReadout(d) && !d.group);
   const section = (title, devices, roomId) => {
     const on = devices.filter(isActive).length;
     const canPower = devices.some((d) => d.capabilities.includes("onoff"));
@@ -672,7 +672,7 @@ view.addEventListener("click", async (e) => {
   if (roomBtn) {
     const on = roomBtn.dataset.on === "true";
     const roomId = Number(roomBtn.dataset.roomPower);
-    const targets = state.devices.filter((d) => d.room_id === roomId && d.online && d.kind !== "lock" && !d.members?.length && d.capabilities.includes("onoff"));
+    const targets = state.devices.filter((d) => d.room_id === roomId && d.online && d.kind !== "lock" && !d.group && d.capabilities.includes("onoff"));
     const before = targets.map((d) => isActive(d));
     targets.forEach((d) => setDeviceOn(d, on));
     renderRooms();

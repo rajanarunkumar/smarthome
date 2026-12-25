@@ -131,7 +131,7 @@ class RoomsOut:
         names = {r["id"]: r["name"] for r in self.hub.store.rooms()}
         rooms = self.hub.store.room_map()
         return {i: names[rooms[i]] for i, d in self.hub.last_devices.items()
-                if i.startswith("ha:") and not d.members and rooms.get(i) in names}
+                if i.startswith("ha:") and not d.group and rooms.get(i) in names}
 
     def _hue_device(self, device_id: str) -> str | None:
         ha = self.hub.ha
@@ -240,7 +240,7 @@ class RoomsOut:
 
     async def _send_ha(self, ids: list[str], want: dict[str, str], sent: dict, failed: list, back: dict) -> None:
         ha = self.hub.ha
-        ids = [i for i in ids if i.startswith("ha:") and i in self.hub.last_devices and not self.hub.last_devices[i].members]
+        ids = [i for i in ids if i.startswith("ha:") and i in self.hub.last_devices and not self.hub.last_devices[i].group]
         siblings: dict[str, set[str | None]] = {}        # one HA device can be several here (a two-gang switch)
         for i in self.hub.last_devices:
             if i.startswith("ha:"):

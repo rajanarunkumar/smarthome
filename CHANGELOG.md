@@ -19,7 +19,11 @@ When opening a pull request to `main`, add a new section at the top. The version
 - **Sunrise and sunset** for schedules run by this hub, up to 2 hours before or after.
 - Schedules made here can be edited; before, they had to be deleted and made again.
 
+- **Speaker groups made in the Google Home and Alexa apps** show as groups, beside the ones made in Home Assistant. Media →
+  Sync has Home Assistant look for new ones.
+
 ### Changed
+- Turning off an Alexa speaker stops what it plays; Home Assistant can't turn those off.
 - **Update the hub** lists previews (branches with something newer than what's running) at the top, by version. While
   the hub ran a release, the branches were folded away and easy to miss. Previews, releases and branches start closed;
   tap one to read it. Whole sections fold too, and the hub remembers which.

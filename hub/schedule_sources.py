@@ -609,7 +609,7 @@ class LennoxWeek(Source):
                 continue
             sched = system.getSchedule(sid)
             week: dict[int, list] = {}
-            for p in sched.periods if sched else []:
+            for p in getattr(sched, "_periods", None) or []:      # the library has no public list of them
                 if p.enabled and p.startTime is not None:
                     week.setdefault(int(p.startTime) // 86400, []).append((int(p.startTime) % 86400 // 60, p.hsp, p.csp))
             if not week:

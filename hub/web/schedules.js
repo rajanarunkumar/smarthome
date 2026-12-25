@@ -195,7 +195,7 @@ function openScheduleEditor(s = null, { copy = null, kind = null } = {}) {
     const box = $("#s-devs", sheet);
     if (!box) return;
     sheet.querySelectorAll("#s-kind button").forEach((b) => b.classList.toggle("on", b.dataset.k === sel));
-    const list = state.devices.filter((d) => picked.has(d.id) || PICKABLE[sel]?.(d) && !d.members?.length);
+    const list = state.devices.filter((d) => picked.has(d.id) || PICKABLE[sel]?.(d) && !d.group);
     const groups = new Map();
     for (const d of list) { const r = state.rooms.find((x) => x.id === d.room_id)?.name || "No room"; groups.set(r, [...(groups.get(r) || []), d]); }
     box.innerHTML = [...groups].sort(([x], [y]) => (x === "No room") - (y === "No room") || x.localeCompare(y)).map(([r, ds]) => `<details class="pick-room" ${ds.some((d) => picked.has(d.id)) || groups.size < 4 ? "open" : ""}>

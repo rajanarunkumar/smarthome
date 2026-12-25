@@ -233,12 +233,16 @@ def test_sprinklers_pool_and_thermostat(hub):
     p = asyncio.run(src.PoolPump(hub).schedules())[0]
     assert (p.trigger.time, p.summary, p.open) == ("22:00", "Skim at 40 gpm until 1:00 AM", "pool")
     period = lambda sec, h, c: N(enabled=True, startTime=sec, hsp=h, csp=c)  # noqa: E731
-    week = N(name="Winter", periods=[period(d * 86400 + m * 60, h, 78) for d in range(7) for m, h in ((360, 70), (1320, 65))])
+    from lennoxs30api.lennox_schedule import lennox_schedule      # the library's own class: its field names, not ours
+    week = lennox_schedule(2)
+    week.name = "Winter"
+    for i, (d, (m, h)) in enumerate((d, x) for d in range(7) for x in ((360, 70), (1320, 65))):
+        vars(week.getOrCreatePeriod(i)).update(vars(period(d * 86400 + m * 60, h, 78)))
     system, zone = N(getSchedule=lambda i: week), N(id=0, scheduleId=2)
     hub.lennox = N(active=True, _api=1, _zones=lambda api: [(system, zone)], _hub_id=lambda s, z: "lennox:1:0")
     got = asyncio.run(src.LennoxWeek(hub).schedules())
     assert [(s.trigger.time, s.summary) for s in got] == [("06:00", "Heat to 70° / cool to 78°"), ("22:00", "Heat to 65° / cool to 78°")]
-    week.periods.pop()
+    week._periods.pop()
     assert "differ" in asyncio.run(src.LennoxWeek(hub).schedules())[0].detail[0]
     zone.scheduleId = 16
     assert asyncio.run(src.LennoxWeek(hub).schedules()) == []
