@@ -16,7 +16,7 @@ const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 const DAY_LABEL = { mon: "Mon", tue: "Tue", wed: "Wed", thu: "Thu", fri: "Fri", sat: "Sat", sun: "Sun" };
 const BRAND = { cast: "Chromecast", braviatv: "Sony Bravia", samsungtv: "Samsung TV", androidtv_remote: "Android TV", apple_tv: "Apple TV",
   wiim: "WiiM", dlna_dmr: "DLNA", homekit_controller: "HomeKit", matter: "Matter", ipp: "Printer", upnp: "Router", backup: "Home Assistant backup",
-  ha: "Home Assistant", webostv: "LG TV", kasa: "Kasa", hue: "Hue", sonos: "Sonos", lg: "LG", govee: "Govee", thinq: "LG ThinQ", dyson: "Dyson", ecovacs: "Ecovacs", pentair: "Pentair", schlage: "Schlage", smt: "Smart Meter Texas", water: "My Water Advisor", atmos: "Atmos Energy", rainbird: "Rain Bird", ring: "Ring", nest: "Nest", lennox: "Lennox", tuya: "Smart Life", hub: "Hub" };
+  ha: "Home Assistant", webostv: "LG TV", kasa: "Kasa", hue: "Hue", sonos: "Sonos", lg: "LG", govee: "Govee", thinq: "LG ThinQ", dyson: "Dyson", ecovacs: "Ecovacs", pentair: "Pentair", schlage: "Schlage", smt: "Smart Meter Texas", water: "My Water Advisor", atmos: "Atmos Energy", leviton: "Leviton", rainbird: "Rain Bird", ring: "Ring", nest: "Nest", lennox: "Lennox", tuya: "Smart Life", hub: "Hub" };
 // These brands have no rename API, so the hub keeps the name.
 const HUB_NAMED = new Set(["govee", "lg", "thinq", "dyson", "ecovacs", "pentair", "schlage", "smt", "water", "rainbird", "ring", "nest", "lennox", "tuya"]);
 
@@ -1040,6 +1040,7 @@ function renderSettings() {
   const smt = state.status?.smt || {};
   const water = state.status?.water || {};
   const atmos = state.status?.atmos || {};
+  const leviton = state.status?.leviton || {};
   const rainbird = state.status?.rainbird || {};
   const ring = state.status?.ring || {};
   const nest = state.status?.nest || {};
@@ -1186,6 +1187,14 @@ function renderSettings() {
       "Daily gas use from the <b>Atmos Energy Account Center</b>, for the Gas insights. The hub signs in like the website and only reads. Daily figures need a wireless meter.",
       `${atmos.days ?? 0} day(s) of gas${atmos.error ? ` · ${esc(atmos.error)}` : ""}`, "atmos")}
 
+    ${accountCard("Leviton switches", leviton, `
+      <div class="row key-row"><input type="email" id="leviton-email" placeholder="My Leviton email" autocomplete="off">
+        <input type="password" id="leviton-pw" placeholder="Password" autocomplete="off">
+        <input type="text" id="leviton-code" placeholder="Verification code (if Leviton sent one)" inputmode="numeric" autocomplete="one-time-code" maxlength="12">
+        <button class="pill primary" id="leviton-on">Connect</button></div>`,
+      "Each Decora Smart switch and dimmer's energy use (kWh), the figures the My Leviton app shows under Energy Trends. Home Assistant keeps controlling the switches; the hub only reads energy.",
+      `${leviton.switches ?? 0} switch(es)${leviton.error ? ` · ${esc(leviton.error)}` : ""}`, "leviton")}
+
     ${govee.account ? "" : `<div class="section-title"><span>Found automatically</span></div>
     <div class="card"><div class="row"><div class="main"><span class="name">Govee</span><span class="sub wrap">${count("govee")} light(s). Without the account, a light only shows up after you turn on <b>LAN Control</b> for it in the Govee app.</span></div></div></div>`}
 
@@ -1254,6 +1263,8 @@ function renderSettings() {
     (r) => `Smart Meter Texas connected: ${r.devices} meter(s)`);
   accountButton("#atmos-on", () => api("POST", "/api/atmos/account", { username: val("#atmos-user"), password: $("#atmos-pw").value, account: val("#atmos-acct") || null }),
     (r) => `Atmos Energy connected: ${r.days} day(s) this billing period. Fetching about two years of history…`);
+  accountButton("#leviton-on", () => api("POST", "/api/leviton/account", { email: val("#leviton-email"), password: $("#leviton-pw").value, code: val("#leviton-code") || null }),
+    (r) => `Leviton connected: ${r.switches} switch(es). Fetching about two months of energy…`);
   accountButton("#water-on", () => api("POST", "/api/water/account", { username: val("#water-user"), password: $("#water-pw").value }),
     (r) => `My Water Advisor connected: ${r.devices} meter(s)`);
   $("#pentair-raw")?.addEventListener("click", async () => {
@@ -1316,7 +1327,7 @@ function renderSettings() {
     try { location.href = (await api("POST", "/api/nest/link")).url; }
     catch (err) { toast(err.message); e.target.disabled = false; }
   });
-  for (const b of ["dyson", "pentair", "smt", "water", "atmos", "rainbird", "ring", "nest", "lennox"]) accountButton(`#${b}-off`, () => api("DELETE", `/api/${b}/account`), () => `${BRAND[b]} disconnected`);
+  for (const b of ["dyson", "pentair", "smt", "water", "atmos", "leviton", "rainbird", "ring", "nest", "lennox"]) accountButton(`#${b}-off`, () => api("DELETE", `/api/${b}/account`), () => `${BRAND[b]} disconnected`);
   accountButton("#govee-off", () => api("DELETE", "/api/govee/account"), () => "Govee account disconnected");
   accountButton("#thinq-off", () => api("DELETE", "/api/thinq/account"), () => "LG ThinQ disconnected");
   $("#add-room").addEventListener("click", async () => {
@@ -1333,14 +1344,14 @@ const SETTINGS_GROUPS = [
   ["Account", ["Account"]],
   ["Home", ["Home Assistant", "Rooms"]],
   ["Devices", ["Govee account", "Found automatically", "LG ThinQ appliances", "Dyson", "Ring", "Lennox iComfort", "Nest thermostat", "Pentair", "Rain Bird", "Camera"]],
-  ["Utilities", ["Smart Meter Texas", "McKinney water", "Atmos Energy gas"]],
+  ["Utilities", ["Smart Meter Texas", "McKinney water", "Atmos Energy gas", "Leviton switches"]],
   ["Assistant and AI", ["Ask Home (chat)", "Local AI", "Photo analysis (optional)"]],
   ["Data", ["Backup to your S3 bucket", "Replica hubs", "Stored on this Mac"]],
 ];
 const SETTINGS_LABEL = { "Govee account": "Govee", "Found automatically": "Govee (found on the network)", "LG ThinQ appliances": "LG ThinQ",
   "Nest thermostat": "Nest", "Photo analysis (optional)": "Photo analysis", "Backup to your S3 bucket": "Backup", "Ask Home (chat)": "Ask Home",
   "Stored on this Mac": "Stored on this Mac", "McKinney water": "McKinney water", "Atmos Energy gas": "Atmos Energy gas" };
-const SETTINGS_ERR = { Ring: "ring", "Lennox iComfort": "lennox", "Nest thermostat": "nest", "Atmos Energy gas": "atmos", "Rain Bird": "rainbird" };
+const SETTINGS_ERR = { Ring: "ring", "Lennox iComfort": "lennox", "Nest thermostat": "nest", "Atmos Energy gas": "atmos", "Leviton switches": "leviton", "Rain Bird": "rainbird" };
 const GROUP_HUE = { Account: 210, Home: 28, Devices: 265, Utilities: 145, "Assistant and AI": 320, Data: 190, Hub: 0 };
 
 function panelStatus(title, panel) {

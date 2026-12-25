@@ -41,6 +41,8 @@ from .ha_energy import HaEnergy
 from .gas import GasStore, build_gas, plausible
 from .ha_setup import HaSetup
 from .adapters.atmos_adapter import AtmosAdapter
+from .adapters.leviton_adapter import LevitonAdapter
+from .leviton import LevitonStore, match as leviton_match, summary as leviton_summary
 from .adapters.water_adapter import WaterAdvisorAdapter
 from .auth import SESSION_COOKIE, Auth
 from .cache import LoadingCache
@@ -79,7 +81,7 @@ CATCH_UP_MAX_DAYS = 90        # after a long stop, fetch at most this far back i
 COLLECT_SECONDS = 4 * 3600
 RECORD_SECONDS = 120          # thermostats (in memory, no network) and, while in use, everything cached
 IDLE_RECORD_SECONDS = 600     # other brands that feed insights, while nobody uses the app
-CLOUD_BRANDS = {"thinq", "pentair", "smt", "water", "ring", "nest", "govee", "atmos"}
+CLOUD_BRANDS = {"thinq", "pentair", "smt", "water", "ring", "nest", "govee", "atmos", "leviton"}
 CLOUD_WARM_SECONDS = 60
 INSIGHT_BRANDS = {"ha", "govee", "thinq", "pentair", "dyson", "lennox", "nest"}
 FREE_BRANDS = {"lennox", "ha"}      # state already in memory (Lennox keeps its own connection): reading it costs nothing
@@ -108,6 +110,7 @@ class Hub:
         self.smt = SmartMeterTexasAdapter(self.secrets)
         self.water = WaterAdvisorAdapter(self.secrets)
         self.atmos = AtmosAdapter(self.secrets)
+        self.leviton = LevitonAdapter(self.secrets)
         self.rainbird = RainBirdAdapter(self.secrets)
         self.ring = RingAdapter(self.secrets)
         self.nest = NestAdapter(self.secrets)
@@ -115,7 +118,7 @@ class Hub:
         self.ha = HomeAssistant(self.secrets)
         # Hue, Kasa, Sonos, Schlage, LG TV, Ecovacs and Smart Life come from Home Assistant only (HA_ONLY_BRANDS).
         self.adapters: list[Adapter] = [self.govee, self.thinq, self.dyson, self.pentair, self.smt, self.water, self.atmos,
-                                        self.rainbird, self.ring, self.nest, self.lennox, self.ha]
+                                        self.leviton, self.rainbird, self.ring, self.nest, self.lennox, self.ha]
         self.scheduler = HubScheduler(self.store.db, self._apply)
         self.adapters.append(self.scheduler)
         self.last_devices: dict[str, Device] = {}
@@ -137,6 +140,7 @@ class Hub:
         self.updater = Updater()
         self.history = HistoryStore(self.store.db)
         self.gas = GasStore(self.store.db)
+        self.leviton_store = LevitonStore(self.store.db)
         self.irrigation = SmartPrograms(self.store.db, self.history, self.rainbird)
         self.energy = EnergyStore(self.store.db)
         self.pool = PoolStore(self.store.db)
@@ -234,6 +238,12 @@ class Hub:
                 report["gas_days"] = self.gas.put(await self.atmos.daily(back=back))
             except HubError as exc:
                 problems.append(f"Gas: {exc.message}")
+        if self.leviton.active:
+            try:   # this week and today; about two months the first time
+                report["leviton_days"] = self.leviton_store.put(await self.leviton.daily(weeks=1 if self.leviton_store.count() else 9))
+            except HubError as exc:
+                self.leviton.error = exc.message
+                problems.append(f"Leviton: {exc.message}")
         if self.smt.active:
             try:
                 have = self.energy.interval_days(date.today() - timedelta(days=days + 1))
@@ -1417,6 +1427,65 @@ async def atmos_disconnect(request: Request):
     return {"ok": True}
 
 
+class LevitonIn(BaseModel):
+    email: str = Field(min_length=3, max_length=200)
+    password: str = Field(min_length=1, max_length=200)
+    code: str | None = Field(None, max_length=12)
+
+
+@app.post("/api/leviton/account")
+async def leviton_connect(request: Request, body: LevitonIn):
+    hub = hub_of(request)
+    out = await hub.leviton.connect(body.email, body.password, body.code)
+
+    async def backfill():   # about two months of daily kWh, a week a second
+        try:
+            hub.leviton_store.put(await hub.leviton.daily(weeks=9))
+            hub.data_version += 1
+        except HubError as exc:
+            hub.leviton.error = exc.message
+            log.warning("Leviton energy history: %s", exc.message)
+    asyncio.create_task(backfill())
+    return out
+
+
+@app.delete("/api/leviton/account")
+async def leviton_disconnect(request: Request):
+    await hub_of(request).leviton.disconnect()
+    return {"ok": True}
+
+
+async def leviton_view(hub, refresh: bool = True) -> dict | None:
+    from datetime import date, datetime
+    lev = hub.leviton
+    if not lev.active:
+        return None
+    if refresh and lev.stale() and hub.sync.leader():
+        try:
+            hub.leviton_store.put(await lev.daily(weeks=1))
+        except HubError as exc:
+            lev.error = exc.message
+    devices = list(hub.last_devices.values())
+    ids = leviton_match(lev.switches, devices)
+    price = electricity_price(hub, datetime.now())
+    out = leviton_summary(hub.leviton_store, lev.switches, lev.today, ids, date.today(), price[0] if price else None)
+    return {**out, "error": lev.error}
+
+
+@app.get("/api/leviton")
+async def leviton_energy(request: Request):
+    return await leviton_view(hub_of(request)) or {"connected": False}
+
+
+@app.get("/api/leviton/raw")
+async def leviton_raw(request: Request):
+    """What Leviton's energy answers look like (keys, list lengths, first reading), to check the parsing."""
+    from .adapters.leviton_adapter import shape
+    _email(request)
+    lev = hub_of(request).leviton
+    return {"switches": lev.switches, "answers": {k: shape(v) for k, v in lev.last_raw.items()}}
+
+
 @app.get("/api/home")
 async def home_glance(request: Request):
     """The top of the Home tab: things that need attention and yesterday's numbers. Cheap reads only."""
@@ -1516,6 +1585,7 @@ async def now_view(request: Request):
         out["hvac_today"] = [{"device_id": dev, "heat_min": round(sum(r["heat_min"] for r in rows)),
                               "cool_min": round(sum(r["cool_min"] for r in rows))}
                              for dev, rows in hvac_daily(run_list, samples, {}).items()]
+    out["leviton"] = await leviton_view(hub)
     return out
 
 
@@ -2142,7 +2212,7 @@ async def energy(request: Request, days: int = 28):
     weather = hub.history.weather(date.today() - timedelta(days=days + 1))
     tmean = {d: w.get("tmean_f") if w.get("tmean_f") is not None else
              ((w["tmax_f"] - 10) if w.get("tmax_f") is not None else None) for d, w in weather.items()}
-    return build_energy(hub.energy, tmean, days)
+    return {**build_energy(hub.energy, tmean, days), "leviton": await leviton_view(hub, refresh=False)}
 
 
 DEFAULT_TARIFF = {"free_start": 20, "free_end": 4, "energy_cents": None, "delivery_cents": None, "monthly_fee": None}
@@ -2513,6 +2583,7 @@ STORED_SETTINGS = {
     "smt": ("Smart Meter Texas username and password", "password"),
     "water": ("My Water Advisor email and password", "password"),
     "atmos": ("Atmos Energy email and password", "password"),
+    "leviton": ("My Leviton email, password and session", "password"),
     "rainbird": ("Rain Bird controller address and password, zone names and sizes", "password"),
     "ring": ("Ring sign-in token (not the password)", "key"),
     "gemini": ("Google Gemini API key (Ask Home)", "key"),

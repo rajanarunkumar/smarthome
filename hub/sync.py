@@ -83,7 +83,7 @@ SYNCED_TABLES = (
     "rooms", "device_rooms", "device_names",
     "hub_schedules", "irrigation_programs", "irrigation_decisions", "flow_tests", "watering",
     "water_hourly", "water_daily", "weather",
-    "gas_daily",
+    "gas_daily", "leviton_daily",
     "energy_interval", "device_activity", "device_watts", "fixed_loads", "device_estimated", "device_reported",
     "hvac_samples", "hvac_maintenance", "pool_samples", "pool_maintenance", "bills", "zone_photos",
     "sessions", "passkeys", "app_tokens", "auth_pending",

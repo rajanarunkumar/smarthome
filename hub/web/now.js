@@ -106,6 +106,7 @@ function drawNow() {
         <span class="sub-value">${fmtW(d.watts)}</span></button>`).join("")
       : `<div class="row"><span class="sub wrap">No device is reporting its power right now. Plugs with energy monitoring, and switches that report watts, show here.</span></div>`}</div>
 
+${levitonNow(m.leviton, C)}
     <div class="section-title"><span>Meters</span></div>
     ${el ? meter("Electricity", `<span class="meter-val">${el.total} kWh</span>`,
         bars(el.hours, { color: C.el, unit: "kWh", digits: 2, label: "Electricity by hour", fmt: hourLabel }),
@@ -121,4 +122,21 @@ function drawNow() {
       : ""}
     ${!el && !wa && !gas ? `<p class="empty">Connect Smart Meter Texas, McKinney water or Atmos Energy (More → Utilities) to see the meters here.</p>` : ""}
   `);
+}
+
+// Leviton switches and dimmers: today's kWh from the My Leviton cloud, by hour and by switch.
+function levitonNow(lv, C) {
+  if (!lv) return "";
+  const t = lv.total || {}, on = (lv.switches || []).filter((s) => s.today_kwh > 0);
+  const hours = (t.hours || []).map(([h, v]) => ({ t: `${String(h).padStart(2, "0")}:00`, v }));
+  const top = on.length ? Math.max(...on.map((s) => s.today_kwh)) : 1;
+  return `<div class="section-title"><span>Lights and switches today</span><span class="small">${t.today_kwh != null ? `${t.today_kwh.toFixed(2)} kWh` : ""}</span></div>
+    <div class="card pad meter">
+      ${hours.length ? bars(hours, { color: C.el, unit: "kWh", digits: 2, label: "Leviton switches by hour", fmt: (x) => new Date(`2000-01-01T${x}`).toLocaleTimeString([], { hour: "numeric" }) }) : ""}
+      <p class="note">From My Leviton${lv.error ? ` · ${esc(lv.error)}` : ""}. This week ${(t.week_kwh ?? 0).toFixed(1)} kWh, last 30 days ${(t.month_kwh ?? 0).toFixed(1)} kWh${t.month_cost != null ? ` (about $${t.month_cost.toFixed(2)})` : ""}.</p></div>
+    ${on.length ? `<div class="card">${on.slice(0, 12).map((s) => `
+      <div class="row power-row" role="button" tabindex="0" ${s.device_id && !s.device_id.startsWith("leviton:") ? `data-open="${esc(s.device_id)}"` : ""} style="--share:${Math.max(2, (s.today_kwh / top) * 100).toFixed(1)}%">
+        <span class="tile-icon small">${icon("light")}</span>
+        <span class="main"><span class="name">${esc(s.name)}</span><span class="power-bar" aria-hidden="true"></span></span>
+        <span class="sub-value">${s.today_kwh.toFixed(2)} kWh</span></div>`).join("")}</div>` : ""}`;
 }

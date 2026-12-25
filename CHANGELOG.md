@@ -27,6 +27,11 @@ When opening a pull request to `main`, add a new section at the top. The version
   rest folded under System details.
 - New buttons throughout: filled and tinted, with a pressed state and a spinner while working. Confirmations and
   questions are in-app dialogs instead of the browser's pop-ups.
+- **Leviton switches**: connect My Leviton in More → Utilities (email, password and the verification code if
+  Leviton sends one). The hub reads each Decora Smart switch and dimmer's kWh, the figures the app's Energy Trends
+  shows, about two months back and then every 30 minutes. Now shows today by hour and by switch; Electricity
+  insights show 30 days per switch with cost. Home Assistant keeps controlling the switches. Sign-in and endpoints
+  follow aioleviton and decora_wifi (MIT).
 - **AI jobs** shows what's happening: each Mac and what it's working on; running jobs with their stage (loading the
   model, writing), how long so far, tokens per second and the answer as it's written; each waiting job's place in
   line and why it's waiting; and for any job, what was asked, the full answer and a timeline (queued, started on

@@ -443,6 +443,7 @@ async function renderEnergy(fetch = true) {
         <span class="sub wrap">${e.running.length ? `Running: ${esc(e.running.join(", "))}` : "Nothing tracked was running: likely the AC or furnace, an oven or the water heater"}</span></div>
         <span class="sub-value">${fmtPower(e.peak_kw * 1000)} · ${fmtEnergy(e.kwh)}</span></div>`).join("")}</div>`
       : `<p class="note">No spikes stand out yet.</p>`}
+${levitonInsight(en.leviton)}
     <div class="section-title"><span>Devices</span></div>
     ${en.devices.length ? `<div class="table-wrap"><table class="viz-table"><thead><tr><th>Device</th><th>Time on</th><th>Power</th><th>Energy</th><th></th></tr></thead>
       <tbody>${en.devices.map((d) => `<tr><td>${esc(d.name)}</td><td>${fmtDuration(d.hours * 60)}</td><td>${
@@ -529,4 +530,23 @@ async function renderGas(fetch = true) {
                { name: "Heating", color: C.heat, values: g.series.map((r) => r.heating) }],
       line: { name: "Expected for the weather", color: C.exp, values: g.series.map((r) => r.expected) } });
   }
+}
+
+// Lights and switches measured by Leviton: last 30 days per switch, and the daily total.
+function levitonInsight(lv) {
+  if (!lv) return "";
+  const t = lv.total || {}, sw = (lv.switches || []).filter((s) => s.month_kwh > 0);
+  const top = sw.length ? sw[0].month_kwh : 1;
+  const series = (t.series || []).slice(-30), max = Math.max(...series.map((d) => d.kwh), 0.01);
+  return `<div class="section-title"><span>Lights and switches (Leviton)</span><span class="small">${(t.month_kwh ?? 0).toFixed(1)} kWh in 30 days${t.month_cost != null ? ` · about $${t.month_cost.toFixed(2)}` : ""}</span></div>
+    <div class="card pad">
+      ${series.length ? `<svg class="viz" viewBox="0 0 300 62" preserveAspectRatio="none" style="width:100%;height:80px;display:block" role="img" aria-label="Leviton switches by day">${series.map((d, i) => {
+        const w = 300 / series.length, h = Math.max((d.kwh / max) * 60, d.kwh > 0 ? 2 : 0);
+        return `<rect x="${(i * w + 1).toFixed(1)}" y="${(60 - h).toFixed(1)}" width="${Math.max(w - 2, 1).toFixed(1)}" height="${h.toFixed(1)}" rx="2" fill="var(--viz-4)"><title>${esc(d.day)}: ${d.kwh.toFixed(2)} kWh</title></rect>`;
+      }).join("")}</svg>` : ""}
+      <p class="note">Each switch and dimmer's own kWh from My Leviton${lv.error ? ` · ${esc(lv.error)}` : ""}. Today so far ${(t.today_kwh ?? 0).toFixed(2)} kWh, this week ${(t.week_kwh ?? 0).toFixed(1)} kWh.</p>
+    </div>
+    ${sw.length ? `<div class="card">${sw.map((s) => `<div class="row power-row" style="--share:${Math.max(2, (s.month_kwh / top) * 100).toFixed(1)}%">
+      <span class="main"><span class="name">${esc(s.name)}</span><span class="power-bar" aria-hidden="true"></span></span>
+      <span class="sub-value">${s.month_kwh.toFixed(1)} kWh<br><span class="muted small">${s.week_kwh.toFixed(1)} this week</span></span></div>`).join("")}</div>` : ""}`;
 }
