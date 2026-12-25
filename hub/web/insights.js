@@ -179,16 +179,7 @@ async function renderInsights(fetch = true) {
       <button class="pill primary" id="loc-save">Save</button></div></div>`}
     ${insightControls()}
     ${nothing ? `<p class="empty">Nothing to show yet. Connect McKinney water and Rain Bird in Settings, set your location, then tap <b>Fetch last 4 weeks</b>.</p>` : `
-    <div class="tiles">
-      <div class="tile"><span class="tile-label">Water used</span><span class="tile-value">${compact(s.total_gal)}</span><span class="tile-sub">gallons, ${ins.days} days</span></div>
-      <div class="tile"><span class="tile-label">Sprinklers</span><span class="tile-value">${s.sprinkler_share == null ? "–" : `${Math.round(s.sprinkler_share * 100)}%`}</span><span class="tile-sub">${compact(s.sprinkler_gal)} gal, ${fmtDuration(s.minutes)}</span></div>
-      <div class="tile"><span class="tile-label">Rain</span><span class="tile-value">${fmtNum(s.rain_in, 2)}</span><span class="tile-sub">inches</span></div>
-      <div class="tile"><span class="tile-label">Evaporation</span><span class="tile-value">${fmtNum(s.et0_in, 2)}</span><span class="tile-sub">inches (lawn loses about 70%)</span></div>
-    </div>
-    ${ins.recommendations.length ? `<div class="section-title"><span>Suggestions</span></div>
-    <div class="card">${ins.recommendations.map((r) => `
-      <div class="row rec"><span class="status status-${r.level}" aria-hidden="true">${STATUS_ICON[r.level]}</span>
-        <div class="main"><span class="name">${esc(r.title)}</span><span class="sub wrap">${esc(r.text)}</span></div></div>`).join("")}</div>` : ""}
+    ${waterBrief(ins)}
     <div id="ins-body"></div>`}`;
 
   $("#loc-save")?.addEventListener("click", async (e) => {
@@ -201,7 +192,7 @@ async function renderInsights(fetch = true) {
   if (!body) return;
 
   if (insightTable) {
-    body.innerHTML = `<div class="table-wrap"><table class="viz-table"><thead><tr>
+    body.innerHTML = `<div class="section-title"><span>Daily water</span></div><div class="table-wrap"><table class="viz-table"><thead><tr>
       <th>Day</th><th>Water (gal)</th><th>Sprinklers (gal)</th><th>Everything else (gal)</th><th>Sprinklers ran</th><th>Rain (in)</th><th>Evaporation (in)</th><th>High (°F)</th></tr></thead>
       <tbody>${ins.series.map((r) => `<tr><td>${esc(shortDay(r.day))}${r.forecast ? " (forecast)" : ""}</td><td>${fmtNum(r.total_gal)}</td><td>${fmtNum(r.sprinkler_gal)}</td><td>${fmtNum(r.other_gal)}</td><td>${fmtDuration(r.minutes)}</td><td>${fmtNum(r.rain_in, 2)}</td><td>${fmtNum(r.et0_in, 2)}</td><td>${fmtNum(r.tmax_f)}</td></tr>`).join("")}</tbody></table></div>`;
   } else {
@@ -223,15 +214,33 @@ async function renderInsights(fetch = true) {
         line: { name: "Evaporation", color: C.et, values: ins.series.map((r) => r.et0_in) } });
     } else $("#chart-weather").insertAdjacentHTML("beforeend", `<p class="note">Set your location above.</p>`);
   }
-  body.insertAdjacentHTML(ins.checks?.some((c) => c.ok === false) ? "afterbegin" : "beforeend", checksHtml(ins));
-  body.insertAdjacentHTML("beforeend", zonesHtml(ins) + `
-    <div id="flow-box"></div>
-    ${ins.leak ? `<p class="note">Overnight use (1–5 AM, no watering): about ${fmtNum(ins.leak.gallons_per_hour, 1)} gal/hour over ${ins.leak.nights} nights${ins.leak.suspect ? ", which is high" : ", normal"}.</p>` : ""}`);
+  const bad = ins.checks?.some((c) => c.ok === false);
+  body.insertAdjacentHTML("beforeend", `
+    <details class="ev" open><summary>Zones</summary><div class="ev-body">${zonesHtml(ins)}</div></details>
+    <details class="ev"><summary>Measure gallons per minute</summary><div class="ev-body"><div id="flow-box"></div></div></details>
+    ${ins.checks?.length ? `<details class="ev" ${bad ? "open" : ""}><summary>Data check${bad ? " (something to fix)" : ""}</summary><div class="ev-body">${checksHtml(ins)}</div></details>` : ""}`);
   bindZoneCards(ins);
   renderFlowTests(ins);
 }
 
 // ---------- data check: why the water-to-sprinkler link is or isn't captured ----------
+function waterBrief(ins) {
+  const s = ins.summary, recs = ins.recommendations || [];
+  const acts = sortActions(recs.filter((r) => r.do));
+  const share = s.sprinkler_share == null ? null : Math.round(s.sprinkler_share * 100);
+  const evidence = recs.filter((r) => !r.do);
+  if (ins.leak && !ins.leak.suspect) evidence.push({ level: "good", title: `Overnight use is normal: about ${fmtNum(ins.leak.gallons_per_hour, 1)} gal/hour`,
+    text: `1–5 AM with no watering, over ${ins.leak.nights} nights.` });
+  return briefHtml({
+    level: worstLevel(acts.map((a) => a.level)),
+    headline: `${compact(s.total_gal)} gallons in ${ins.days} days${share != null ? `, ${share}% on sprinklers` : ""}`,
+    sub: `${fmtNum(s.rain_in, 2)} in of rain, ${fmtNum(s.et0_in, 2)} in of evaporation${ins.need_week_in != null ? `. The lawn needed ${fmtNum(ins.need_week_in, 2)} in last week.` : "."}`,
+    numbers: [["Per day", `${compact(s.total_gal / Math.max(ins.days, 1))} gal`], ["Sprinklers", share == null ? "–" : `${share}%`, `${compact(s.sprinkler_gal)} gal, ${fmtDuration(s.minutes)}`],
+      ["Rain", `${fmtNum(s.rain_in, 2)} in`], ["Evaporation", `${fmtNum(s.et0_in, 2)} in`, "lawn loses about 70%"]],
+    actions: acts,
+  }) + evidenceHtml(evidence, []);
+}
+
 function checksHtml(ins) {
   if (!ins.checks?.length) return "";
   const missing = ins.checks.filter((c) => c.ok === false).length;
@@ -517,17 +526,8 @@ async function renderGas(fetch = true) {
   const C = { base: css.getPropertyValue("--viz-1").trim(), heat: css.getPropertyValue("--viz-2").trim(), exp: css.getPropertyValue("--viz-4").trim() };
   view.innerHTML = `${insightControls()}
     ${!g.has_gas ? `<p class="empty">${g.connected ? "Fetching gas history from Atmos Energy… check back in a minute." : "Connect Atmos Energy in Settings to see your gas use."}${g.error ? ` ${esc(g.error)}` : ""}</p>` : `
-    <div class="tiles">
-      <div class="tile"><span class="tile-label">Gas used</span><span class="tile-value">${fmtNum(s.total_ccf)}</span><span class="tile-sub">CCF, ${g.series.length} days</span></div>
-      <div class="tile"><span class="tile-label">Per day</span><span class="tile-value">${fmtNum(s.per_day, 1)}</span><span class="tile-sub">CCF</span></div>
-      <div class="tile"><span class="tile-label">Always on</span><span class="tile-value">${s.always_on_share == null ? "–" : `${Math.round(s.always_on_share * 100)}%`}</span><span class="tile-sub">${g.model ? `${fmtNum(g.model.base, 1)} CCF a day` : "needs warmer days"}</span></div>
-      <div class="tile"><span class="tile-label">Furnace</span><span class="tile-value">${s.ccf_per_heat_hour == null ? "–" : fmtNum(s.ccf_per_heat_hour, 2)}</span><span class="tile-sub">CCF per hour of heating</span></div>
-    </div>
-    ${g.recommendations.length ? `<div class="section-title"><span>What the gas says</span></div>
-    <div class="card">${g.recommendations.map((r) => `
-      <div class="row rec"><span class="status status-${r.level}" aria-hidden="true">${STATUS_ICON[r.level]}</span>
-        <div class="main"><span class="name">${esc(r.title)}</span><span class="sub wrap">${esc(r.text)}</span></div></div>`).join("")}</div>` : ""}
-    ${insightTable ? `<div class="table-wrap"><table class="viz-table"><thead><tr><th>Day</th><th>Gas (CCF)</th><th>Always on</th><th>Heating</th><th>Expected</th><th>Avg temp (°F)</th><th>Heating time</th></tr></thead>
+    ${gasBrief(g)}
+    ${insightTable ? `<div class="section-title"><span>Daily gas</span></div><div class="table-wrap"><table class="viz-table"><thead><tr><th>Day</th><th>Gas (CCF)</th><th>Always on</th><th>Heating</th><th>Expected</th><th>Avg temp (°F)</th><th>Heating time</th></tr></thead>
       <tbody>${g.series.map((r) => `<tr><td>${esc(shortDay(r.day))}</td><td>${fmtNum(r.ccf, 1)}</td><td>${fmtNum(r.always_on, 1)}</td><td>${fmtNum(r.heating, 1)}</td><td>${fmtNum(r.expected, 1)}</td><td>${fmtNum(r.temp_f)}</td><td>${r.heat_min ? fmtDuration(r.heat_min) : "–"}</td></tr>`).join("")}</tbody></table></div>`
     : `<div class="section-title"><span>Daily gas</span></div>
       <div class="card pad chart" id="chart-gas">${legend([["Always on", C.base], ["Heating", C.heat], ["Expected for the weather", C.exp, "line"]])}</div>
@@ -539,6 +539,21 @@ async function renderGas(fetch = true) {
                { name: "Heating", color: C.heat, values: g.series.map((r) => r.heating) }],
       line: { name: "Expected for the weather", color: C.exp, values: g.series.map((r) => r.expected) } });
   }
+}
+
+function gasBrief(g) {
+  const s = g.summary || {}, recs = g.recommendations || [];
+  const acts = sortActions(recs.filter((r) => r.do));
+  const n = g.series.length;
+  return briefHtml({
+    level: worstLevel(acts.map((a) => a.level)),
+    headline: `${fmtNum(s.total_ccf)} CCF of gas in ${n} days, ${fmtNum(s.per_day, 1)} a day`,
+    sub: [s.always_on_share != null ? `${Math.round(s.always_on_share * 100)}% always on (water heater, stove)` : null,
+      s.ccf_per_heat_hour != null ? `the furnace burns ${fmtNum(s.ccf_per_heat_hour, 2)} CCF an hour` : null].filter(Boolean).join(", ").replace(/^./, (c) => c.toUpperCase()),
+    numbers: [["Per day", `${fmtNum(s.per_day, 1)} CCF`], ["Always on", s.always_on_share == null ? "–" : `${Math.round(s.always_on_share * 100)}%`, g.model ? `${fmtNum(g.model.base, 1)} CCF a day` : "needs warmer days"],
+      ["Furnace", s.ccf_per_heat_hour == null ? "–" : `${fmtNum(s.ccf_per_heat_hour, 2)}`, "CCF per hour of heating"], ["Days stored", String(g.stored_days ?? n), g.first_day ? `since ${esc(g.first_day)}` : ""]],
+    actions: acts,
+  }) + evidenceHtml(recs.filter((r) => !r.do), []);
 }
 
 // Lights and switches measured by Leviton: last 30 days per switch, and the daily total.

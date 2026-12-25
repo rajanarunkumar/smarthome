@@ -395,11 +395,11 @@ def recommendations(series: list[dict], flow: dict[int, dict], zone_minutes_week
     rain48 = sum(r["rain_in"] or 0 for r in past[-2:])
     tomorrow = next((r for r in series if r["day"] > today), None)
     if rain48 >= RAIN_SKIP_INCHES:
-        recs.append({"level": "good", "title": "Skip watering for now",
+        recs.append({"level": "good", "title": "Skip watering for now", "do": "Skip watering for a day or two",
                      "text": f"{rain48:.2f} in of rain fell in the last two days. Smart programs skip on their own; "
                              "set a 1–2 day rain delay if the controller's own programs are on."})
     elif tomorrow and (tomorrow["rain_in"] or 0) >= FORECAST_SKIP_INCHES:
-        recs.append({"level": "good", "title": "Rain is on the way",
+        recs.append({"level": "good", "title": "Rain is on the way", "do": f"Hold off watering until after {tomorrow['day']}",
                      "text": f"{tomorrow['rain_in']:.2f} in is forecast for {tomorrow['day']}. Holding off a day saves water."})
     et_week = sum(r["et0_in"] or 0 for r in last7)
     rain_week = sum(r["rain_in"] or 0 for r in last7)
@@ -413,13 +413,15 @@ def recommendations(series: list[dict], flow: dict[int, dict], zone_minutes_week
             continue
         applied = minutes * flow[zone]["gpm"] / (areas[zone] * GALLONS_PER_SQFT_INCH)
         if need_week <= 0 and applied > 0:
-            recs.append({"level": "warning", "title": f"{zone_label(zone)}: rain covered it",
+            recs.append({"level": "warning", "title": f"{zone_label(zone)}: rain covered it", "do": f"Pause {zone_label(zone)} while rain covers it",
                          "text": f"It got {applied:.2f} in from the sprinklers this week when rain alone was enough."})
         elif need_week > 0 and abs(applied - need_week) / need_week > 0.25:
             suggested = round(minutes * need_week / applied) if applied else None
             more = applied < need_week
             recs.append({"level": "warning" if not more else "serious",
                          "title": f"{zone_label(zone)}: {'under' if more else 'over'}watered",
+                         "do": (f"{zone_label(zone)}: {suggested} min a week instead of {minutes:.0f}" if suggested
+                                else f"{zone_label(zone)}: water {'more' if more else 'less'}"),
                          "text": f"About {applied:.2f} in applied vs {need_week:.2f} in needed. "
                                  + (f"Try {suggested} min a week instead of {minutes:.0f}." if suggested else "")})
     missing = [z for z in zone_minutes_week if z not in flow]
@@ -428,11 +430,11 @@ def recommendations(series: list[dict], flow: dict[int, dict], zone_minutes_week
                      "text": "Flow isn't known yet for " + ", ".join(zone_label(z) for z in missing)
                              + ". It needs a few runs while the water meter reports hourly use."})
     if any(z in flow and not areas.get(z) for z in zone_minutes_week):
-        recs.append({"level": "warning", "title": "Add zone sizes for inch-based advice",
+        recs.append({"level": "warning", "title": "Add zone sizes for inch-based advice", "do": "Enter each zone's size in square feet",
                      "text": "Enter each zone's area in square feet in the Sprinklers screen, so water can be compared "
                              "to what the lawn actually needs."})
     if leak and leak["suspect"]:
-        recs.append({"level": "serious", "title": "Possible leak",
+        recs.append({"level": "serious", "title": "Possible leak", "do": "Check toilets, the softener and the irrigation valves for a leak",
                      "text": f"Water keeps flowing overnight: about {leak['gallons_per_hour']} gal/hour between 1 and 5 AM "
                              f"on {leak['nights']} recent nights, with no watering. Check toilets, the softener, and the irrigation valves."})
     return recs

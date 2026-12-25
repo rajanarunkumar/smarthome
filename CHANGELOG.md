@@ -27,7 +27,7 @@ When opening a pull request to `main`, add a new section at the top. The version
   rest folded under System details.
 - New buttons throughout: filled and tinted, with a pressed state and a spinner while working. Confirmations and
   questions are in-app dialogs instead of the browser's pop-ups.
-- **Electricity, Pool and HVAC insights read summary → what to do → evidence.** One card with the verdict and
+- **Every Insights view (Water, Electricity, Pool, HVAC, Gas) reads summary → what to do → evidence.** One card with the verdict and
   the four numbers that matter; then numbered actions, only those the readings point to, biggest saving first,
   each with its "Why" folded; then the evidence: the other findings in one line each, charts and tables folded.
 - **Pool: a suggested schedule you can set in one tap.** Enter the pool's gallons once. The hub works out the flow
@@ -47,6 +47,10 @@ When opening a pull request to `main`, add a new section at the top. The version
 - **The log** opens full screen, one entry per row with time, level and source; filter by Warnings or Errors, by
   source or by text; tracebacks fold under their entry; routine HTTP request lines are hidden unless asked for;
   a Latest button when you've scrolled up; Copy what's shown.
+- **Pool: priming isn't a fault.** The pump reports when it changes speed, which is when it primes (full speed, no
+  flow for a few minutes), so hourly readings caught it often. A priming reading now counts for 5 minutes and the
+  rest of the hour at the flow the pump settles into; the "full speed with no flow" warning is gone, and how often
+  it primes is shown as evidence.
 - **Pool**: Pentair reports about hourly while nobody watches, and each reading counted for only 5 minutes, so run
   time, gallons and cost came out far too low. A reading now counts until the next while the pump runs. New
   warning when the pump runs at full speed with no flow at the same times on several days.

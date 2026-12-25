@@ -130,6 +130,7 @@ def build_gas(rows: list[dict], tmean: dict[str, float], heat_minutes: dict[str,
             ratio = got / exp if exp else 1
             if ratio >= 1.2:
                 recs.append({"level": "warning", "title": f"The last {len(recent)} days used {ratio - 1:.0%} more gas than the weather explains",
+                             "do": "Check the furnace filter, the thermostat setting and the water heater",
                              "text": f"{got:.0f} CCF against about {exp:.0f} expected. Check the furnace filter, a thermostat set higher than usual, "
                                      "or a water heater running more (a leak on the hot side, a failing thermostat)."})
             elif ratio <= 0.8:
