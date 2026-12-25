@@ -140,3 +140,22 @@ def test_stale_reading_is_not_live_and_repeat_is_skipped():
     assert store.record(live, START + timedelta(minutes=2)) is True
     store._last_device_time = None                       # as after a restart
     assert store.record(live, START + timedelta(minutes=4)) is False
+
+
+def test_hourly_readings_count_the_whole_hour_and_flag_no_flow():
+    from datetime import datetime, timedelta
+    from hub.pool import energy_by_day, no_flow_pattern
+    samples = []
+    start = datetime(2026, 12, 21, 0, 7)
+    for i in range(24 * 4):          # 4 days of hourly readings, running all day
+        t = start + timedelta(hours=i)
+        dry = t.hour in (12, 13, 19)
+        samples.append({"t": t.isoformat(timespec="seconds"), "running": 1, "gpm": 0.0 if dry else 30.0,
+                        "watts": 1900.0 if dry else 700.0, "speed_pct": 100.0 if dry else 65.0})
+    days = {d["day"]: d for d in energy_by_day(samples, (20, 4))}
+    full = days["2026-12-22"]
+    assert abs(full["free_h"] + full["paid_h"] - 24) < 0.01
+    assert abs(full["gallons"] - 21 * 60 * 30) < 1                 # 21 flowing hours at 30 GPM
+    assert abs(full["no_flow_h"] - 3) < 0.01 and abs(full["no_flow_kwh"] - 5.7) < 0.01
+    nf = no_flow_pattern(samples, start)
+    assert nf["hours"] == [12, 13, 19] and nf["days"] == 4

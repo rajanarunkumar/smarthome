@@ -33,7 +33,9 @@ from .units import dur
 from .ids import new_id
 
 STEADY_GPM = 1.5          # within this of the target counts as holding it
-MAX_GAP_S = 300           # a longer gap between readings isn't counted as running time
+MAX_GAP_S = 300           # running then stopped: at most this much of the gap counts as running
+MAX_RUN_GAP_S = 75 * 60   # running at both ends: the whole gap counts, up to this (Pentair reports hourly when idle)
+NO_FLOW_GPM = 2           # a pump at full speed moving less than this isn't moving water
 WATCH, ACT, URGENT = 1.08, 1.15, 1.30
 JUMP = 0.08               # day-over-day rise that counts as sudden
 ERRATIC_CV = 0.06         # power spread while holding one target
@@ -190,22 +192,50 @@ def minutes_outside(start: int, end: int, window: tuple[int, int]) -> int:
 
 
 def energy_by_day(samples: list[dict], window: tuple[int, int]) -> list[dict]:
-    """kWh and running hours per day, split into the free window and paid hours.
-    Each reading's power counts until the next reading (at most MAX_GAP_S)."""
-    days: dict[str, dict] = defaultdict(lambda: {"free_kwh": 0.0, "paid_kwh": 0.0, "free_h": 0.0, "paid_h": 0.0, "gallons": 0.0})
+    """kWh, running hours and gallons per day, split into the free window and paid hours.
+    A reading counts until the next one when the pump is running at both (up to MAX_RUN_GAP_S: Pentair's cloud
+    only updates about hourly while nobody watches), and for at most MAX_GAP_S when it stopped in between.
+    Long gaps are split into 15-minute steps so each part lands on the right day and in the right price window."""
+    days: dict[str, dict] = defaultdict(lambda: {"free_kwh": 0.0, "paid_kwh": 0.0, "free_h": 0.0, "paid_h": 0.0, "gallons": 0.0,
+                                                 "no_flow_kwh": 0.0, "no_flow_h": 0.0})
     for a, b in zip(samples, samples[1:]):
         if not a["running"] or not a["watts"]:
             continue
         ta, tb = datetime.fromisoformat(a["t"]), datetime.fromisoformat(b["t"])
-        dt = min((tb - ta).total_seconds(), MAX_GAP_S)
-        if dt <= 0:
-            continue
-        d = days[a["t"][:10]]
-        key = "free" if in_free(ta, window) else "paid"
-        d[f"{key}_kwh"] += a["watts"] * dt / 3.6e6
-        d[f"{key}_h"] += dt / 3600
-        d["gallons"] += (a["gpm"] or 0) * dt / 60
+        gap = (tb - ta).total_seconds()
+        dt = min(gap, MAX_RUN_GAP_S if b["running"] else MAX_GAP_S)
+        no_flow = (a["gpm"] or 0) < NO_FLOW_GPM and (a["speed_pct"] or 0) >= 95
+        t = ta
+        while dt > 0:
+            step = min(dt, 900)
+            d = days[t.date().isoformat()]
+            key = "free" if in_free(t, window) else "paid"
+            d[f"{key}_kwh"] += a["watts"] * step / 3.6e6
+            d[f"{key}_h"] += step / 3600
+            d["gallons"] += (a["gpm"] or 0) * step / 60
+            if no_flow:
+                d["no_flow_kwh"] += a["watts"] * step / 3.6e6
+                d["no_flow_h"] += step / 3600
+            t += timedelta(seconds=step)
+            dt -= step
     return [{"day": k, **{x: round(v, 2) for x, v in d.items()}} for k, d in sorted(days.items())]
+
+
+def no_flow_pattern(samples: list[dict], since: datetime) -> dict | None:
+    """Full speed with no flow at the same hours on several days: something closes the water's path then (a valve
+    turning, a cleaner or feature program), or the pump loses its prime. Returns the hours and how many days."""
+    hits: dict[int, set[str]] = defaultdict(set)
+    days_seen: set[str] = set()
+    for s in samples:
+        if datetime.fromisoformat(s["t"]) < since:
+            continue
+        days_seen.add(s["t"][:10])
+        if s["running"] and (s["gpm"] or 0) < NO_FLOW_GPM and (s["speed_pct"] or 0) >= 95 and (s["watts"] or 0) > 500:
+            hits[int(s["t"][11:13])].add(s["t"][:10])
+    hours = sorted(h for h, d in hits.items() if len(d) >= 3)
+    if not hours:
+        return None
+    return {"hours": hours, "days": max(len(hits[h]) for h in hours), "of_days": len(days_seen)}
 
 
 # ----- filter health -----
@@ -443,6 +473,20 @@ def build_pool(store: PoolStore, programs: list[dict], live: dict | None, tariff
                          "text": f"Measured: {lo['gpm']:.0f} GPM uses {lo['watts']} W ({lo['gal_per_kwh']:,} gal/kWh); "
                                  f"{hi['gpm']:.0f} GPM uses {hi['watts']} W ({hi['gal_per_kwh']:,} gal/kWh). "
                                  "Running longer at a lower flow inside the free window filters the same water for less delivery cost."})
+    nf = no_flow_pattern(samples, now - timedelta(days=days))
+    if nf:
+        spans, start = [], nf["hours"][0]
+        for a, b in zip(nf["hours"], nf["hours"][1:] + [None]):
+            if b != a + 1:
+                spans.append(f"{_clock(start * 60)}–{_clock((a + 1) * 60)}")
+                start = b
+        kwh_day = sum(d["no_flow_kwh"] for d in energy) / max(len(energy), 1)
+        findings.append({"level": "serious", "title": f"Full speed with no flow, {' and '.join(spans)}, on {nf['days']} of {nf['of_days']} days",
+                         "text": f"The pump goes to 100% speed and reports 0 GPM at the same times every day, about {kwh_day:.1f} kWh a day"
+                                 + (f" (≈${kwh_day * 30 * paid_rate / 100:.0f} a month)" if priced else "")
+                                 + ". Something closes the water's path then (a valve actuator turning, a cleaner, waterfall or spa program, "
+                                   "a schedule in another controller), or the pump loses its prime. Running dry heats the seal: check "
+                                   "what's scheduled at those times in the Pentair app and any automation, and watch the pump basket then."})
     total_paid = sum(d["paid_kwh"] for d in energy)
     total_free = sum(d["free_kwh"] for d in energy)
     ndays = max(len(energy), 1)
