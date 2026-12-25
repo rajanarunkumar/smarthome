@@ -13,7 +13,9 @@ A self-built hub that controls every smart device in the house from **one iPhone
 
 **Since v0.5.0, Home Assistant runs Hue, Kasa, Sonos, Schlage, LG TV, Ecovacs and Smart Life.** The hub no longer has
 its own connections for them; it reads and controls them through Home Assistant (Settings → Home Assistant), and
-Admin → Home Assistant starts, stops and restarts it. Notes below that describe the hub pairing a Hue Bridge or
+Admin → Home Assistant starts, stops and restarts it. **Since v0.6.0** every Home Assistant device shows on the hub (TVs, speakers,
+sensors, printers…, with their readings and controls), and the hub sends its electricity and water history to Home
+Assistant's Energy dashboard. Notes below that describe the hub pairing a Hue Bridge or
 saving schedules on Kasa plugs and Sonos speakers apply to v0.4.0 and earlier.
 
 Decisions so far:

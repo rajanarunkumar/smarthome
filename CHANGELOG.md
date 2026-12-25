@@ -6,6 +6,25 @@ then `.venv/bin/pip install -r requirements.txt` and restart the hub (Admin → 
 
 When opening a pull request to `main`, add a new section at the top. The version in its heading becomes the tag.
 
+## v0.6.0 — Everything in Home Assistant on the hub; electricity and water in its Energy dashboard
+
+### Added
+- **Every Home Assistant device shows on the hub**, from every integration, not just the brands that moved:
+  Sony Bravia, Samsung, Android TV, Apple TV, Chromecast and Nest speakers and displays, WiiM, DLNA, HomeKit, Matter…
+  - TVs and speakers: on/off, volume, mute, play/pause and their **inputs and apps**.
+  - Each device's other Home Assistant entities show on it: sensors and binary sensors as **readings** (battery,
+    power, motion, ink levels, internet speed…), and selects, numbers, buttons and remotes as **controls**.
+  - Devices with only sensors (the printer, the router, Home Assistant's backup) show as sensor devices.
+  - Brands the hub reads itself (Rain Bird, LG ThinQ, Govee, Dyson, Pentair, Ring, Nest, Lennox) aren't shown
+    twice. Hue rooms and zones, settings toggles, and Home Assistant's own system entities (sun, zones, people,
+    text-to-speech, the shopping list) aren't devices.
+  - Controls only reach entities of the same device, and never a lock.
+- **Home Assistant Energy dashboard:** the hub sends its electricity (Smart Meter Texas, 15-minute) and water
+  (My Water Advisor, hourly) history to Home Assistant every hour as long-term statistics, `smarthome:electricity`
+  and `smarthome:water`, and sets them as the dashboard's grid and water sources if none are set. Home Assistant
+  doesn't read the meters again (Smart Meter Texas allows about two reads an hour). Settings → Home Assistant
+  shows when it last sent, with **Send now**.
+
 ## v0.5.0 — Home Assistant runs the devices; replica hubs on two Macs
 
 ### Changed
