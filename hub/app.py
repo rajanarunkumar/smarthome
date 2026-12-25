@@ -64,6 +64,7 @@ from .bills import BillStore, bills_report, import_folder, tariff_from
 from .history import HistoryStore, align_hourly, build_insights, confirm_with_meter, missing_runs
 from .irrigation import SmartPrograms
 from .flowtest import FlowTests
+from .ranges import Period
 from .trials import Trials, hvac_report, pool_report, zone_report
 from .history import minutes_by_hour
 from .photos import PHOTO_MODELS, PhotoStore, assess_with_claude, zone_advice
@@ -1567,12 +1568,15 @@ async def home_glance(request: Request):
 
 
 @app.get("/api/now")
-async def now_view(request: Request):
+async def now_view(request: Request, days: int = 1, end: str | None = None):
     """The Now tab's meters: the latest day of electricity (15-minute), the last 24 hours of water we have, two
     weeks of gas, and today's heating and cooling time. Devices themselves come from /api/devices."""
     from datetime import date, datetime, timedelta
     from .hvac import daily as hvac_daily, runs as hvac_runs
     hub = hub_of(request)
+    per = Period(days, end)
+    if per.past or per.days > 1:
+        return _meters_between(hub, per)
     today = date.today()
     out: dict = {}
     last = hub.store.db.execute("SELECT MAX(slot) FROM energy_interval").fetchone()[0]
@@ -1612,6 +1616,52 @@ async def now_view(request: Request):
     return out
 
 
+def _meters_between(hub, per) -> dict:
+    """The Now tab's meters for chosen dates: by hour for one day, by day for more."""
+    from datetime import datetime
+    from .hvac import daily as hvac_daily, runs as hvac_runs
+    first, last = per.first.isoformat(), per.last.isoformat()
+    size = 13 if per.days == 1 else 10
+    out: dict = {"range": {"first": first, "last": last, "days": per.days}}
+
+    def points(rows, digits: int) -> list[dict]:
+        total: dict[str, float] = {}
+        for t, v in rows:
+            if first <= t[:10] <= last:
+                total[t[:size]] = total.get(t[:size], 0.0) + v
+        return [{"t": t, "v": round(v, digits)} for t, v in sorted(total.items())]
+
+    slots = hub.energy.intervals(per.first)
+    inside = {t: v for t, v in slots.items() if t[:10] <= last}
+    if inside:
+        peak = max(inside, key=inside.get)
+        pts = points(inside.items(), 3)
+        out["electricity"] = {"hours": pts, "total": round(sum(p["v"] for p in pts), 1), "through": max(inside),
+                              "peak_kw": round(inside[peak] * 4, 2), "peak_at": peak}
+    water = points((hub.history.water_hourly(per.first) if size == 13 else hub.history.water_daily(per.first)).items(), 1)
+    if water:
+        out["water"] = {"hours": water, "total": round(sum(p["v"] for p in water)), "through": water[-1]["t"]}
+    gas, _ = plausible(hub.gas.rows(per.first))
+    gas = [r for r in gas if r["day"] <= last]
+    if gas:
+        out["gas"] = {"days": [{"t": r["day"], "v": r["ccf"]} for r in gas], "total": round(sum(r["ccf"] for r in gas), 1), "through": gas[-1]["day"]}
+    samples = per.store(hub.hvac).samples(datetime.combine(per.first, datetime.min.time()))
+    if samples:
+        tariff = tariff_of(hub)
+        run_list = hvac_runs(samples, (int(tariff.get("free_start", 20)), int(tariff.get("free_end", 4))))
+        names = {s["device_id"]: s["name"] for s in samples}
+        out["hvac"] = [{"device_id": dev, "name": names[dev], "heat_min": round(sum(r["heat_min"] for r in rows)),
+                        "cool_min": round(sum(r["cool_min"] for r in rows))}
+                       for dev, rows in hvac_daily(run_list, samples, {}).items()]
+    switches: dict[str, float] = {}
+    for r in hub.leviton_store.rows(per.first):
+        if r["day"] <= last:
+            switches[r["day"]] = switches.get(r["day"], 0.0) + r["kwh"]
+    if switches:
+        out["switches"] = {"days": [{"t": d, "v": round(v, 2)} for d, v in sorted(switches.items())], "total": round(sum(switches.values()), 1)}
+    return out
+
+
 def _day_label(day: str, today) -> str:
     from datetime import date, timedelta
     d = date.fromisoformat(day)
@@ -1619,19 +1669,20 @@ def _day_label(day: str, today) -> str:
 
 
 @app.get("/api/gas")
-async def gas_insights(request: Request, days: int = 28):
-    from datetime import date, datetime, timedelta
+async def gas_insights(request: Request, days: int = 28, end: str | None = None):
+    from datetime import timedelta
     from .hvac import daily as hvac_daily, runs as hvac_runs
     hub = hub_of(request)
-    days = max(7, min(days, 365))
-    since = datetime.now() - timedelta(days=days + 1)
+    per = Period(days, end)
+    since, hvac_store = per.now - timedelta(days=per.days + 1), per.store(hub.hvac)
     tariff = tariff_of(hub)
-    run_list = hvac_runs(hub.hvac.samples(since), (int(tariff.get("free_start", 20)), int(tariff.get("free_end", 4))))
+    samples = hvac_store.samples(since)
+    run_list = hvac_runs(samples, (int(tariff.get("free_start", 20)), int(tariff.get("free_end", 4))))
     heat: dict[str, float] = {}
-    for rows in hvac_daily(run_list, hub.hvac.samples(since), {}).values():
+    for rows in hvac_daily(run_list, samples, {}).values():
         for r in rows:
             heat[r["day"]] = heat.get(r["day"], 0.0) + r["heat_min"]
-    data = build_gas(hub.gas.rows(), _tmean(hub, 400), heat, days, date.today())
+    data = build_gas(per.store(hub.gas).rows(), _tmean(hub, 800), heat, per.days, per.today)
     return {**data, "connected": hub.atmos.active, "error": hub.atmos.error}
 
 
@@ -2229,14 +2280,14 @@ async def set_energy_watts(request: Request, device_id: str, body: WattsIn):
 
 
 @app.get("/api/energy")
-async def energy(request: Request, days: int = 28):
-    from datetime import date, timedelta
+async def energy(request: Request, days: int = 28, end: str | None = None):
+    from datetime import timedelta
     hub = hub_of(request)
-    days = max(7, min(days, 90))
-    weather = hub.history.weather(date.today() - timedelta(days=days + 1))
+    per = Period(days, end)
+    weather = hub.history.weather(per.today - timedelta(days=per.days + 1))
     tmean = {d: w.get("tmean_f") if w.get("tmean_f") is not None else
              ((w["tmax_f"] - 10) if w.get("tmax_f") is not None else None) for d, w in weather.items()}
-    return {**build_energy(hub.energy, tmean, days), "leviton": await leviton_view(hub, refresh=False)}
+    return {**build_energy(per.store(hub.energy), tmean, per.days, per.today), "leviton": await leviton_view(hub, refresh=False)}
 
 
 DEFAULT_TARIFF = {"free_start": 20, "free_end": 4, "energy_cents": None, "delivery_cents": None, "monthly_fee": None}
@@ -2317,12 +2368,11 @@ async def put_tariff(request: Request, body: TariffIn):
 
 
 @app.get("/api/tou")
-async def tou(request: Request, days: int = 28):
-    from datetime import date, timedelta
+async def tou(request: Request, days: int = 28, end: str | None = None):
+    from datetime import timedelta
     hub = hub_of(request)
-    days = max(7, min(days, 90))
-    since = date.today() - timedelta(days=days)
-    intervals = {s: v for s, v in hub.energy.intervals(since).items() if s[:10] < date.today().isoformat()}
+    per = Period(days, end)
+    intervals = {s: v for s, v in hub.energy.intervals(per.today - timedelta(days=per.days)).items() if s[:10] < per.today.isoformat()}
     return tou_report(intervals, tariff_of(hub)) or {"empty": True}
 
 
@@ -2339,13 +2389,14 @@ async def reconcile(request: Request):
 
 
 @app.get("/api/pool")
-async def pool(request: Request, days: int = 14):
-    from datetime import datetime
+async def pool(request: Request, days: int = 14, end: str | None = None):
     hub = hub_of(request)
+    per = Period(days, end)
     pumps = hub.pentair.readings()
     pump = pumps[0] if pumps else None
-    data = build_pool(hub.pool, pump["programs"] if pump else [], pump["reading"] if pump else None,
-                      tariff_of(hub), datetime.now(), max(7, min(days, 60)), *_pool_setup(hub))
+    now_too = pump and not per.past             # the pump's programs and live reading say nothing about past dates
+    data = build_pool(per.store(hub.pool), pump["programs"] if now_too else [], pump["reading"] if now_too else None,
+                      tariff_of(hub), per.now, per.days, *_pool_setup(hub))
     return {**data, "connected": hub.pentair.active, "pump": pump["name"] if pump else None,
             "undo": bool((hub.secrets.get("pool_setup") or {}).get("undo"))}
 
@@ -2453,27 +2504,28 @@ async def pool_log_delete(request: Request, log_id: int):
     return {"ok": True}
 
 
-def _tmean(hub, days: int) -> dict:
+def _tmean(hub, days: int, today=None) -> dict:
     from datetime import date, timedelta
-    weather = hub.history.weather(date.today() - timedelta(days=days + 1))
+    weather = hub.history.weather((today or date.today()) - timedelta(days=days + 1))
     return {d: w.get("tmean_f") if w.get("tmean_f") is not None else
             ((w["tmax_f"] - 10) if w.get("tmax_f") is not None else None) for d, w in weather.items()}
 
 
 @app.get("/api/hvac")
-async def hvac(request: Request, days: int = 14):
-    from datetime import date, datetime, timedelta
+async def hvac(request: Request, days: int = 14, end: str | None = None):
+    from datetime import timedelta
     hub = hub_of(request)
-    days = max(7, min(days, 60))
+    per = Period(days, end)
+    back = max(per.days, 60)
     devices, _ = await hub.devices(interactive=False)
     stats = [{"id": d.id, "name": d.name, "brand": d.brand, "online": d.online, **(d.thermostat or {})}
              for d in devices if d.kind == "thermostat"]
-    since = date.today() - timedelta(days=60)
-    activity = hub.energy.activity(since)
+    since, meter = per.today - timedelta(days=60), per.store(hub.energy)
+    activity = meter.activity(since)
     ids = {t["id"] for t in stats} | {a["device_id"] for a in activity if a["kind"] == "thermostat"}
     # kW per thermostat from the meter: solved with every tracked device, so the pool or dryer isn't blamed on the AC.
-    kw = {d: v["kw"] for d, v in device_power(hub.energy.intervals(since), activity, known_watts=hub.energy.known_watts()).items() if d in ids}
-    data = build_hvac(hub.hvac, stats, tariff_of(hub), _tmean(hub, 60), kw, datetime.now(), days)
+    kw = {d: v["kw"] for d, v in device_power(meter.intervals(since), activity, known_watts=hub.energy.known_watts()).items() if d in ids}
+    data = build_hvac(per.store(hub.hvac), stats, tariff_of(hub), _tmean(hub, back, per.today), kw, per.now, per.days)
     return {**data, "connected": {"nest": hub.nest.active, "lennox": hub.lennox.active}}
 
 
@@ -2575,10 +2627,10 @@ async def hvac_log_delete(request: Request, log_id: int):
 
 
 @app.get("/api/insights")
-async def insights(request: Request, days: int = 28):
+async def insights(request: Request, days: int = 28, end: str | None = None):
     hub = hub_of(request)
-    days = max(7, min(days, 90))
-    data = build_insights(hub.history, hub.rainbird.zone_label, hub.rainbird.zone_areas(), days,
+    per = Period(days, end)
+    data = build_insights(per.store(hub.history), hub.rainbird.zone_label, hub.rainbird.zone_areas(), per.days, today=per.last,
                           measured=hub.flowtests.measured_gpm(), photo_advice=hub.photo_advice,
                           water_diag=hub.water.diagnostics, watch_error=hub.rainbird.watch_error,
                           tz_name=(hub.secrets.get("location") or {}).get("timezone", "America/Chicago"))

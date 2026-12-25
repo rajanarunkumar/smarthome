@@ -4,7 +4,8 @@
 
 const SVGNS = "http://www.w3.org/2000/svg";
 const photoUrl = (id) => `/api/photos/${encodeURIComponent(id)}`;
-let insightDays = 28;
+let insightRange = { days: 28, end: null };
+RANGES.ins = { get: () => insightRange, set: (r) => { insightRange = r; renderInsights(true).catch((err) => toast(err.message)); } };
 let insightView = "water";
 
 function fmtNum(n, digits = 0) {
@@ -167,15 +168,13 @@ function insightControls() {
         <button class="${insightView === "hvac" ? "on" : ""}" data-view="hvac" role="tab">HVAC</button>
         <button class="${insightView === "gas" ? "on" : ""}" data-view="gas" role="tab">Gas</button>
       </span>
-      ${[14, 21, 28].map((n) => `<button class="pill ${n === insightDays ? "primary" : ""}" data-days="${n}" aria-label="Last ${n} days">${n / 7} wk</button>`).join("")}
     </div>
-    <div class="filters">
-      <button class="pill" id="ins-backfill" title="Fetch the last 4 weeks of water, electricity, weather and sprinkler history">Fetch last 4 weeks</button>
+    <div class="filters">${rangeBar("ins")}
+      <button class="pill small" id="ins-backfill" title="Fetch the last 4 weeks of water, electricity, weather and sprinkler history">Fetch last 4 weeks</button>
     </div>`;
 }
 
 function bindInsightControls() {
-  view.querySelectorAll("[data-days]").forEach((b) => b.addEventListener("click", () => { insightDays = Number(b.dataset.days); renderInsights(true); }));
   view.querySelectorAll("[data-view]").forEach((b) => b.addEventListener("click", () => { insightView = b.dataset.view; renderInsights(true); }));
   $("#ins-backfill")?.addEventListener("click", async (e) => {
     e.target.disabled = true; e.target.textContent = "Fetching… (about a minute)";
@@ -194,7 +193,7 @@ async function renderInsights(fetch = true) {
   if (insightView === "pool") return renderPool(fetch);
   if (insightView === "hvac") return renderHvac(fetch);
   if (insightView === "gas") return renderGas(fetch);
-  if (fetch) [state.insights] = await Promise.all([api("GET", `/api/insights?days=${insightDays}`), loadTrials()]);
+  if (fetch) [state.insights] = await Promise.all([api("GET", `/api/insights?${rangeQuery(insightRange)}`), loadTrials()]);
   if (state.tab !== "insights") return;  // the user moved on while this loaded
   const ins = state.insights;
   const css = getComputedStyle(document.documentElement);
@@ -210,7 +209,7 @@ async function renderInsights(fetch = true) {
       <div class="row key-row"><input type="text" id="loc-q" placeholder="City, State (e.g. McKinney, TX)">
       <button class="pill primary" id="loc-save">Save</button></div></div>`}
     ${insightControls()}
-    ${nothing ? `<p class="empty">Nothing to show yet. Connect McKinney water and Rain Bird in Settings, set your location, then tap <b>Fetch last 4 weeks</b>.</p>` : `
+    ${nothing ? insightRange.end ? `<p class="empty">No water or weather readings for these dates.</p>` : `<p class="empty">Nothing to show yet. Connect McKinney water and Rain Bird in Settings, set your location, then tap <b>Fetch last 4 weeks</b>.</p>` : `
     ${waterBrief(ins)}
     ${trialsHtml("sprinkler")}
     <div id="ins-body"></div>`}`;
@@ -273,8 +272,8 @@ function waterBrief(ins) {
   return briefHtml({
     level: worstLevel(acts.map((a) => a.level)),
     headline: `${compact(s.total_gal)} gallons in ${ins.days} days${share != null ? `, ${share}% on sprinklers` : ""}`,
-    sub: `${s.watering_slots?.length ? `The meter shows watering at ${s.watering_slots.map((h) => `${h % 12 || 12} ${h < 12 ? "AM" : "PM"}`).join(" and ")}. ` : ""}`
-      + `${fmtNum(s.rain_in, 2)} in of rain, ${fmtNum(s.et0_in, 2)} in of evaporation${ins.need_week_in != null ? `. The lawn needed ${fmtNum(ins.need_week_in, 2)} in last week.` : "."}`,
+    sub: `${insightRange.end ? `${rangeText(insightRange)}. ` : ""}${s.watering_slots?.length ? `The meter shows watering at ${s.watering_slots.map((h) => `${h % 12 || 12} ${h < 12 ? "AM" : "PM"}`).join(" and ")}. ` : ""}`
+      + `${fmtNum(s.rain_in, 2)} in of rain, ${fmtNum(s.et0_in, 2)} in of evaporation${ins.need_week_in != null ? `. The lawn needed ${fmtNum(ins.need_week_in, 2)} in ${insightRange.end ? "over the last 7 of those days" : "last week"}.` : "."}`,
     numbers: [["Per day", `${compact(s.total_gal / Math.max(ins.days, 1))} gal`], ["Sprinklers", share == null ? "–" : `${share}%`, `${compact(s.sprinkler_gal)} gal, ${fmtDuration(s.minutes)}`],
       ["Rain", `${fmtNum(s.rain_in, 2)} in`], ["Evaporation", `${fmtNum(s.et0_in, 2)} in`, "lawn loses about 70%"]],
     actions: acts,
@@ -433,7 +432,7 @@ function fmtSlot(start, end) {
 }
 
 async function renderEnergy(fetch = true) {
-  if (fetch) state.energy = await api("GET", `/api/energy?days=${insightDays}`);
+  if (fetch) state.energy = await api("GET", `/api/energy?${rangeQuery(insightRange)}`);
   if (state.tab !== "insights") return;
   const en = state.energy;
   const css = getComputedStyle(document.documentElement);
@@ -441,7 +440,7 @@ async function renderEnergy(fetch = true) {
               fridges: (css.getPropertyValue("--viz-4") || css.getPropertyValue("--viz-5")).trim() || "#8a6fd1" };
   const s = en.summary;
   view.innerHTML = `${insightControls()}
-    ${!en.has_energy ? `<p class="empty">No electricity data yet. Connect Smart Meter Texas in Settings, then tap <b>Fetch last 4 weeks</b>. Smart Meter Texas posts each day's 15-minute data the next day.</p>` : `
+    ${!en.has_energy ? insightRange.end ? `<p class="empty">No electricity readings for these dates.</p>` : `<p class="empty">No electricity data yet. Connect Smart Meter Texas in Settings, then tap <b>Fetch last 4 weeks</b>. Smart Meter Texas posts each day's 15-minute data the next day.</p>` : `
     ${energyBrief(en)}
     <div id="en-body"></div>`}`;
   bindInsightControls();
@@ -558,7 +557,7 @@ document.addEventListener("click", async (e) => {
 // ---------- Gas (Atmos Energy, daily): always-on use, heating, and the furnace ----------
 let gasData = null;
 async function renderGas(fetch = true) {
-  if (fetch || !gasData) gasData = await api("GET", `/api/gas?days=${insightDays}`);
+  if (fetch || !gasData) gasData = await api("GET", `/api/gas?${rangeQuery(insightRange)}`);
   if (state.tab !== "insights" || insightView !== "gas") return;
   const g = gasData, s = g.summary || {};
   const css = getComputedStyle(document.documentElement);
@@ -627,14 +626,15 @@ function briefHtml({ level = "good", headline, sub, numbers = [], actions = [] }
         <div class="main"><div class="brief-title">${esc(headline)}</div>${sub ? `<div class="sub wrap">${esc(sub)}</div>` : ""}</div></div>
       ${numbers.length ? `<div class="brief-nums">${numbers.map(([l, v, s]) => `<div><span class="tile-label">${esc(l)}</span><b>${v}</b>${s ? `<span class="tile-sub">${s}</span>` : ""}</div>`).join("")}</div>` : ""}
     </div>
-    <div class="section-title"><span>What to do</span>${actions.length ? `<span class="small">${actions.length}</span>` : ""}</div>
+    ${insightRange.end ? `<div class="section-title"><span>What to do</span></div>
+    <div class="card"><div class="row"><span class="sub wrap">These are past dates. Suggestions come from the latest readings.</span></div></div></div>` : `<div class="section-title"><span>What to do</span>${actions.length ? `<span class="small">${actions.length}</span>` : ""}</div>
     ${actions.length ? `<div class="card">${actions.map((a, i) => `<div class="row act">
         <span class="act-n">${i + 1}</span>
         <div class="main"><span class="name">${esc(a.do)}</span>${a.title ? `<span class="sub wrap">${esc(a.title)}</span>` : ""}
           ${a.text || a.why_html ? `<details class="why"><summary>Why</summary>${a.why_html || `<p class="note">${esc(a.text)}</p>`}</details>` : ""}
           ${a.button ? `<div class="act-btns">${a.button}</div>` : ""}</div>
         ${a.usd ? `<span class="act-usd">saves ~$${Math.round(a.usd)}/mo</span>` : ""}</div>`).join("")}</div>`
-      : `<div class="card"><div class="row"><span class="sub">Nothing to do. The readings don't point to any change.</span></div></div>`}</div>`;
+      : `<div class="card"><div class="row"><span class="sub">Nothing to do. The readings don't point to any change.</span></div></div>`}</div>`}`;
 }
 
 function evidenceHtml(findings, parts) {

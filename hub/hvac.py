@@ -310,7 +310,7 @@ def build_hvac(store: HvacStore, thermostats: list[dict], tariff: dict, tmean: d
     fees = 1 + (tariff.get("fees_pct") or 0) / 100
     priced = energy_c is not None and delivery_c is not None
     # Health needs more history than the view shows: the baseline comes from up to 60 days.
-    samples = store.samples(now - timedelta(days=60))
+    samples = store.samples(now - timedelta(days=max(days, 60)))
     run_list = runs(samples, window)
     per_day = daily(run_list, samples, tmean)
     fixes = store.maintenance()

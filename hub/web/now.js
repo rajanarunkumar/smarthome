@@ -4,6 +4,8 @@
 
 let nowMeters = null;
 let nowMetersAt = 0;
+let nowRange = { days: 1, end: null };
+RANGES.now = { get: () => nowRange, set: (r) => { nowRange = r; nowMetersAt = 0; renderNow({ live: () => state.tab === "now" }).catch((err) => toast(err.message)); } };
 
 async function renderNow({ fetch = true, signal, live = () => true } = {}) {
   if (state.devices.length) drawNow(); else setView(skeleton(4));
@@ -11,7 +13,8 @@ async function renderNow({ fetch = true, signal, live = () => true } = {}) {
   const meters = Date.now() - nowMetersAt > 300000 || !nowMeters;
   await Promise.all([
     loadDevices({ signal }),
-    meters ? api("GET", "/api/now", undefined, { signal }).then((m) => { nowMeters = m; nowMetersAt = Date.now(); }) : null,
+    // a slower answer for dates that aren't chosen any more is dropped
+    meters ? ((asked) => api("GET", `/api/now?${rangeQuery(asked)}`, undefined, { signal }).then((m) => { if (asked === nowRange) { nowMeters = m; nowMetersAt = Date.now(); } }))(nowRange) : null,
   ]);
   if (live()) drawNow();
 }
@@ -31,8 +34,8 @@ const throughLabel = (t) => new Date(t.length === 13 ? `${t}:00` : t).toLocaleTi
 function bars(points, { color, unit, digits = 1, label, fmt = (t) => t }) {
   if (!points.length) return "";
   const max = Math.max(...points.map((p) => p.v), 0.0001);
-  const W = 300, H = 90, gap = 2, bw = (W - gap * (points.length - 1)) / points.length;
-  const marks = [0, Math.floor(points.length / 2), points.length - 1];
+  const W = 300, H = 90, gap = points.length > 60 ? 1 : 2, bw = Math.min((W - gap * (points.length - 1)) / points.length, 40);
+  const marks = [...new Set([0, Math.floor(points.length / 2), points.length - 1])];
   return `<svg class="viz now-bars" viewBox="0 0 ${W} ${H + 16}" role="img" aria-label="${esc(label)}">
     ${points.map((p, i) => {
       const h = Math.max((p.v / max) * H, p.v > 0 ? 2 : 0);
@@ -108,6 +111,9 @@ function drawNow() {
 
 ${levitonNow(m.leviton, C)}
     <div class="section-title"><span>Meters</span></div>
+    ${rangeBar("now")}
+    ${m.range ? metersBetween(m, C, meter) : ""}
+    ${m.range ? "" : `
     ${el ? meter("Electricity", `<span class="meter-val">${el.total} kWh</span>`,
         bars(el.hours, { color: C.el, unit: "kWh", digits: 2, label: "Electricity by hour", fmt: hourLabel }),
         `Smart Meter Texas, 24 hours through ${esc(throughLabel(el.through))} ${esc(el.label)}. It posts about a day late.${el.peak_kw ? ` Peak ${el.peak_kw} kW at ${esc(throughLabel(el.peak_at))}.` : ""}`)
@@ -120,8 +126,33 @@ ${levitonNow(m.leviton, C)}
         bars(gas.days, { color: C.gas, unit: "CCF", digits: 1, label: "Gas by day", fmt: (t) => new Date(`${t}T12:00`).toLocaleDateString([], { month: "short", day: "numeric" }) }),
         `Atmos Energy, daily through ${esc(new Date(`${gas.through}T12:00`).toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" }))}. Gas comes once a day.`)
       : ""}
-    ${!el && !wa && !gas ? `<p class="empty">Connect Smart Meter Texas, McKinney water or Atmos Energy (More → Utilities) to see the meters here.</p>` : ""}
+    ${!el && !wa && !gas ? `<p class="empty">Connect Smart Meter Texas, McKinney water or Atmos Energy (More → Utilities) to see the meters here.</p>` : ""}`}
   `);
+}
+
+// The meters for chosen dates: by hour for one day, by day for more.
+function metersBetween(m, C, meter) {
+  const one = m.range.days === 1;
+  const day = (t) => new Date(`${t}T12:00`).toLocaleDateString([], { month: "short", day: "numeric" });
+  const at = one ? hourLabel : day;
+  const avg = (total, n, digits) => one || !n ? "" : ` ${(total / n).toFixed(digits)} a day over ${n} day${n > 1 ? "s" : ""}.`;
+  const late = (t) => t.slice(0, 10) < m.range.last ? ` Readings stop at ${day(t.slice(0, 10))}.` : "";
+  const el = m.electricity, wa = m.water, gas = m.gas, sw = m.switches;
+  const hv = (m.hvac || []).filter((x) => x.heat_min || x.cool_min);
+  const html = [
+    el && meter("Electricity", `<span class="meter-val">${el.total} kWh</span>`, bars(el.hours, { color: C.el, unit: "kWh", digits: one ? 2 : 1, label: "Electricity", fmt: at }),
+      `Smart Meter Texas.${avg(el.total, el.hours.length, 1)} Peak ${el.peak_kw} kW at ${esc(new Date(el.peak_at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }))}.${late(el.through)}`),
+    wa && meter("Water", `<span class="meter-val">${wa.total.toLocaleString()} gal</span>`, bars(wa.hours, { color: C.water, unit: "gal", digits: 0, label: "Water", fmt: at }),
+      `My Water Advisor.${avg(wa.total, wa.hours.length, 0)}${late(wa.through)}`),
+    gas && meter("Gas", `<span class="meter-val">${gas.total} CCF</span>`, one ? "" : bars(gas.days, { color: C.gas, unit: "CCF", digits: 1, label: "Gas by day", fmt: day }),
+      `Atmos Energy.${avg(gas.total, gas.days.length, 1)}${late(gas.through)}`),
+    sw && meter("Lights and switches", `<span class="meter-val">${sw.total} kWh</span>`, one ? "" : bars(sw.days, { color: C.el, unit: "kWh", digits: 2, label: "Leviton switches by day", fmt: day }),
+      `My Leviton.${avg(sw.total, sw.days.length, 2)}`),
+    hv.length && `<div class="card pad meter"><div class="meter-head"><span class="name">Heating and cooling</span></div>
+      ${hv.map((x) => `<div class="row"><span class="main"><span class="name small">${esc(x.name)}</span></span>
+        <span class="sub-value">${[x.heat_min && `${fmtMin(x.heat_min)} heat`, x.cool_min && `${fmtMin(x.cool_min)} cool`].filter(Boolean).join(" · ")}</span></div>`).join("")}</div>`,
+  ].filter(Boolean);
+  return html.join("") || `<p class="empty">No readings for these dates. Electricity and gas arrive about a day late.</p>`;
 }
 
 // Leviton switches and dimmers: today's kWh from the My Leviton cloud, by hour and by switch.

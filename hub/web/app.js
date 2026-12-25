@@ -642,6 +642,56 @@ view.addEventListener("click", async (e) => {
 });
 
 // ---------- device sheet ----------
+// ---------- the date range control (Now and every Insights section) ----------
+// A range is { days, end }: end is the last day, or null for "up to now".
+const isoDay = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const addDays = (iso, n) => { const d = new Date(`${iso}T12:00`); d.setDate(d.getDate() + n); return isoDay(d); };
+const RANGES = {};             // key -> { get, set }: set() stores the range and shows it
+const rangeQuery = (r) => `days=${r.days}${r.end ? `&end=${r.end}` : ""}`;
+const rangePresets = (key) => key === "now" ? [1, 7, 28, 90] : [7, 14, 28, 90];
+
+function rangeText(r) {
+  if (!r.end && r.days === 1) return "Latest 24 hours";
+  const last = r.end || isoDay(new Date()), first = addDays(last, 1 - r.days);
+  const f = (iso, year) => new Date(`${iso}T12:00`).toLocaleDateString([], { month: "short", day: "numeric", ...(year ? { year: "numeric" } : {}) });
+  const year = last.slice(0, 4) !== String(new Date().getFullYear()) || first.slice(0, 4) !== last.slice(0, 4);
+  return r.days === 1 ? f(last, year) : `${f(first, year && first.slice(0, 4) !== last.slice(0, 4))} – ${r.end ? f(last, year) : "today"}`;
+}
+
+function rangeBar(key) {
+  const r = RANGES[key].get();
+  return `<div class="range-bar" data-range="${key}">
+    <span class="range-nav"><button data-r-step="-1" aria-label="Earlier dates">‹</button>
+      <button data-r-pick aria-label="Choose dates, showing ${esc(rangeText(r))}">${esc(rangeText(r))}</button>
+      <button data-r-step="1" aria-label="Later dates" ${r.end ? "" : "disabled"}>›</button></span>
+    <span class="segmented">${rangePresets(key).map((n) => `<button class="${n === r.days ? "on" : ""}" data-r-days="${n}" aria-pressed="${n === r.days}" aria-label="${n === 1 ? "One day" : `${n} days`}">${n}d</button>`).join("")}</span>
+    ${r.end ? `<button class="pill small" data-r-latest>Latest</button>` : ""}</div>`;
+}
+
+document.addEventListener("click", (e) => {
+  const bar = e.target.closest("[data-range]");
+  if (!bar) return;
+  const key = bar.dataset.range, { get, set } = RANGES[key], r = get(), today = isoDay(new Date());
+  const step = e.target.closest("[data-r-step]"), days = e.target.closest("[data-r-days]");
+  const settle = (n, end) => set({ days: n, end: end && end < today ? end : null });
+  if (step) return settle(r.days, addDays(r.end || today, Number(step.dataset.rStep) * r.days));
+  if (days) return settle(Number(days.dataset.rDays), r.end);
+  if (e.target.closest("[data-r-latest]")) return set({ days: r.days, end: null });
+  if (!e.target.closest("[data-r-pick]")) return;
+  const last = r.end || today;
+  openSheet("Choose dates", `<label class="field"><span>From</span><input type="date" id="r-from" max="${today}" value="${addDays(last, 1 - r.days)}"></label>
+    <label class="field"><span>To</span><input type="date" id="r-to" max="${today}" value="${last}"></label>
+    <div class="inline"><button class="pill primary" id="r-ok">Show these dates</button></div>`);
+  $("#r-ok", sheet).addEventListener("click", () => {
+    const a = $("#r-from", sheet).value, b = $("#r-to", sheet).value;
+    const n = Math.round((new Date(`${b}T12:00`) - new Date(`${a}T12:00`)) / 86400000) + 1;
+    if (!(n >= 1) || b > today) { toast("Pick a first day, and a last day that isn't before it or in the future"); return; }
+    if (n > 366) { toast("Pick up to a year"); return; }
+    settle(n, b);
+    sheet.close();
+  });
+});
+
 function openSheet(title, body) {
   sheet.innerHTML = `
     <div class="sheet-head"><h2>${esc(title)}</h2><button class="pill" data-close>Done</button></div>

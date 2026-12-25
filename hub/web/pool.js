@@ -18,7 +18,7 @@ function recsHtml(recs) {
 }
 
 async function renderPool(fetch = true) {
-  if (fetch) [state.pool] = await Promise.all([api("GET", `/api/pool?days=${insightDays}`), loadTrials()]);
+  if (fetch) [state.pool] = await Promise.all([api("GET", `/api/pool?${rangeQuery(insightRange)}`), loadTrials()]);
   if (state.tab !== "insights" || insightView !== "pool") return;
   const p = state.pool, h = p.health, live = p.live;
   if (!p.connected) {
@@ -49,10 +49,10 @@ async function renderPool(fetch = true) {
     ${briefHtml({
       level: worstLevel([lvl === "neutral" ? "good" : lvl, ...actions.map((x) => x.level)]),
       headline: p.cost ? `Pool pump: about $${Math.round(p.cost.per_month)} a month` : `Pool pump: ${title.toLowerCase()}`,
-      sub: `${title}. ${live?.stale ? `Last reading ${asOf}.` : live?.running ? `Running now at ${fmtNum(live.gpm)} GPM, ${fmtPower(live.watts)}${freeNow ? "" : " in paid hours"}.` : "Not running now."}`,
+      sub: `${title}. ${live?.stale ? `Last reading ${asOf}.` : live?.running ? `Running now at ${fmtNum(live.gpm)} GPM, ${fmtPower(live.watts)}${freeNow ? "" : " in paid hours"}.` : insightRange.end ? `${rangeText(insightRange)}.` : "Not running now."}`,
       numbers: [["Per month", p.cost ? `$${Math.round(p.cost.per_month)}` : "–", p.kwh ? `${fmtNum((p.kwh.paid + p.kwh.free) / Math.max(p.kwh.days, 1), 1)} kWh a day` : ""],
         ["In paid hours", p.kwh ? `${fmtNum(p.kwh.paid / Math.max(p.kwh.days, 1), 1)} kWh` : "–", "a day"],
-        ["Flow now", live?.running ? `${fmtNum(live.gpm)} GPM` : "Off", live?.running ? `${fmtPower(live.watts)}, ${fmtNum(live.speed_pct)}%` : ""],
+        insightRange.end ? ["Water moved", `${compact(sum("gallons") / Math.max(days.length, 1))} gal`, "a day"] : ["Flow now", live?.running ? `${fmtNum(live.gpm)} GPM` : "Off", live?.running ? `${fmtPower(live.watts)}, ${fmtNum(live.speed_pct)}%` : ""],
         ["Power vs. clean", h.ratio == null ? "–" : `${h.ratio >= 1 ? "+" : ""}${Math.round((h.ratio - 1) * 100)}%`, "same flow"]],
       actions })}
     ${trialsHtml("pool")}
@@ -147,7 +147,7 @@ async function renderPool(fetch = true) {
 
 // Electricity view: plan, bills and free/paid hours.
 async function planHtml(signal) {
-  const [tou, bills, rc] = await Promise.all([api("GET", `/api/tou?days=${insightDays}`, undefined, { signal }), api("GET", "/api/bills", undefined, { signal }),
+  const [tou, bills, rc] = await Promise.all([api("GET", `/api/tou?${rangeQuery(insightRange)}`, undefined, { signal }), api("GET", "/api/bills", undefined, { signal }),
     api("GET", "/api/reconcile", undefined, { signal }).catch(() => null)]);
   return reconcileHtml(rc) + planBody(tou, bills);
 }

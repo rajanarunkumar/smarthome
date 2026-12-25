@@ -30,7 +30,7 @@ function hvacSetupHtml(connected) {
 }
 
 async function renderHvac(fetch = true) {
-  if (fetch) [state.hvac] = await Promise.all([api("GET", `/api/hvac?days=${insightDays}`), loadTrials()]);
+  if (fetch) [state.hvac] = await Promise.all([api("GET", `/api/hvac?${rangeQuery(insightRange)}`), loadTrials()]);
   if (state.tab !== "insights" || insightView !== "hvac") return;
   const p = state.hvac;
   const anyConnected = p.connected.nest || p.connected.lennox;
@@ -63,8 +63,8 @@ async function renderHvac(fetch = true) {
       sub: p.systems.map((x) => `${x.name}: ${(HVAC_LEVEL[x.health.level] || HVAC_LEVEL.learning)[1].toLowerCase()}`).join(" · "),
       numbers: [["Per month", priced.length ? `$${Math.round(month)}` : "–", priced.length ? "from the meter" : "learning"],
         ["In paid hours", priced.length ? `$${Math.round(paidMonth)}` : "–", `${clock(p.window.end * 60)}–${clock(p.window.start * 60)}`],
-        ["Running now", running.length ? running.map((x) => x.live.hvac === "COOLING" ? "Cooling" : "Heating").join(", ") : "Idle", running.map((x) => esc(x.name)).join(", ")],
-        ["Runs this week", String(p.systems.reduce((t, x) => t + (x.runs_week || 0), 0)), ""]],
+        insightRange.end ? ["Dates", rangeText(insightRange), ""] : ["Running now", running.length ? running.map((x) => x.live.hvac === "COOLING" ? "Cooling" : "Heating").join(", ") : "Idle", running.map((x) => esc(x.name)).join(", ")],
+        [insightRange.end ? "Runs, last 7 days" : "Runs this week", String(p.systems.reduce((t, x) => t + (x.runs_week || 0), 0)), ""]],
       actions })}
     ${trialsHtml("hvac")}
     ${evidenceHtml(p.recommendations.filter((r) => !r.do), [

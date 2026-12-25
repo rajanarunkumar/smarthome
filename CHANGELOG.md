@@ -47,6 +47,10 @@ When opening a pull request to `main`, add a new section at the top. The version
 - **The log** opens full screen, one entry per row with time, level and source; filter by Warnings or Errors, by
   source or by text; tracebacks fold under their entry; routine HTTP request lines are hidden unless asked for;
   a Latest button when you've scrolled up; Copy what's shown.
+- **Pick any dates, the same way everywhere.** Now and every Insights section share one control: earlier and later
+  arrows, 1 to 90 days, or any two dates up to a year apart. Now shows one day by the hour and longer ranges by day,
+  with heating and cooling time and Leviton switches. Reports for past dates use only readings from those dates, and
+  suggestions show only for the latest ones.
 - **Try a schedule, compare, undo.** One tap changes it, the hub keeps what was there before, shows the numbers
   before and after, and Undo puts it back.
   - **Sprinklers: test each zone.** Every zone runs alone for 10 minutes, one every 2 hours after midnight, so the
