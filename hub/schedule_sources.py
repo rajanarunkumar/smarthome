@@ -452,6 +452,8 @@ class KasaRules(Source):
             except Exception as exc:  # noqa: BLE001 - one device must not hide the others
                 self.missing += dev not in self.devs.values()
                 log.info("Kasa schedules at a device: %s", type(exc).__name__)
+                if dev not in self.devs.values():
+                    await dev.disconnect()
         await asyncio.gather(*(one(d) for d in todo))
 
     @staticmethod
