@@ -13,7 +13,7 @@ When opening a pull request to `main`, add a new section at the top. The version
   every 15 seconds, next to the meters: the latest 24 hours of electricity and water and two weeks of gas. Each meter
   says how fresh it is (Smart Meter Texas is about a day late, water a few hours, gas daily).
 - **Home**: a short list of what needs attention (a door unlocked, a low battery, devices not responding, the air
-  filter, gas above what the weather explains, a missed backup) and cards for inside temperature, power in use,
+  filter, gas above what the weather explains, a missed backup) and cards for power in use
   and yesterday's electricity (with its cost), water and gas. Tap one to go to its insight. Scenes are a row of
   shortcuts at the top; the full list is one tap away.
 - **Tiles show the value that matters** (68°, 80%, 42 W) large. Meters and sensors get their own icons and group.
@@ -22,8 +22,8 @@ When opening a pull request to `main`, add a new section at the top. The version
 - **Favorites** at the top of Home: hold a device (or right-click) and turn on "Show in Favorites".
 - **Lights, Climate, Security and Media** at the top of Home, each with its state. Tap one for all its devices by
   room. Lights and Media have **All off** with Undo; Security has **Lock all** when a door is unlocked.
-- **Which version is live** is always clear: a label at the top of every tab names it, More says since when, the Update sheet says whether
-  an update is still being tried or has taken over, and a page left open through an update offers to load the new one.
+- **Which version is live** is always clear: a label at the top of every tab names it, More says since
+  when, the Update sheet says whether an update is still being tried or has taken over, and a page left open through an update offers to load the new one.
 - **Speaker groups** made in Home Assistant show on Home and under Media, to play, stop or set the volume of all at once.
 - **Devices without a room** are called out at the top of Home with a proposal: one tap approves it, with Undo.
 - **Search** (⌘K, Ctrl+K or the magnifier): devices, rooms, scenes, pages, settings and actions such as "turn off
@@ -86,13 +86,13 @@ When opening a pull request to `main`, add a new section at the top. The version
 - **Chart or table, section by section.** Daily water, electricity, gas, pool pump electricity and each
   heating/cooling system have a Chart / Table switch on the section itself, remembered per section. It replaces
   the page-wide Show table button.
-- **Sort into rooms.** "No room yet" on Home has a Sort into rooms button. It suggests a room for each device
+- **Sort into rooms.** The proposal suggests a room for each device
   from its name: an existing room when its name appears ("Kitchen speaker" goes to Kitchen), otherwise the usual
   room for words like island, porch or vanity, or the obvious place for a pool pump or sprinklers. Rooms that
   don't exist yet are marked new and created on apply. Every row can be unticked or given another room first;
   devices nothing points to are listed, not guessed.
 - **Ask Home is a full screen, not a small pop-up.** On a phone it fills the screen; on a laptop it's a
-  panel on the right, so the page stays in view (⌘K or Ctrl+K opens it). The message box stays at the bottom,
+  panel on the right, so the page stays in view. The message box stays at the bottom,
   grows with what you type, and Enter sends (Shift+Enter for a new line). Suggestions are cards, replies show
   lists and bold, and a typing indicator shows while it thinks. The model picker and New sit in the header.
 - **Laptop layout.** From 1024 px wide the tabs become a sidebar and content widens to 1240 px. Home's
@@ -110,8 +110,7 @@ When opening a pull request to `main`, add a new section at the top. The version
   rest of the hour at the flow the pump settles into; the "full speed with no flow" warning is gone, and how often
   it primes is shown as evidence.
 - **Pool**: Pentair reports about hourly while nobody watches, and each reading counted for only 5 minutes, so run
-  time, gallons and cost came out far too low. A reading now counts until the next while the pump runs. New
-  warning when the pump runs at full speed with no flow at the same times on several days.
+  time, gallons and cost came out far too low. A reading now counts until the next while the pump runs.
 - Gas readings Atmos reports that no house could burn in a day (a meter swap or reset) are left out of every figure.
 
 ## v0.6.0 — Everything in Home Assistant on the hub; Energy dashboard; Atmos gas insights
