@@ -47,6 +47,10 @@ When opening a pull request to `main`, add a new section at the top. The version
 - **The log** opens full screen, one entry per row with time, level and source; filter by Warnings or Errors, by
   source or by text; tracebacks fold under their entry; routine HTTP request lines are hidden unless asked for;
   a Latest button when you've scrolled up; Copy what's shown.
+- **Ask Home is a full screen, not a small pop-up.** On a phone it fills the screen; on a laptop it's a
+  panel on the right, so the page stays in view (⌘K or Ctrl+K opens it). The message box stays at the bottom,
+  grows with what you type, and Enter sends (Shift+Enter for a new line). Suggestions are cards, replies show
+  lists and bold, and a typing indicator shows while it thinks. The model picker and New sit in the header.
 - **Laptop layout.** From 1024 px wide the tabs become a sidebar and content widens to 1240 px. Home's
   readings wrap instead of scrolling sideways and the tiles use more columns. Each Insights summary sits beside its
   "What to do", and More's groups flow into two or three columns.
