@@ -134,7 +134,11 @@ class Updater:
             name = name.removeprefix("origin/")
             if name in ("HEAD", "origin") or not BRANCH_RE.match(name):
                 continue
-            branches.append({"name": name, "updated": rel, "subject": subj[:100]})
+            branches.append({"name": name, "updated": rel, "subject": subj[:100], "new": 0, "version": None})
+        for b in branches[:40]:                       # what each has that the running version doesn't: a preview to try
+            new = await self.git("rev-list", "--count", f"HEAD..origin/{b['name']}", check=False)
+            if new.isdigit() and int(new):
+                b.update(new=int(new), version=await asyncio.to_thread(deploy.name_of, f"refs/remotes/origin/{b['name']}", self.repo))
         behind = ahead = 0
         incoming: list[str] = []
         if any(b["name"] == branch for b in branches):

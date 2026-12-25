@@ -92,6 +92,7 @@ def test_status_shows_branch_incoming_changes_and_branches(repos):
     st = asyncio.run(FakePython(clone).status())
     assert st["branch"] == "main" and st["behind"] == 1 and st["ahead"] == 0 and st["incoming"][0].endswith("second")
     assert {b["name"] for b in st["branches"]} == {"main", "feature"} and st["dirty"] == []
+    assert next(b for b in st["branches"] if b["name"] == st["branch"])["new"] == st["behind"] > 0      # shown even when nothing is folded open
 
 
 def test_pull_installs_new_requirements_and_restarts(repos):

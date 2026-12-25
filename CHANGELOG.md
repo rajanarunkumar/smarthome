@@ -19,6 +19,10 @@ When opening a pull request to `main`, add a new section at the top. The version
 - **Sunrise and sunset** for schedules run by this hub, up to 2 hours before or after.
 - Schedules made here can be edited; before, they had to be deleted and made again.
 
+### Changed
+- **Update the hub** lists previews (branches with something newer than what's running) at the top, by version. While
+  the hub ran a release, the branches were folded away and easy to miss.
+
 ### Not possible
 - Govee, Nest, Dyson, LG ThinQ, Leviton and Smart Life don't let the hub read the schedules made in their apps.
 

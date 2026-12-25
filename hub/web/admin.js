@@ -357,13 +357,14 @@ function releasesCard(st, running) {
 
 // Branches read like releases: tap one for its notes, its changes and what installing it means.
 const branchInfo = {};
-function branchesCard(st, running) {
-  const rows = [...st.branches].sort((a, b) => (b.name === st.branch) - (a.name === st.branch) || (b.name === "main") - (a.name === "main"));
+const isPreview = (b) => b.new > 0 && b.name !== "main";
+function branchesCard(st, running, list = st.branches) {
+  const rows = [...list].sort((a, b) => (b.name === st.branch) - (a.name === st.branch) || (b.name === "main") - (a.name === "main"));
   return `<div class="card">${rows.map((b) => {
     const on = b.name === st.branch;
     return `<details class="release" data-branch="${esc(b.name)}">
-      <summary class="row"><span class="main"><span class="name small">${esc(b.name)}</span><span class="sub wrap">${esc(b.subject)} · ${esc(b.updated)}</span></span>
-        <span class="sub-value">${on ? (st.behind ? `<b>${st.behind} new</b>` : "running") : ""}</span></summary>
+      <summary class="row"><span class="main"><span class="name small">${esc(isPreview(b) && b.version ? b.version : b.name)}</span><span class="sub wrap">${isPreview(b) && b.version ? `${esc(b.name)}<br>` : ""}${esc(b.subject)} · ${esc(b.updated)}</span></span>
+        <span class="sub-value">${b.new ? `<b>${b.new} new</b>` : on ? "running" : ""}</span></summary>
       <div data-branch-body>${branchInfo[b.name] ? branchHtml(branchInfo[b.name], st, running) : `<p class="note">Loading…</p>`}</div></details>`;
   }).join("")}</div>`;
 }
@@ -440,25 +441,27 @@ function drawUpdate(st) {
   body.innerHTML = `
     ${liveCard(st)}
     ${lastUpdateHtml(st.last)}
+    ${st.branches.some(isPreview) ? `<div class="section-title"><span>Previews to try</span></div>
+      ${branchesCard(st, running, st.branches.filter(isPreview))}
+      <p class="note">Newer than what's running, and not released yet. Tap one for its notes and to switch to it.</p>` : ""}
     ${releasesCard(st, running)}
-    <details class="advanced" ${st.detached ? "" : "open"}><summary class="section-title"><span>Branches (latest changes, before a release)</span></summary>
+    <div class="section-title"><span>Branches</span></div>
     <div class="card">
       <div class="row"><span class="sub wrap">${st.fetch_error ? `Couldn't check GitHub: ${esc(st.fetch_error)}`
-        : st.behind ? `${st.behind} new change(s) on GitHub:` : "Up to date with GitHub."}${st.ahead ? ` This Mac has ${st.ahead} commit(s) GitHub doesn't.` : ""}</span></div>
+        : st.detached ? "Running a release, not a branch." : st.behind ? `${st.behind} new change(s) on GitHub:` : "Up to date with GitHub."}${st.ahead ? ` This Mac has ${st.ahead} commit(s) GitHub doesn't.` : ""}</span></div>
       ${st.incoming.length ? `<div class="row"><ul class="update-list">${st.incoming.map((l) => `<li>${esc(l)}</li>`).join("")}</ul></div>` : ""}
       ${st.dirty.length ? `<div class="row"><span class="sub wrap">Edited on this Mac (updating will stop until these are committed or discarded): ${esc(st.dirty.join(", "))}</span></div>` : ""}
     </div>
-    ${branchesCard(st, running)}
+    ${branchesCard(st, running, st.branches.filter((b) => !isPreview(b)))}
     <p class="note">An update is tried first as a second copy beside the running hub, with a copy of your data. The hub switches only if that copy answers, and goes back by itself if the new version then can't start.</p>
     <div class="inline">
       <button class="pill danger" id="upd-restart" ${running ? "disabled" : ""}>Restart</button>
     </div>
-    </details>
     ${st.service ? "" : `<p class="note">The hub isn't running as the background service, so a restart replaces its process. Run scripts/install-service.sh once to make restarts and start-at-login automatic.</p>`}
     ${job ? `<div class="card update-log"><div class="row"><span class="name small">${{ running: "Updating…", restarting: "Switching over…", done: "Done", failed: "Didn't update" }[job.state] || job.state} · ${esc(job.branch)}</span></div>
       <pre>${esc(job.log.join("\n"))}</pre></div>` : ""}`;
   const start = async (branch, restart) => {
-    if (branch !== st.branch && !(await ask(`Switch the hub from ${st.branch} to ${branch}?`, { ok: "Switch" }))) return;
+    if (branch !== st.branch && !(await ask(`Switch the hub from ${st.detached ? st.release || st.name : st.branch} to ${branch}?`, { ok: "Switch" }))) return;
     try { updateFrom = state.version; await api("POST", "/api/admin/update", { branch, restart }); pollUpdate(); }
     catch (err) { toast(err.message); }
   };
