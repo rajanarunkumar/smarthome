@@ -882,5 +882,5 @@ details.ev > .ev-body > .section-title:first-child { margin-top: 0; }
 [data-branch-body] { padding: 0 14px 12px; }
 [data-branch-body] .release-notes { padding-left: 0; padding-right: 0; }
 
-.now-bars { display: block; width: 100%; max-width: 620px; }
+svg.viz.now-bars { display: block; width: 100%; max-width: 620px !important; }
 @media (min-width: 1024px) { .meters { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; align-items: start; } .meters .meter { margin: 0; } }
