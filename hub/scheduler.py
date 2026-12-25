@@ -16,6 +16,8 @@ from datetime import datetime
 from typing import Any, Callable
 
 from .adapters.base import Adapter
+from .ids import new_id
+from .sync import SOLO
 from .models import DAYS, Action, HubError, Schedule, ScheduleIn, StateIn, Trigger
 
 log = logging.getLogger(__name__)
@@ -38,6 +40,7 @@ class HubScheduler(Adapter):
         )
         self.db.commit()
         self._task: asyncio.Task | None = None
+        self.coord = SOLO  # with replica hubs: only the leader runs schedules, and each run once (hub/sync.py)
 
     async def start(self) -> None:
         self._task = asyncio.create_task(self._loop())
@@ -55,12 +58,16 @@ class HubScheduler(Adapter):
 
     async def run_due(self, now: datetime) -> list[int]:
         """Run every enabled schedule whose minute is now and that hasn't run this minute."""
+        if not self.coord.leader():
+            return []
         stamp, hhmm, day = now.strftime("%Y-%m-%d %H:%M"), now.strftime("%H:%M"), DAYS[now.weekday()]
         ran = []
         for row in self._rows():
             if not row["enabled"] or row["time"] != hhmm or day not in json.loads(row["days"]) \
                     or row["last_run"] == stamp:
                 continue
+            if not await self.coord.claim(f"schedule/{row['id']}/{stamp}"):
+                continue  # another hub ran it
             self.db.execute("UPDATE hub_schedules SET last_run = ? WHERE id = ?", (stamp, row["id"]))
             self.db.commit()
             action = Action(**json.loads(row["action"]))
@@ -90,8 +97,8 @@ class HubScheduler(Adapter):
         if any(d.startswith("schlage:") for d in device_ids):
             raise HubError(400, "Locks can't be scheduled.")
         cur = self.db.execute(
-            "INSERT INTO hub_schedules (name, device_ids, action, time, days, enabled) VALUES (?, ?, ?, ?, ?, ?)",
-            (spec.name, json.dumps(device_ids), spec.action.model_dump_json(), spec.trigger.time,
+            "INSERT INTO hub_schedules (id, name, device_ids, action, time, days, enabled) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (new_id(), spec.name, json.dumps(device_ids), spec.action.model_dump_json(), spec.trigger.time,
              json.dumps(spec.days), int(spec.enabled)),
         )
         self.db.commit()

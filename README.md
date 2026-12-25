@@ -155,6 +155,8 @@ Everything lives on the Mac running the hub, in `~/.smarthome/` (owner-only, mod
 
 Not stored: device state (it's read live from the devices and cached in memory only), Dyson/Schlage/other account sessions beyond the keys above.
 
+With replica hubs, `hub.db` also holds the sync bookkeeping (`_sync_*` tables) and `secrets.json` holds the sync key and the other Macs' addresses under `sync`.
+
 Backups: `~/.smarthome/` is the whole system. Copy it to restore on another Mac (stop the hub first). It contains passwords, so keep the copy private and encrypted; turn on FileVault. Don't commit it.
 
 ## Backing up to your own S3 bucket
@@ -178,6 +180,62 @@ python -m hub.backup restore hub-20261122-033000.enc --key "<recovery key>" --to
 It refuses a folder that isn't empty (add `--force` to overwrite) and rejects anything in the archive that would land outside the target. Afterwards copy the recovery key back to `~/.smarthome/backup.key` if you want new backups to keep using it.
 
 Notes: the AWS secret key is stored in `secrets.json` like the other logins (or use `aws configure` so it isn't stored by the hub). The archive contains your plain-text service passwords, which is why it's encrypted before it leaves the Mac. Don't put the recovery key in the same bucket.
+
+## Replica hubs (two Macs)
+
+Run the hub on two (or more) Macs that keep each other in step. Each Mac runs the whole hub with its own full copy of the data, answers the app on its own and keeps working when the other is off. Put a Tailscale Service in front (below) and the app reaches either Mac at one address.
+
+**Shared:** rooms and names, hub schedules, sprinkler programs and their history, flow tests, electricity, water, weather, thermostat, pool and bill history, zone photos, every setting and login (including the Google sign-in client ID and allowed emails), and the sign-ins themselves (sessions, Face ID passkeys, iPhone app tokens), so you stay signed in whichever Mac answers.
+**Kept on each Mac:** its own addresses for sign-in, the Ring and Nest login tokens (both services replace them on every refresh, so one shared token would keep signing the other Mac out), the per-install ids that Ecovacs, Lennox and LG ThinQ use to tell clients apart, and the backup log.
+
+**How it works.** The Macs talk to each other over the tailnet at their own `https://<mac>.<tailnet>.ts.net` addresses, using a token derived from the sync key, and every call retries. A change you make reaches the other Mac within a few seconds, and data the leader collects within 30 seconds. A sign-in step reaches it before the answer goes back to your phone. If the same thing is changed on both Macs at once, the newer change wins on both. A Mac that was off catches up when it comes back. After 25 days away it has to join again, because each Mac keeps 30 days of changes.
+
+**Who runs the automations.** Both Macs serve the app, but only one, the *leader*, runs hub schedules, sprinkler programs, flow tests, the nightly backup and the data collection (meter, water, weather, device activity). Smart Meter Texas allows about two reads an hour across both Macs. Your S3 bucket chooses the leader, because two Macs alone can't tell "the other Mac is down" from "the link between us is down". The leader renews a lease every 15 seconds. If it stops for about 75 seconds, the other Mac takes over by itself and runs anything that fell due in the last 3 minutes. Each run of a schedule, program, flow test or backup first takes a one-time lock in S3, so nothing runs twice, even while the lead changes hands. If S3 can't be reached, the current leader carries on and the other Mac doesn't take over. The one case that can double an action is a Mac that loses the internet while the other can still reach S3. **Take the lead** in Settings moves the automations to the Mac you're using.
+
+**Set up**
+1. On the Mac that has your data, set up **Backup to your S3 bucket** if you haven't, and let the backup user read the sync folder. Its policy becomes (replace `YOUR-BUCKET`; `smarthome` is the folder):
+   ```json
+   {"Version":"2012-10-17","Statement":[
+     {"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::YOUR-BUCKET/smarthome/*"},
+     {"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::YOUR-BUCKET/smarthome/sync/*"}]}
+   ```
+   The backups themselves (`smarthome/hub-*.enc`) stay unreadable to it. Only `smarthome/sync/` (the leader lease and the one-time locks) can be read, and the 30-day lifecycle rule clears old locks.
+2. On that Mac: **Settings → Replica hubs**, give it a name, **Start**, and save the **sync key** in your password manager.
+3. On the other Mac (hub installed and signed in): **Settings → Replica hubs**, enter the first Mac's address and the sync key, then **Join**. Its rooms, schedules, history and settings are replaced with the first Mac's, and it gets the S3 settings from it.
+4. **Google sign-in:** both Macs now use the first Mac's Google client ID. In Google Cloud, add the second Mac's address (with a trailing `/`) as another **Authorized redirect URI** on that client.
+5. **Ring and Nest:** sign in to Ring once on the second Mac. For Nest, add the second Mac's address to the Nest OAuth client's redirect URIs, then **Settings → Nest → Link** on that Mac.
+6. Face ID passkeys are tied to the address you sign in at: set one up once at each address you use.
+
+**Leave** in Settings stops a Mac syncing. It keeps its data, and the other Macs carry on without it.
+
+### One address for both (Tailscale Services)
+
+A [Tailscale Service](https://tailscale.com/kb/1552/tailscale-services) gives both Macs one name, such as `https://smarthome.<tailnet>.ts.net`, and Tailscale sends each connection to a Mac that's up. It needs Tailscale 1.86 or later on both Macs, and an Owner or Admin of the tailnet.
+
+1. **Access controls:** a Service host must be a tagged device. Add the tag, and let you reach the Service and both Macs, and the Macs reach each other:
+   ```json
+   "tagOwners": {"tag:smarthome": ["autogroup:admin"]},
+   "grants": [
+     {"src": ["autogroup:member"], "dst": ["svc:smarthome"], "ip": ["443"]},
+     {"src": ["autogroup:member", "tag:smarthome"], "dst": ["tag:smarthome"], "ip": ["443"]}
+   ],
+   "autoApprovers": {"services": {"svc:smarthome": ["tag:smarthome"]}}
+   ```
+2. **Machines:** on each Mac's row, **Edit ACL tags** → `tag:smarthome`. A tagged Mac belongs to the tailnet instead of your user account.
+3. **Services → Advertise → Define a Service:** name `smarthome`, endpoint `tcp:443`.
+4. On each Mac, alongside its own `tailscale serve --bg 8420` (the Macs use their own addresses to talk to each other):
+   ```bash
+   tailscale serve --service=svc:smarthome --https=443 127.0.0.1:8420
+   ```
+   Check with `tailscale serve status`. Approve both Macs under the Service's **Service hosts** if they weren't approved automatically.
+5. On each Mac, add the shared address to the hub's sign-in addresses, then restart the hub:
+   ```bash
+   cd ~/smarthome && .venv/bin/python -c 'import sys; from hub.config import Secrets; s = Secrets(); a = s.get("auth"); a["origins"] = sorted(set(a["origins"]) | {sys.argv[1]}); s.set("auth", a)' https://smarthome.YOUR-TAILNET.ts.net
+   ```
+   ```bash
+   launchctl kickstart -k gui/$(id -u)/local.smarthome.hub
+   ```
+6. In Google Cloud, add `https://smarthome.YOUR-TAILNET.ts.net/` as an Authorized redirect URI on the shared client. On the iPhone, open the shared address, sign in, set up Face ID and add it to the Home Screen. Before taking a Mac down for maintenance, run `tailscale serve drain svc:smarthome` on it.
 
 ## LG ThinQ with a Google (or Apple) sign-in
 

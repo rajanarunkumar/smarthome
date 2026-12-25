@@ -24,6 +24,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 
 from .history import _solve
+from .ids import new_id
 from .units import energy as fmt_energy, power as fmt_power
 
 BALANCE_F = 65.0
@@ -95,8 +96,8 @@ class EnergyStore:
         return out
 
     def add_fixed_load(self, name: str, type_: str, kwh_year: float | None, note: str | None = None) -> int:
-        cur = self.db.execute("INSERT INTO fixed_loads (name, type, kwh_year, note) VALUES (?, ?, ?, ?)",
-                              (name, type_, kwh_year, note))
+        cur = self.db.execute("INSERT INTO fixed_loads (id, name, type, kwh_year, note) VALUES (?, ?, ?, ?, ?)",
+                              (new_id(), name, type_, kwh_year, note))
         self.db.commit()
         return cur.lastrowid
 
@@ -176,8 +177,8 @@ class EnergyStore:
             if device_id not in seen:
                 name, kind, since = self._open.pop(device_id)
                 if now - since >= timedelta(minutes=2):
-                    self.db.execute("INSERT INTO device_activity (device_id, name, kind, start, end) VALUES (?, ?, ?, ?, ?)",
-                                    (device_id, name, kind, since.isoformat(timespec="minutes"),
+                    self.db.execute("INSERT INTO device_activity (id, device_id, name, kind, start, end) VALUES (?, ?, ?, ?, ?, ?)",
+                                    (new_id(), device_id, name, kind, since.isoformat(timespec="minutes"),
                                      now.isoformat(timespec="minutes")))
         self.db.commit()
 

@@ -30,6 +30,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 from typing import Iterable
 from .units import dur
+from .ids import new_id
 
 STEADY_GPM = 1.5          # within this of the target counts as holding it
 MAX_GAP_S = 300           # a longer gap between readings isn't counted as running time
@@ -91,8 +92,8 @@ class PoolStore:
         return [dict(zip(cols, r)) for r in cur.fetchall()]
 
     def log(self, action: str, at: datetime, note: str | None = None) -> dict:
-        cur = self.db.execute("INSERT INTO pool_maintenance (at, action, note) VALUES (?, ?, ?)",
-                              (at.isoformat(timespec="minutes"), action, note))
+        cur = self.db.execute("INSERT INTO pool_maintenance (id, at, action, note) VALUES (?, ?, ?, ?)",
+                              (new_id(), at.isoformat(timespec="minutes"), action, note))
         self.db.commit()
         return {"id": cur.lastrowid, "at": at.isoformat(timespec="minutes"), "action": action, "note": note}
 

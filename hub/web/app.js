@@ -969,6 +969,9 @@ function renderSettings() {
     <div class="section-title"><span>Backup to your S3 bucket</span></div>
     <div class="card" id="backup-card"><div class="row"><span class="sub">Loading…</span></div></div>
 
+    <div class="section-title"><span>Replica hubs</span></div>
+    <div class="card" id="sync-card"><div class="row"><span class="sub">Loading…</span></div></div>
+
     <div class="section-title"><span>Stored on this Mac</span></div>
     <div class="card" id="storage-card"><div class="row"><span class="sub">Loading…</span></div></div>
 
@@ -987,6 +990,7 @@ function renderSettings() {
 
   loadStorage();
   loadBackup();
+  loadSync();
   $("#sign-out")?.addEventListener("click", signOut);
   $("#add-passkey")?.addEventListener("click", async (e) => {
     e.target.disabled = true;
@@ -1557,6 +1561,109 @@ async function loadBackup() {
       } catch (err) { toast(err.message); e.target.disabled = false; e.target.textContent = "Connect and back up now"; }
     });
   }
+}
+
+// ---------- replica hubs (hub/sync.py) ----------
+let syncDraft = {};
+const SYNC_FIELDS = ["sy-peer", "sy-key", "sy-name", "sy-addr"];
+
+async function loadSync() {
+  const box = $("#sync-card");
+  if (!box) return;
+  let s;
+  try { s = await api("GET", "/api/sync"); } catch (err) { box.innerHTML = `<div class="row"><span class="sub">${esc(err.message)}</span></div>`; return; }
+  if (!box.isConnected) return;
+  const ago = (t) => { if (!t) return "never"; const m = Math.round((Date.now() / 1000 - t) / 60); return m < 1 ? "just now" : m < 60 ? `${m} min ago` : `${Math.round(m / 60)} h ago`; };
+  if (s.enabled) {
+    const lead = s.role === "leader";
+    box.innerHTML = `
+      <div class="row"><div class="main"><span class="name">${esc(s.name)} · ${lead ? "leader" : "replica"}</span>
+        <span class="sub wrap">${esc(s.address || "")}<br>${lead ? "This hub runs the schedules, sprinkler programs, flow tests, backups and data collection." :
+          `${esc(s.leader?.name || "Another hub")} runs the schedules and collection; this hub serves the app and takes over if it stops.`}</span></div></div>
+      ${s.peers.map((p) => `<div class="row"><div class="main"><span class="name small">${esc(p.name || p.hub)}${p.leader ? " · leader" : ""}</span>
+        <span class="sub wrap">${esc(p.address)} · ${p.error ? `<b>${esc(p.error)}</b>` : `in step, ${ago(p.last_ok)}`}</span></div></div>`).join("") ||
+        `<div class="row"><span class="sub wrap">No other hub yet. On the other Mac: Settings → Replica hubs → Join, with this hub's address and sync key.</span></div>`}
+      ${s.lease_error ? `<div class="row"><span class="sub wrap"><b>Leader lease:</b> ${esc(s.lease_error)}</span></div>` : ""}
+      ${s.error ? `<div class="row"><span class="sub wrap"><b>Sync:</b> ${esc(s.error)}</span></div>` : ""}
+      ${s.waiting ? `<div class="row"><span class="sub">${s.waiting} change(s) not yet taken by every hub</span></div>` : ""}
+      <div class="row"><div class="inline" style="width:100%">
+        <button class="pill primary" id="sync-now">Sync now</button>
+        ${lead ? "" : `<button class="pill" id="sync-lead">Take the lead</button>`}
+        <button class="pill" id="sync-key">Sync key</button>
+        <button class="pill danger" id="sync-leave">Leave</button></div></div>`;
+    $("#sync-now").addEventListener("click", async (e) => {
+      e.target.disabled = true;
+      try { const r = await api("POST", "/api/sync/now", undefined, { timeout: 120000 }); toast(r.error ? r.error : `In step: ${r.received} change(s) received`); } catch (err) { toast(err.message); }
+      loadSync();
+    });
+    $("#sync-lead")?.addEventListener("click", async (e) => {
+      e.target.disabled = true;
+      try { await api("POST", "/api/sync/leader"); toast("This hub now runs the automations"); } catch (err) { toast(err.message); }
+      loadSync();
+    });
+    $("#sync-key").addEventListener("click", showSyncKey);
+    $("#sync-leave").addEventListener("click", async (e) => {
+      if (e.target.dataset.armed !== "1") { e.target.dataset.armed = "1"; e.target.textContent = "Tap again to leave"; return; }
+      try { await api("DELETE", "/api/sync"); toast("This hub left. Its data stays; the other hubs carry on."); loadSync(); } catch (err) { toast(err.message); }
+    });
+    return;
+  }
+  box.innerHTML = `
+    <div class="row"><div class="main"><span class="name">Not set up</span>
+      <span class="sub wrap">Run the hub on two Macs that keep each other in step: rooms, names, schedules, history, settings, logins and sign-ins.
+      Either one answers the app; only one (the leader) runs the automations, and the other takes over if it stops.
+      ${s.s3_ready ? "" : "<b>To start here, set up the S3 backup first:</b> the bucket decides which hub leads. A hub that joins gets the S3 settings from the other one."}</span></div></div>
+    <div class="row key-row"><input type="text" id="sy-name" placeholder="Name for this hub (e.g. Office Mac)" maxlength="40">
+      <input type="text" id="sy-addr" value="${esc(s.address || "")}" placeholder="This Mac's https://….ts.net address" autocapitalize="none" spellcheck="false"></div>
+    <div class="row"><div class="main"><span class="name small">This hub has the data</span>
+      <span class="sub wrap">Start here; the other Macs join it and copy everything from it.</span></div>
+      <button class="pill primary" id="sy-start" style="flex:none" ${s.s3_ready ? "" : "disabled"}>Start</button></div>
+    <div class="row key-row"><input type="text" id="sy-peer" placeholder="Other hub's address (https://….ts.net)" autocapitalize="none" spellcheck="false">
+      <input type="password" id="sy-key" placeholder="Its sync key" autocomplete="off" spellcheck="false"></div>
+    <div class="row"><div class="main"><span class="name small">Join another hub</span>
+      <span class="sub wrap">Replaces this hub's rooms, schedules, history and settings with the other hub's. Its own sign-in address stays.</span></div>
+      <button class="pill" id="sy-join" style="flex:none">Join</button></div>`;
+  for (const id of SYNC_FIELDS) {
+    const el = $("#" + id);
+    if (id in syncDraft) el.value = syncDraft[id];
+    el.addEventListener("input", () => { syncDraft[id] = el.value; });
+  }
+  const mine = () => ({ name: $("#sy-name").value.trim(), address: $("#sy-addr").value.trim() });
+  $("#sy-start").addEventListener("click", async (e) => {
+    e.target.disabled = true;
+    const start = (force) => api("POST", "/api/sync/start", { ...mine(), force });
+    try {
+      try { await start(false); } catch (err) {
+        if (!/start anyway/.test(err.message) || !confirm(`${err.message}\n\nStart anyway?`)) throw err;
+        await start(true);
+      }
+      syncDraft = {};
+      await loadSync();
+      showSyncKey();
+    } catch (err) { toast(err.message); e.target.disabled = false; }
+  });
+  $("#sy-join").addEventListener("click", async (e) => {
+    if (e.target.dataset.armed !== "1") { e.target.dataset.armed = "1"; e.target.textContent = "Tap again: replace this hub's data"; return; }
+    e.target.disabled = true; e.target.textContent = "Joining…";
+    try {
+      const r = await api("POST", "/api/sync/join", { peer: $("#sy-peer").value.trim(), key: $("#sy-key").value.trim(), ...mine() }, { timeout: 600000 });
+      syncDraft = {};
+      toast(`Joined ${r.from}: ${r.rows} rows copied`);
+      state.devices = [];
+      loadSync();
+    } catch (err) { toast(err.message); e.target.disabled = false; e.target.textContent = "Join"; e.target.dataset.armed = ""; }
+  });
+}
+
+async function showSyncKey() {
+  try {
+    const { key } = await api("GET", "/api/sync/key");
+    openSheet("Sync key", `
+      <p>Enter this, with this hub's address, on the other Mac (Settings → Replica hubs → Join). Anyone with it and access to your tailnet can read the hub's data: keep it in your password manager.</p>
+      <div class="card pad"><code style="word-break:break-all;user-select:all">${esc(key)}</code></div>
+      <div class="inline"><button class="pill" id="sk-copy">Copy</button><button class="pill primary" data-close>Done</button></div>`);
+    $("#sk-copy", sheet).addEventListener("click", async () => { try { await navigator.clipboard.writeText(key); toast("Copied"); } catch { toast("Select the key and copy it"); } });
+  } catch (err) { toast(err.message); }
 }
 
 async function showRecoveryKey() {

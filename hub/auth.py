@@ -87,6 +87,16 @@ class Auth:
                 created     INTEGER NOT NULL,
                 last_used   INTEGER
             );
+            -- Sign-ins in progress (Google round trip, Face ID challenge, app code). In the database, not in memory,
+            -- so with two hubs behind one address the answer can come back to either hub.
+            CREATE TABLE IF NOT EXISTS auth_pending (
+                key     TEXT PRIMARY KEY,
+                kind    TEXT NOT NULL,
+                value   BLOB NOT NULL,
+                origin  TEXT NOT NULL,
+                email   TEXT,
+                expires REAL NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS app_tokens (
                 token_hash TEXT PRIMARY KEY,
                 email      TEXT NOT NULL,
@@ -97,7 +107,6 @@ class Auth:
             """
         )
         self.db.commit()
-        self._pending: dict[str, Pending] = {}
         self._jwks = jwt.PyJWKClient(
             GOOGLE_CERTS_URL, cache_keys=True, lifespan=3600,
             # certifi's CA list: python.org's macOS Python has none until "Install Certificates" is run
@@ -130,18 +139,22 @@ class Auth:
 
     # Pending challenges
     def _put(self, pending: Pending) -> str:
-        now = time.time()
-        for key in [k for k, p in self._pending.items() if p.expires < now]:
-            del self._pending[key]
+        self.db.execute("DELETE FROM auth_pending WHERE expires < ?", (time.time(),))
         key = secrets.token_urlsafe(16)
-        self._pending[key] = pending
+        self.db.execute("INSERT INTO auth_pending (key, kind, value, origin, email, expires) VALUES (?, ?, ?, ?, ?, ?)",
+                        (key, pending.kind, pending.value, pending.origin, pending.email, pending.expires))
+        self.db.commit()
         return key
 
     def _take(self, key: str, kind: str) -> Pending:
-        pending = self._pending.pop(key, None)
-        if pending is None or pending.kind != kind or pending.expires < time.time():
+        row = self.db.execute("SELECT kind, value, origin, email, expires FROM auth_pending WHERE key = ?",
+                              (key or "",)).fetchone()
+        if row is not None:
+            self.db.execute("DELETE FROM auth_pending WHERE key = ?", (key,))  # one use only
+            self.db.commit()
+        if row is None or row[0] != kind or row[4] < time.time():
             raise HubError(400, "That sign-in attempt expired. Please try again.")
-        return pending
+        return Pending(row[0], row[1], row[2], row[3], row[4])
 
     # Sessions
     @staticmethod
@@ -205,7 +218,9 @@ class Auth:
         row = self.db.execute("SELECT email FROM app_tokens WHERE token_hash = ?", (token_hash,)).fetchone()
         if row is None or not self._allowed(row[0]):
             return None
-        self.db.execute("UPDATE app_tokens SET last_used = ? WHERE token_hash = ?", (int(time.time()), token_hash))
+        now = int(time.time())  # at most hourly: every write is copied to the other hubs
+        self.db.execute("UPDATE app_tokens SET last_used = ? WHERE token_hash = ? AND COALESCE(last_used, 0) < ?",
+                        (now, token_hash, now - 3600))
         self.db.commit()
         return {"email": row[0], "method": "ios-app"}
 

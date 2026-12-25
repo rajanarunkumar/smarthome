@@ -174,6 +174,8 @@ class Backups:
         db.commit()
         self._task: asyncio.Task | None = None
         self._lock = asyncio.Lock()
+        from .sync import SOLO
+        self.coord = SOLO  # with replica hubs: the leader backs up, once a night
 
     @property
     def config(self) -> dict:
@@ -240,7 +242,9 @@ class Backups:
         while True:
             await asyncio.sleep(60)
             try:
-                if self.active and should_run(datetime.now(), self._last(ok=True), self._last()):
+                now = datetime.now()
+                if self.active and self.coord.leader() and should_run(now, self._last(ok=True), self._last()) \
+                        and await self.coord.claim(f"backup/{now.date().isoformat()}"):
                     await self.run()
             except Exception as exc:  # noqa: BLE001 - recorded already; keep the loop alive
                 log.warning("Backup: %s", exc)

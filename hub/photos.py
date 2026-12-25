@@ -23,6 +23,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .models import HubError
+from .ids import new_id
 
 log = logging.getLogger(__name__)
 MAX_UPLOAD = 15 * 1024 * 1024
@@ -193,8 +194,8 @@ class PhotoStore:
         name = f"zone{zone}-{now.strftime('%Y%m%d-%H%M%S')}.jpg"
         jpeg = await asyncio.to_thread(to_jpeg, image_bytes, 2048)
         (self.folder / name).write_bytes(jpeg)
-        cur = self.db.execute("INSERT INTO zone_photos (zone, taken, file, green_share, coverage, vari) VALUES (?, ?, ?, ?, ?, ?)",
-                              (zone, now.isoformat(timespec="minutes"), name, metrics["green_share"], metrics["coverage"], metrics["vari"]))
+        cur = self.db.execute("INSERT INTO zone_photos (id, zone, taken, file, green_share, coverage, vari) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                              (new_id(), zone, now.isoformat(timespec="minutes"), name, metrics["green_share"], metrics["coverage"], metrics["vari"]))
         self.db.commit()
         return self.get(cur.lastrowid)
 

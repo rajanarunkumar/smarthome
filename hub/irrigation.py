@@ -19,6 +19,8 @@ import logging
 from datetime import date, datetime, timedelta
 
 from .history import HistoryStore
+from .ids import new_id
+from .sync import SOLO
 from .models import DAYS, HubError
 
 log = logging.getLogger(__name__)
@@ -64,6 +66,7 @@ class SmartPrograms:
         )
         db.commit()
         self._task: asyncio.Task | None = None
+        self.coord = SOLO  # with replica hubs: only the leader starts programs, and each start once
 
     def start(self) -> None:
         self._task = asyncio.create_task(self._loop())
@@ -97,8 +100,8 @@ class SmartPrograms:
         values = (program["name"], json.dumps(sorted(program["starts"])), json.dumps(program["days"]),
                   json.dumps(program["zones"]), int(program.get("enabled", True)), int(program.get("smart", True)))
         if program_id is None:
-            cur = self.db.execute("INSERT INTO irrigation_programs (name, starts, days, zones, enabled, smart) "
-                                  "VALUES (?, ?, ?, ?, ?, ?)", values)
+            cur = self.db.execute("INSERT INTO irrigation_programs (id, name, starts, days, zones, enabled, smart) "
+                                  "VALUES (?, ?, ?, ?, ?, ?, ?)", (new_id(), *values))
             program_id = cur.lastrowid
         else:
             self.db.execute("UPDATE irrigation_programs SET name=?, starts=?, days=?, zones=?, enabled=?, smart=? "
@@ -111,8 +114,8 @@ class SmartPrograms:
         self.db.commit()
 
     def _log(self, program_id: int, ran: bool, factor: float, reason: str, now: datetime) -> None:
-        self.db.execute("INSERT INTO irrigation_decisions (at, program_id, ran, factor, reason) VALUES (?, ?, ?, ?, ?)",
-                        (now.isoformat(timespec="minutes"), program_id, int(ran), factor, reason))
+        self.db.execute("INSERT INTO irrigation_decisions (id, at, program_id, ran, factor, reason) VALUES (?, ?, ?, ?, ?, ?)",
+                        (new_id(), now.isoformat(timespec="minutes"), program_id, int(ran), factor, reason))
         self.db.commit()
 
     def start_program(self, program: dict, now: datetime, smart: bool | None = None) -> dict:
@@ -127,12 +130,16 @@ class SmartPrograms:
         return decision
 
     async def run_due(self, now: datetime) -> list[int]:
+        if not self.coord.leader():
+            return []
         stamp, hhmm, day = now.strftime("%Y-%m-%d %H:%M"), now.strftime("%H:%M"), DAYS[now.weekday()]
         started = []
         for program in self.programs():
             if not program["enabled"] or hhmm not in program["starts"] or day not in program["days"] \
                     or program["last_run"] == stamp:
                 continue
+            if not await self.coord.claim(f"irrigation/{program['id']}/{stamp}"):
+                continue  # another hub started it
             self.db.execute("UPDATE irrigation_programs SET last_run = ? WHERE id = ?", (stamp, program["id"]))
             self.db.commit()
             self.start_program(program, now)
