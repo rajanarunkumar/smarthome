@@ -139,8 +139,8 @@ class HaSetup:
             step = await self._rest("POST", "/api/config/config_entries/flow", {"handler": handler, "show_advanced_options": False})
         except HubError as exc:
             if exc.status == 404 and handler in HACS:
-                raise HubError(409, f"{HACS[handler]} isn't installed in Home Assistant. In Home Assistant, Settings → Marketplace, install {HACS[handler]} "
-                                    "from it, restart Home Assistant, then try again.") from exc
+                raise HubError(409, f"{HACS[handler]} isn't installed in Home Assistant. In Home Assistant, Settings → Marketplace, install {HACS[handler]}, "
+                                    "restart Home Assistant, then try again.") from exc
             raise
         if step.get("flow_id"):
             self._started[step["flow_id"]] = time.time()

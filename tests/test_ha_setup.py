@@ -144,7 +144,7 @@ def test_hacs_integration_not_installed_says_so_and_user_flows_can_be_cancelled(
     fake, setup = ha
     with pytest.raises(HubError) as exc:
         asyncio.run(setup.start("lennox"))
-    assert "HACS" in exc.value.message
+    assert "Marketplace" in exc.value.message
     step = asyncio.run(setup.start("rainbird"))
     asyncio.run(setup.cancel(step["flow_id"]))
     assert fake.deleted == [step["flow_id"]]
