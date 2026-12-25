@@ -2,8 +2,11 @@
 requirements, and restart.
 
 Only fast-forward pulls: if the Mac's copy has commits or edits of its own, the update stops and says so
-instead of merging or discarding anything. Restarting relies on the launchd service (scripts/install-service.sh),
-which starts the hub again whenever it stops; without it, the hub replaces its own process.
+instead of merging or discarding anything.
+
+Blue/green: the new version is first checked out beside the running one and started on a spare port, with a copy of
+the database and no accounts. Only if it answers does the hub switch to it (hub/deploy.py keeps the socket open during
+the switch, and goes back to the previous version if the new one can't start).
 """
 
 from __future__ import annotations
@@ -12,11 +15,19 @@ import asyncio
 import logging
 import os
 import re
+import shutil
 import signal
+import socket
+import sqlite3
 import sys
+import tempfile
 import time
 from pathlib import Path
 
+import httpx
+
+from . import deploy
+from .config import data_dir
 from .models import HubError
 
 log = logging.getLogger(__name__)
@@ -44,8 +55,34 @@ def changelog_section(text: str, version: str) -> tuple[str | None, str]:
 
 def version_key(tag: str) -> tuple[int, ...]:
     return tuple(int(x) for x in tag[1:].split("."))
+
+
+def new_notes(ours: str, base: str) -> tuple[str | None, str]:
+    """What a branch adds to CHANGELOG.md: its newest section, or only the entries the base doesn't have in it."""
+    head = next((line[3:].split(" ", 1)[0] for line in ours.splitlines() if line.startswith("## v")), None)
+    if head is None:
+        return None, ""
+    title, notes = changelog_section(ours, head)
+    _, had = changelog_section(base, head)
+    if not had:
+        return title, notes
+
+    def entries(text: str) -> list[str]:
+        out: list[str] = []
+        for line in text.splitlines():
+            if line.startswith((" ", "\t")) and out:
+                out[-1] += "\n" + line
+            elif line.strip():
+                out.append(line)
+        return out
+    old = set(entries(had))
+    fresh = [e for e in entries(notes) if e not in old]
+    return (title, "\n".join(fresh)) if any(not e.startswith("#") for e in fresh) else (None, "")
+
+
 GIT_TIMEOUT = 90
 PIP_TIMEOUT = 900
+REHEARSAL_S = 60          # how long the new version gets to answer on the spare port
 
 
 class Updater:
@@ -117,7 +154,37 @@ class Updater:
         return {"release": running_release, "releases": releases, "detached": branch == "HEAD",
                 "branch": branch, "commit": short, "subject": subject, "when": when, "dirty": dirty,
                 "ahead": ahead, "behind": behind, "incoming": incoming, "branches": branches[:40],
-                "fetch_error": fetch_error, "service": self.under_launchd(), "job": self.job}
+                "fetch_error": fetch_error, "service": self.under_launchd(), "job": self.job, "last": deploy.last_result()}
+
+    async def branch_details(self, branch: str) -> dict:
+        """What a release page says, for a branch: its notes, its changes since main, and what installing it means."""
+        if not BRANCH_RE.match(branch) or branch.startswith("-") or ".." in branch:
+            raise HubError(400, "That isn't a branch name.")
+        ref = f"refs/remotes/origin/{branch}"
+        if not await self.git("rev-parse", "--verify", "--quiet", ref, check=False):
+            raise HubError(404, f"There's no branch {branch} on GitHub.")
+        tags = [r for r in (await self.git("tag", "--merged", ref, "--list", "v*", check=False)).splitlines() if TAG_RE.match(r)]
+        release = max(tags, key=version_key) if tags else None
+        # main is compared with its newest release; any other branch with main
+        base = (f"refs/tags/{release}" if release else None) if branch == "main" else "refs/remotes/origin/main"
+        if base and not await self.git("rev-parse", "--verify", "--quiet", base, check=False):
+            base = None
+        span = f"{base}..{ref}" if base else ref
+        commits = []
+        for line in (await self.git("log", "--no-merges", "-n", "60", "--format=%h\x1f%s\x1f%cs", span)).splitlines():
+            h, subject, day = (line.split("\x1f") + ["", ""])[:3]
+            commits.append({"commit": h, "subject": subject, "date": day})
+        count = int(await self.git("rev-list", "--no-merges", "--count", span))
+        behind = int(await self.git("rev-list", "--count", f"{ref}..{base}")) if base else 0
+        ours = await self.git("show", f"{ref}:CHANGELOG.md", check=False)
+        theirs = await self.git("show", f"{base}:CHANGELOG.md", check=False) if base else ""
+        title, notes = new_notes(ours, theirs)
+        files = (await self.git("diff", "--name-only", f"{base}...{ref}")).splitlines() if base else []
+        packages = "requirements.txt" in (await self.git("diff", "--name-only", "HEAD", ref)).splitlines()
+        return {"name": branch, "title": title, "notes": notes[:20000], "commits": commits, "count": count, "files": len(files),
+                "release": release, "base": "main" if branch != "main" else release, "behind_base": behind, "packages": packages,
+                "to_install": int(await self.git("rev-list", "--count", f"HEAD..{ref}")),
+                "dropped": int(await self.git("rev-list", "--count", f"{ref}..HEAD"))}
 
     async def _contains(self, tag: str) -> bool:
         proc = await asyncio.create_subprocess_exec("git", "merge-base", "--is-ancestor", tag, "HEAD", cwd=self.repo,
@@ -154,6 +221,84 @@ class Updater:
         self._task = asyncio.create_task(self._install_tag(tag, restart) if tag else self._update(branch, restart))
         return self.job
 
+    # ---- try the new version beside the running one ----
+    async def rehearse(self, rev: str) -> None:
+        """Start `rev` on a spare port with a copy of the data. Raises, with nothing changed, if it doesn't answer."""
+        self._say("Trying the new version beside the running one…")
+        work = Path(tempfile.mkdtemp(prefix="smarthome-next-"))      # only this user can open it
+        tree = work / "hub"
+        try:
+            await self.git("worktree", "add", "--detach", str(tree), rev)
+            python = self.python
+            if (await self.git("diff", "--name-only", "HEAD", rev, "--", "requirements.txt")).strip():
+                self._say("It needs other packages: installing them apart from the running ones (a few minutes)…")
+                await self._run(self.python, "-m", "venv", str(work / "venv"), timeout=PIP_TIMEOUT)
+                python = str(work / "venv" / "bin" / "python")
+                await self._run(python, "-m", "pip", "install", "-q", "-r", str(tree / "requirements.txt"), timeout=PIP_TIMEOUT)
+            await self._start_copy(tree, work, python)
+            self._say("It starts and answers.")
+        finally:
+            await self.git("worktree", "remove", "--force", str(tree), check=False)
+            await asyncio.to_thread(shutil.rmtree, work, True)
+            await self.git("worktree", "prune", check=False)
+
+    async def _start_copy(self, tree: Path, work: Path, python: str) -> None:
+        home = work / "data"
+        home.mkdir(mode=0o700)
+        env = {k: v for k, v in os.environ.items() if k not in (deploy.FD_ENV, "XPC_SERVICE_NAME")}
+        env |= {"SMARTHOME_HOME": str(home), deploy.REHEARSAL_ENV: "1", "PYTHONDONTWRITEBYTECODE": "1"}
+        app = tree / "hub" / "app.py"
+        if not app.exists() or "deploy.rehearsing()" not in app.read_text():
+            # an older version would start its schedules and talk to devices, so only check that it loads
+            args, port = [python, "-c", "import hub.app"], None
+        else:
+            await asyncio.to_thread(self._copy_db, home)
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
+            args = [python, "-m", "hub", "--port", str(port)]
+        out = work / "start.log"
+        with out.open("wb") as f:
+            proc = await asyncio.create_subprocess_exec(*args, cwd=tree, env=env, stdout=f, stderr=f)
+        try:
+            ends = time.monotonic() + REHEARSAL_S
+            async with httpx.AsyncClient(trust_env=False, timeout=3) as http:
+                while time.monotonic() < ends:
+                    if proc.returncode is not None:
+                        if port is None and proc.returncode == 0:
+                            return
+                        break
+                    if port is not None:
+                        try:
+                            if (await http.get(f"http://127.0.0.1:{port}/api/health")).status_code == 200:
+                                return
+                        except httpx.HTTPError:
+                            pass
+                    await asyncio.sleep(0.3)
+            tail = "\n".join(out.read_text(errors="replace").strip().splitlines()[-6:])
+            raise HubError(502, "The new version doesn't start, so nothing was changed. The hub keeps running as it is.\n" + tail[-800:])
+        finally:
+            if proc.returncode is None:
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), 8)
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+
+    @staticmethod
+    def _copy_db(home: Path) -> None:
+        """The new version upgrades a copy of the real database, so a failing upgrade shows here first."""
+        source = data_dir() / "hub.db"
+        if not source.exists():
+            return
+        src, dst = sqlite3.connect(f"file:{source}?mode=ro", uri=True), sqlite3.connect(home / "hub.db")
+        try:
+            src.backup(dst)
+        finally:
+            src.close()
+            dst.close()
+
     async def _install_tag(self, tag: str, restart: bool) -> None:
         """Move the hub to exactly that release (git checkout of the tag), install changed packages, restart."""
         job = self.job
@@ -165,6 +310,9 @@ class Updater:
             if dirty:
                 raise HubError(409, "The Mac's copy has changes of its own, so nothing was changed. Commit or discard them first:\n" + dirty[:400])
             before = await self.git("rev-parse", "HEAD")
+            target = await self.git("rev-parse", f"refs/tags/{tag}^{{commit}}")
+            if target != before:
+                await self.rehearse(target)
             await self.git("checkout", "--detach", f"refs/tags/{tag}")
             after = await self.git("rev-parse", "HEAD")
             self._say(f"Now on release {tag}." if before != after else f"Already on {tag}.")
@@ -176,7 +324,8 @@ class Updater:
                     self._say("Packages installed." + (f"\n{out[-600:]}" if out else ""))
             job["state"], job["changed"] = "done", before != after
             if restart and before != after:
-                self._say("Restarting the hub…")
+                deploy.expect(before, after, tag, "requirements.txt" in changed)
+                self._say("Switching over… requests wait a few seconds.")
                 job["state"] = "restarting"
                 asyncio.get_running_loop().call_later(1.0, self.restart_now)
         except HubError as exc:
@@ -203,6 +352,9 @@ class Updater:
             if dirty:
                 raise HubError(409, "The Mac's copy has changes of its own, so nothing was pulled. Commit or discard them first:\n" + dirty[:400])
             before = await self.git("rev-parse", "HEAD")
+            target = await self.git("rev-parse", remote)
+            if target != before:
+                await self.rehearse(target)
             current = await self.git("rev-parse", "--abbrev-ref", "HEAD")
             if current != branch:
                 exists = await self.git("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False)
@@ -230,7 +382,8 @@ class Updater:
             job["state"] = "done"
             job["changed"] = before != after
             if restart and before != after:
-                self._say("Restarting the hub…")
+                deploy.expect(before, after, branch, "requirements.txt" in changed)
+                self._say("Switching over… requests wait a few seconds.")
                 job["state"] = "restarting"
                 asyncio.get_running_loop().call_later(1.0, self.restart_now)
         except HubError as exc:
@@ -247,8 +400,9 @@ class Updater:
         return os.environ.get("XPC_SERVICE_NAME") == SERVICE_LABEL
 
     def restart_now(self) -> None:
-        """Under launchd, stop cleanly and let launchd start the hub again (about 10 s). Otherwise replace this
-        process with a fresh one."""
+        """Finish open requests, then replace this process with a fresh one that takes over its socket."""
+        if deploy.request_restart():
+            return
         if self.under_launchd():
             os.kill(os.getpid(), signal.SIGTERM)
         else:

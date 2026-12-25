@@ -152,7 +152,7 @@ function drawAdmin() {
       ${busyTool("cache-clear", "Clear caches", 'data-adm="cache" data-reload="0"', "Start empty; the next screen waits for the devices")}
     </div>
     <div class="card danger-card"><button class="row tool-row danger" data-restart><span class="set-ic" aria-hidden="true">${icon("power")}</span>
-      <span class="main"><span class="name">Restart the hub</span><span class="sub">Back in about 10 seconds</span></span></button></div>
+      <span class="main"><span class="name">Restart the hub</span><span class="sub">Back in a few seconds</span></span></button></div>
 
     ${fold("system", "System details", `${p.threads} threads · ${d.requests.per_min} requests/min`, `<div class="adm-grid">
       <div class="adm-card"><div class="adm-label">${dot("ok")} Hub up</div><div class="adm-value">${fmtDur(p.uptime_s)}</div>
@@ -307,6 +307,7 @@ let updatePoll = null;
 view.addEventListener("click", (e) => { if (e.target.closest("[data-update-open]")) openUpdate(); });
 
 async function openUpdate() {
+  for (const k of Object.keys(branchInfo)) delete branchInfo[k];
   openSheet("Update the hub", `<p class="note">Checking GitHub…</p>`);
   let st;
   try { st = await api("GET", "/api/admin/update"); } catch (err) { $(".sheet-body", sheet).innerHTML = `<p class="note">${esc(err.message)}</p>`; return; }
@@ -353,13 +354,48 @@ function releasesCard(st, running) {
     </div>`;
 }
 
+// Branches read like releases: tap one for its notes, its changes and what installing it means.
+const branchInfo = {};
+function branchesCard(st, running) {
+  const rows = [...st.branches].sort((a, b) => (b.name === st.branch) - (a.name === st.branch) || (b.name === "main") - (a.name === "main"));
+  return `<div class="card">${rows.map((b) => {
+    const on = b.name === st.branch;
+    return `<details class="release" data-branch="${esc(b.name)}">
+      <summary class="row"><span class="main"><span class="name small">${esc(b.name)}</span><span class="sub wrap">${esc(b.subject)} · ${esc(b.updated)}</span></span>
+        <span class="sub-value">${on ? (st.behind ? `<b>${st.behind} new</b>` : "running") : ""}</span></summary>
+      <div data-branch-body>${branchInfo[b.name] ? branchHtml(branchInfo[b.name], st, running) : `<p class="note">Loading…</p>`}</div></details>`;
+  }).join("")}</div>`;
+}
+
+function branchHtml(b, st, running) {
+  const on = b.name === st.branch, plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+  const facts = [b.release ? `Includes ${b.release}` : "", b.base ? `${plural(b.count, "change")} since ${b.base}${b.files ? `, ${plural(b.files, "file")}` : ""}` : plural(b.count, "change"),
+    b.behind_base && b.name !== "main" ? `misses ${plural(b.behind_base, "change")} that main has` : "",
+    b.to_install ? `${plural(b.to_install, "change")} you don't run yet` : "nothing you don't already run",
+    b.dropped && !on ? `leaves out ${plural(b.dropped, "change")} you run now` : "", b.packages ? "installs other packages (a few minutes)" : ""].filter(Boolean);
+  const same = on && !b.to_install;
+  return `<p class="note">${esc(facts.join(" · "))}.</p>
+    <div class="release-notes">${b.notes ? `<h4>${esc(b.title || "What's new")}</h4>${mdNotes(b.notes)}` : ""}</div>
+    ${b.commits.length ? `<details class="why" ${b.notes ? "" : "open"}><summary>${b.count > b.commits.length ? `Latest ${b.commits.length} of ${b.count} changes` : plural(b.count, "change")}</summary>
+      <ul class="update-list">${b.commits.map((c) => `<li>${esc(c.subject)} <span class="sub">${esc(c.commit)}, ${esc(c.date)}</span></li>`).join("")}</ul></details>` : ""}
+    ${same ? "" : `<div class="inline"><button class="pill primary" data-branch-go="${esc(b.name)}" ${running ? "disabled" : ""}>${on ? "Pull" : "Switch to it"} and restart</button>
+      <button class="pill" data-branch-pull="${esc(b.name)}" ${running ? "disabled" : ""}>${on ? "Pull" : "Switch"} only</button></div>`}`;
+}
+
+function lastUpdateHtml(last) {
+  if (!last || last.ok) return "";
+  return `<div class="card"><div class="row rec"><span class="status status-serious" aria-hidden="true">!</span><div class="main"><span class="name">The update to ${esc(last.label)} didn't start</span>
+    <span class="sub wrap">${esc(last.reason || "")} ${last.back_to ? `The hub went back to ${esc(last.back_to)}.` : "Check the hub on the Mac."} ${esc(new Date(last.at * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }))}</span></div></div></div>`;
+}
+
 function drawUpdate(st) {
   const body = $(".sheet-body", sheet);
   if (!body) return;
   const job = st.job;
   const running = job && (job.state === "running" || job.state === "restarting");
-  const opts = st.branches.map((b) => `<option value="${esc(b.name)}" ${b.name === st.branch ? "selected" : ""}>${esc(b.name)} · ${esc(b.updated)}</option>`).join("");
+  const opened = new Set([...body.querySelectorAll("details[data-branch][open]")].map((d) => d.dataset.branch));
   body.innerHTML = `
+    ${lastUpdateHtml(st.last)}
     ${releasesCard(st, running)}
     <details class="advanced" ${st.detached ? "" : "open"}><summary class="section-title"><span>Branches (latest changes, before a release)</span></summary>
     <div class="card">
@@ -370,32 +406,42 @@ function drawUpdate(st) {
       ${st.incoming.length ? `<div class="row"><ul class="update-list">${st.incoming.map((l) => `<li>${esc(l)}</li>`).join("")}</ul></div>` : ""}
       ${st.dirty.length ? `<div class="row"><span class="sub wrap">Edited on this Mac (updating will stop until these are committed or discarded): ${esc(st.dirty.join(", "))}</span></div>` : ""}
     </div>
-    <label class="field"><span>Branch</span><select id="upd-branch">${opts}</select></label>
+    ${branchesCard(st, running)}
+    <p class="note">An update is tried first as a second copy beside the running hub, with a copy of your data. The hub switches only if that copy answers, and goes back by itself if the new version then can't start.</p>
     <div class="inline">
-      <button class="pill primary" id="upd-go" ${running ? "disabled" : ""}>Pull and restart</button>
-      <button class="pill" id="upd-pull" ${running ? "disabled" : ""}>Pull only</button>
       <button class="pill danger" id="upd-restart" ${running ? "disabled" : ""}>Restart</button>
     </div>
     </details>
     ${st.service ? "" : `<p class="note">The hub isn't running as the background service, so a restart replaces its process. Run scripts/install-service.sh once to make restarts and start-at-login automatic.</p>`}
-    ${job ? `<div class="card update-log"><div class="row"><span class="name small">${{ running: "Updating…", restarting: "Restarting…", done: "Done", failed: "Didn't update" }[job.state] || job.state} · ${esc(job.branch)}</span></div>
+    ${job ? `<div class="card update-log"><div class="row"><span class="name small">${{ running: "Updating…", restarting: "Switching over…", done: "Done", failed: "Didn't update" }[job.state] || job.state} · ${esc(job.branch)}</span></div>
       <pre>${esc(job.log.join("\n"))}</pre></div>` : ""}`;
-  const start = async (restart) => {
-    const branch = $("#upd-branch", sheet).value;
+  const start = async (branch, restart) => {
     if (branch !== st.branch && !(await ask(`Switch the hub from ${st.branch} to ${branch}?`, { ok: "Switch" }))) return;
     try { await api("POST", "/api/admin/update", { branch, restart }); pollUpdate(); }
     catch (err) { toast(err.message); }
   };
   sheet.querySelectorAll("[data-install]").forEach((b) => b.addEventListener("click", async () => {
     const tag = b.dataset.install;
-    if (!confirm(`Move the hub to ${tag} and restart? It's back in about 10 seconds.${(st.releases.find((r) => r.tag === tag) || {}).newer ? "" : " This goes back to an older release; newer data stays as it is."}`)) return;
+    if (!confirm(`Move the hub to ${tag} and restart? It's tried out first, then takes over in a few seconds.${(st.releases.find((r) => r.tag === tag) || {}).newer ? "" : " This goes back to an older release; newer data stays as it is."}`)) return;
     try { await api("POST", "/api/admin/update", { tag, restart: true }); pollUpdate(); }
     catch (err) { toast(err.message); }
   }));
-  $("#upd-go", sheet).addEventListener("click", () => start(true));
-  $("#upd-pull", sheet).addEventListener("click", () => start(false));
+  const wire = (root) => {
+    root.querySelectorAll("[data-branch-go]").forEach((b) => b.addEventListener("click", () => start(b.dataset.branchGo, true)));
+    root.querySelectorAll("[data-branch-pull]").forEach((b) => b.addEventListener("click", () => start(b.dataset.branchPull, false)));
+  };
+  wire(body);
+  body.querySelectorAll("details[data-branch]").forEach((d) => {
+    const name = d.dataset.branch, into = $("[data-branch-body]", d);
+    d.addEventListener("toggle", async () => {
+      if (!d.open || branchInfo[name]) return;
+      try { branchInfo[name] = await api("GET", `/api/admin/update/branch?name=${encodeURIComponent(name)}`); into.innerHTML = branchHtml(branchInfo[name], st, running); wire(into); }
+      catch (err) { into.innerHTML = `<p class="note">${esc(err.message)}</p>`; }
+    });
+    if (opened.has(name) || (name === st.branch && st.behind && !opened.size)) d.open = true;
+  });
   $("#upd-restart", sheet).addEventListener("click", async (e) => {
-    if (!(await ask("Restart the hub now? It's back in about 10 seconds.", { ok: "Restart", danger: true }))) return;
+    if (!(await ask("Restart the hub now? It's back in a few seconds.", { ok: "Restart", danger: true }))) return;
     e.target.disabled = true;
     try { await api("POST", "/api/admin/restart"); toast("Restarting…"); waitForHub(); }
     catch (err) { toast(err.message); e.target.disabled = false; }
@@ -436,7 +482,7 @@ async function waitForHub() {
 view.addEventListener("click", async (e) => {
   const b = e.target.closest("[data-restart]");
   if (!b) return;
-  if (!(await ask("Restart the hub now? It's back in about 10 seconds.", { ok: "Restart", danger: true }))) return;
+  if (!(await ask("Restart the hub now? It's back in a few seconds.", { ok: "Restart", danger: true }))) return;
   b.disabled = true;
   try {
     await api("POST", "/api/admin/restart");

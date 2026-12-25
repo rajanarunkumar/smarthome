@@ -876,3 +876,8 @@ details.ev > .ev-body > .section-title:first-child { margin-top: 0; }
 .range-nav button { border: 0; background: none; color: var(--ink); font-size: 14px; font-weight: 600; min-height: 32px; min-width: 36px; padding: 4px 8px; border-radius: 999px; }
 .range-nav button:disabled { color: var(--muted); opacity: .4; }
 .range-nav [data-r-step] { font-size: 20px; line-height: 1; }
+
+.power-row.rest { opacity: .65; }
+
+[data-branch-body] { padding: 0 14px 12px; }
+[data-branch-body] .release-notes { padding-left: 0; padding-right: 0; }

@@ -416,6 +416,22 @@ def daily_series(days: list[str], runs: list[dict], water_daily: dict[str, float
     return out
 
 
+def split_by_zone(zones: list[dict], sprinkler_gal: float | None) -> dict | None:
+    """Sprinkler water by zone: minutes × gallons per minute where a zone's flow is known. What the meter shows
+    beyond that is left unassigned rather than guessed. None until at least one zone's flow is known."""
+    known = [z for z in zones if z["gallons"]]
+    if not known or not sprinkler_gal:
+        return None
+    assigned = sum(z["gallons"] for z in known)
+    total = max(sprinkler_gal, assigned)
+    rows = [{"zone": z["zone"], "label": z["label"], "gallons": z["gallons"], "share": round(z["gallons"] / total, 3),
+             "tested": bool(z["flow_tests"])} for z in sorted(known, key=lambda z: -z["gallons"])]
+    rest = total - assigned
+    return {"zones": rows, "unassigned_gal": round(rest) if rest >= 0.05 * total else 0,
+            "unassigned_share": round(rest / total, 3) if rest >= 0.05 * total else 0,
+            "unmeasured": [z["label"] for z in zones if not z["gpm"]]}
+
+
 def overnight_leak(hourly: dict[str, float], busy: set[str], nights: int = 7) -> dict | None:
     """Lowest use between 1 and 5 AM on recent nights; steady flow there means something is running or leaking."""
     lows = []
@@ -638,7 +654,7 @@ def build_insights(store: HistoryStore, zone_label, areas: dict[int, float], day
             "minutes": round(sum(r["minutes"] for r in past)),
             "watering_slots": metered["slots"], "metered_gal": round(sum(metered["per_day"].values())),
         },
-        "series": series, "zones": zones, "leak": leak,
+        "series": series, "zones": zones, "split": split_by_zone(zones, sprinkler if measured_days else None), "leak": leak,
         "recommendations": recommendations(series, flow, dict(week_minutes), areas, zone_label, leak, today.isoformat()),
         "need_week_in": round(need_week, 2) if need_week is not None else None, "tmean7_f": round(tmean7) if tmean7 else None,
         "has_water": bool(measured_days), "has_hourly": bool(hourly_all), "has_weather": bool(weather),

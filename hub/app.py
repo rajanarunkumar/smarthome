@@ -64,6 +64,7 @@ from .bills import BillStore, bills_report, import_folder, tariff_from
 from .history import HistoryStore, align_hourly, build_insights, confirm_with_meter, missing_runs
 from .irrigation import SmartPrograms
 from .flowtest import FlowTests
+from . import deploy
 from .ranges import Period
 from .trials import Trials, hvac_report, pool_report, zone_report
 from .history import minutes_by_hour
@@ -737,6 +738,10 @@ class Hub:
 async def lifespan(app: FastAPI):
     hub = Hub()
     app.state.hub = hub
+    if deploy.rehearsing():  # a new version tried out before the switch: it answers, but touches no device or schedule
+        async with mcp_endpoint(app, hub):
+            yield
+        return
     await hub.sync.start()   # learn whether this hub leads before any schedule can run
     for adapter in hub.adapters:
         try:
@@ -744,8 +749,10 @@ async def lifespan(app: FastAPI):
         except Exception as exc:  # noqa: BLE001 - one brand failing must not stop the hub
             log.warning("%s did not start: %s", adapter.label, exc)
     hub.start_background()
+    settled = asyncio.get_running_loop().call_later(deploy.SETTLE_S, deploy.confirm)
     async with mcp_endpoint(app, hub):
         yield
+    settled.cancel()
     hub.irrigation.close()
     hub.flowtests.close()
     hub.trials.close()
@@ -3140,6 +3147,12 @@ class UpdateIn(BaseModel):
 async def admin_update_status(request: Request, fetch: bool = True):
     _email(request)
     return await hub_of(request).updater.status(fetch=fetch)
+
+
+@app.get("/api/admin/update/branch")
+async def admin_update_branch(request: Request, name: str):
+    _email(request)
+    return await hub_of(request).updater.branch_details(name)
 
 
 @app.post("/api/admin/update")

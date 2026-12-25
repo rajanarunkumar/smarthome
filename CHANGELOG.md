@@ -47,6 +47,13 @@ When opening a pull request to `main`, add a new section at the top. The version
 - **The log** opens full screen, one entry per row with time, level and source; filter by Warnings or Errors, by
   source or by text; tracebacks fold under their entry; routine HTTP request lines are hidden unless asked for;
   a Latest button when you've scrolled up; Copy what's shown.
+- **Updates that can't take the hub down.** A new version is first started beside the running one with a copy of the
+  data. The hub switches only if that copy answers, requests wait a few seconds instead of failing, and if the new
+  version then can't start, the previous one comes back by itself. (The update that installs this still restarts the
+  old way.)
+- **Branches read like releases** in Update: notes, changes since main, and what installing one adds or leaves out.
+- **Sprinkler water by zone**: gallons and share for each zone whose flow is known. The rest is shown as not matched
+  to a zone, not guessed. Test each zone to fill it in.
 - **Pick any dates, the same way everywhere.** Now and every Insights section share one control: earlier and later
   arrows, 1 to 90 days, or any two dates up to a year apart. Now shows one day by the hour and longer ranges by day,
   with heating and cooling time and Leviton switches. Reports for past dates use only readings from those dates, and

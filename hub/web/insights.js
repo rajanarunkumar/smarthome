@@ -249,6 +249,7 @@ async function renderInsights(fetch = true) {
   mountViz(body);
   const bad = ins.checks?.some((c) => c.ok === false);
   body.insertAdjacentHTML("beforeend", `
+    ${splitHtml(ins)}
     <details class="ev" open><summary>Zones</summary><div class="ev-body">${zonesHtml(ins)}</div></details>
     <details class="ev"><summary>Measure gallons per minute</summary><div class="ev-body"><div id="flow-box"></div></div></details>
     ${ins.checks?.length ? `<details class="ev" ${bad ? "open" : ""}><summary>Data check${bad ? " (something to fix)" : ""}</summary><div class="ev-body">${checksHtml(ins)}</div></details>` : ""}`);
@@ -299,6 +300,20 @@ function flowText(z) {
   if (z.gpm == null) return `<span class="muted">gal/min: learning</span>`;
   if (z.gpm_source === "flow test") return `${fmtNum(z.gpm, 1)} gal/min <span class="muted">(flow test${z.flow_tests > 1 ? `, ${z.flow_tests} runs` : ""})</span>`;
   return `${fmtNum(z.gpm, 1)}${z.plus_minus != null ? ` ± ${fmtNum(z.plus_minus, 1)}` : ""} gal/min <span class="muted">(estimated from ${z.samples} hours)</span>`;
+}
+
+// Where the sprinkler water goes, zone by zone; what no measured zone explains stays its own row.
+function splitHtml(ins) {
+  const sp = ins.split;
+  if (!sp) return "";
+  const rows = [...sp.zones.map((z) => ({ name: z.label, sub: z.tested ? "" : "flow estimated", ...z })),
+    ...(sp.unassigned_gal ? [{ name: "Not matched to a zone", sub: sp.unmeasured.length ? `${sp.unmeasured.join(", ")} not measured yet` : "runs the hub didn't see", gallons: sp.unassigned_gal, share: sp.unassigned_share, rest: true }] : [])];
+  const top = Math.max(...rows.map((r) => r.share));
+  return `<div class="section-title"><span>Sprinkler water by zone</span></div>
+    <div class="card">${rows.map((r) => `<div class="row power-row ${r.rest ? "rest" : ""}" style="--share:${Math.max(2, r.share / top * 100).toFixed(1)}%">
+      <span class="tile-icon small">${icon("sprinkler")}</span>
+      <span class="main"><span class="name">${esc(r.name)}</span>${r.sub ? `<span class="sub wrap">${esc(r.sub)}</span>` : ""}<span class="power-bar" aria-hidden="true"></span></span>
+      <span class="sub-value">${compact(r.gallons)} gal · ${Math.round(r.share * 100)}%</span></div>`).join("")}</div>`;
 }
 
 function zonesHtml(ins) {
