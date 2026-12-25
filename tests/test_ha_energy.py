@@ -50,7 +50,7 @@ def test_sends_hourly_running_totals_and_sets_up_the_dashboard():
     assert imports(ha, "water")[0]["stats"][-1]["sum"] == 50.0
     assert out["dashboard"] == ["electricity", "water"]
     grid, water = ha.prefs["energy_sources"]
-    assert grid["flow_from"][0]["stat_energy_from"] == "smarthome:electricity" and water["stat_energy_from"] == "smarthome:water"
+    assert grid["stat_energy_from"] == "smarthome:electricity" and water["stat_energy_from"] == "smarthome:water"
 
 
 def test_later_syncs_send_the_last_week_and_leave_the_dashboard_alone():

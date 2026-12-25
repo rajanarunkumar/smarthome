@@ -85,19 +85,32 @@ class HaEnergy:
         sources = list(prefs.get("energy_sources") or [])
         types = {s.get("type") for s in sources}
         added = []
+        grid = None
         if "electricity" in have and "grid" not in types:
-            sources.append({"type": "grid", "flow_from": [{"stat_energy_from": f"{SOURCE}:electricity", "stat_cost": None,
-                                                          "entity_energy_price": None, "number_energy_price": None}],
-                            "flow_to": [], "cost_adjustment_day": 0})
+            # Home Assistant 2026.3 and later: one flat entry per grid connection
+            grid = {"type": "grid", "stat_energy_from": f"{SOURCE}:electricity", "stat_energy_to": None, "stat_cost": None,
+                    "stat_compensation": None, "entity_energy_price": None, "number_energy_price": None,
+                    "entity_energy_price_export": None, "number_energy_price_export": None}
+            sources.append(grid)
             added.append("electricity")
         if "water" in have and "water" not in types:
             sources.append({"type": "water", "stat_energy_from": f"{SOURCE}:water", "stat_cost": None,
                             "entity_energy_price": None, "number_energy_price": None})
             added.append("water")
         if added:
-            await self.ha._call({"type": "energy/save_prefs", "energy_sources": sources,
-                                 "device_consumption": prefs.get("device_consumption") or []})
+            try:
+                await self._save(prefs, sources)
+            except Exception:  # noqa: BLE001 - before 2026.3 a grid source was lists of flows
+                if grid is None:
+                    raise
+                sources[sources.index(grid)] = {"type": "grid", "flow_to": [], "cost_adjustment_day": 0, "flow_from": [
+                    {"stat_energy_from": f"{SOURCE}:electricity", "stat_cost": None, "entity_energy_price": None, "number_energy_price": None}]}
+                await self._save(prefs, sources)
         return added
+
+    async def _save(self, prefs: dict, sources: list) -> None:
+        keep = {k: v for k, v in prefs.items() if k.startswith("device_consumption")}
+        await self.ha._call({"type": "energy/save_prefs", **keep, "energy_sources": sources})
 
     def due(self) -> bool:
         at = self.last.get("at")
