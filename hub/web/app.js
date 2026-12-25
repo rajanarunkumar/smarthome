@@ -70,11 +70,12 @@ async function api(method, path, body, { timeout = method === "GET" ? 12000 : 20
     if (ctl.signal.aborted) throw new Error("The hub took too long to answer. Try again.");
     throw new Error("Can't reach the hub. Check Wi‑Fi or Tailscale.");
   } finally { clearTimeout(timer); signal?.removeEventListener("abort", onAbort); }
+  noteVersion(res.headers.get("X-Hub-Version"));
   const data = res.headers.get("content-type")?.includes("json") ? await res.json() : null;
   // Only the hub's own "Sign in required" means you're signed out. A brand saying 401 (Rain Bird, Ring or Nest
   // rejecting a password or code) is shown as an error instead.
   if (res.status === 401 && !path.startsWith("/api/auth/") && data?.detail === "Sign in required") {
-    state.signedIn = false; showLogin(); throw new Error("Sign in required");
+    state.signedIn = false; drawVersion(); showLogin(); throw new Error("Sign in required");
   }
   if (!res.ok) {
     const detail = data?.detail;
@@ -82,6 +83,56 @@ async function api(method, path, body, { timeout = method === "GET" ? 12000 : 20
   }
   return data;
 }
+
+// ---------- which version is answering ----------
+// Every answer names the hub's version. When it differs from the one this page was opened with, the page is out of date.
+let pageVersion = null, pageOld = false;
+// The label in the header, on every tab: the version you're using, and whether an update is on its way.
+function drawVersion() {
+  const el = document.getElementById("ver"), v = state.version;
+  if (!el) return;
+  el.hidden = !(v?.commit && state.signedIn);
+  if (el.hidden) return;
+  const [cls, text] = pageOld ? ["warn", `${pageVersion} · old page`] : v.state === "trying" ? ["busy", `${v.commit} · trying update`]
+    : v.state === "switching" ? ["busy", `${v.commit} · switching`] : v.state === "checking" ? ["busy", `${v.commit} · just updated`] : ["", `${v.commit} · live`];
+  el.className = `ver ${cls}`;
+  el.textContent = text;
+  el.setAttribute("aria-label", `Hub version ${text}. Open update details`);
+  clearTimeout(verTimer);
+  if (v.state !== "live") verTimer = setTimeout(loadVersion, v.state === "checking" ? 8000 : 3000);
+}
+let verTimer;
+document.getElementById("ver")?.addEventListener("click", () => { if (!sheet.open) openUpdate(); });
+function noteVersion(v) {
+  if (!v) return;
+  pageVersion ??= v;
+  const old = v !== pageVersion;
+  if (old !== pageOld) { pageOld = old; drawVersion(); }
+  let bar = document.getElementById("new-version");
+  if (!old) return bar?.remove();
+  if (bar || document.getElementById("upd-wait")) return;       // the update sheet reloads by itself
+  bar = document.createElement("div");
+  bar.id = "new-version"; bar.className = "new-version"; bar.setAttribute("role", "status");
+  bar.innerHTML = `<span><b>The hub was updated.</b> This page is still the old version.</span><button class="pill small primary">Load the new one</button>`;
+  bar.querySelector("button").onclick = () => location.reload();
+  document.querySelector(".top").after(bar);
+}
+const sinceText = (t) => { const d = new Date(t * 1000), time = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  return d.toDateString() === new Date().toDateString() ? time : `${d.toLocaleDateString([], { month: "short", day: "numeric" })}, ${time}`; };
+const liveLine = () => state.version?.commit ? `Live: ${state.version.commit}, since ${sinceText(state.version.started)}` : "Releases and branches";
+async function loadVersion() {
+  try { state.version = await api("GET", "/api/version"); } catch { if (state.version && state.version.state !== "live") { clearTimeout(verTimer); verTimer = setTimeout(loadVersion, 3000); } return; }
+  const line = document.getElementById("live-line");
+  if (line) line.textContent = liveLine();
+  drawVersion();
+  const from = sessionStorage.getItem("updating");
+  if (!from || waitingForHub) return;       // still waiting: the message is for the page after the reload
+  sessionStorage.removeItem("updating");
+  const [commit, kind] = from.split(" ");
+  if (commit !== state.version.commit) toast(`You're on the new version, ${state.version.commit}`);
+  else toast(kind === "update" ? `The update didn't take. You're still on ${commit}` : `Restarted. Same version, ${commit}`);
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden && state.signedIn) loadVersion(); });
 
 let toastTimer;
 function toast(msg) {
@@ -1460,7 +1511,7 @@ function panelizeSettings() {
       <button class="row set-row" data-go-admin><span class="set-ic" style="--h:0" aria-hidden="true">${icon("heart", "ic")}</span>
         <span class="main"><span class="name">Health and tools</span><span class="sub">Status, refresh, logs, restart</span></span>${icon("chevron", "ic chev")}</button>
       <button class="row set-row" data-update-open><span class="set-ic" style="--h:0" aria-hidden="true">${icon("upload", "ic")}</span>
-        <span class="main"><span class="name">Update the hub</span><span class="sub">Releases and branches</span></span>${icon("chevron", "ic chev")}</button>
+        <span class="main"><span class="name">Update the hub</span><span class="sub" id="live-line">${esc(liveLine())}</span></span>${icon("chevron", "ic chev")}</button>
     </div</div></div>`;
   view.prepend(index);
   showSettingsPanel(panels.has(settingsPanel) ? settingsPanel : null);
@@ -1661,6 +1712,7 @@ async function afterSignIn(offerPasskey) {
   state.signedIn = state.me.signed_in;
   document.querySelector(".tabs").hidden = false;
   switchTab(state.tab);
+  loadVersion();
   if (offerAppConnect()) return;
   if (offerPasskey && canPasskey() && !hint.get()) offerFaceId();
 }
@@ -1681,7 +1733,7 @@ async function offerFaceId() {
 
 async function signOut() {
   try { await api("POST", "/api/auth/logout"); } catch {}
-  state.signedIn = false; state.me = null;
+  state.signedIn = false; state.me = null; drawVersion();
   showLogin();
 }
 

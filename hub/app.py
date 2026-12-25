@@ -736,6 +736,7 @@ class Hub:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    deploy.running()         # note the version now, before any pull changes the files
     hub = Hub()
     app.state.hub = hub
     if deploy.rehearsing():  # a new version tried out before the switch: it answers, but touches no device or schedule
@@ -956,6 +957,8 @@ async def observe(request: Request, call_next):
                 hub.data_version += 1
     if not path.startswith("/api/"):
         response.headers.setdefault("Cache-Control", "no-cache")
+    elif getattr(request.state, "user", None) is not None:
+        response.headers["X-Hub-Version"] = deploy.running()["commit"] or ""     # open pages notice an update by this
     return response
 
 
@@ -996,6 +999,15 @@ async def integrity_error(_: Request, exc: sqlite3.IntegrityError):
 @app.get("/api/health")
 async def health():
     return {"ok": True}
+
+
+@app.get("/api/version")
+async def version(request: Request):
+    """The version answering right now: `state` is "trying" while an update is tried in a copy beside it, "switching",
+    "checking" just after a switch (it goes back by itself if it stops), or "live"."""
+    job = hub_of(request).updater.job or {}
+    state = {"running": "trying", "restarting": "switching"}.get(job.get("state")) or ("checking" if deploy.pending() else "live")
+    return {**deploy.running(), "state": state}
 
 
 @app.get("/api/status")
@@ -3167,7 +3179,7 @@ class UpdateIn(BaseModel):
 @app.get("/api/admin/update")
 async def admin_update_status(request: Request, fetch: bool = True):
     _email(request)
-    return await hub_of(request).updater.status(fetch=fetch)
+    return {**await hub_of(request).updater.status(fetch=fetch), "live": await version(request)}
 
 
 @app.get("/api/admin/update/branch")

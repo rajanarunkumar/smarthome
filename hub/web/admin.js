@@ -388,19 +388,34 @@ function lastUpdateHtml(last) {
     <span class="sub wrap">${esc(last.reason || "")} ${last.back_to ? `The hub went back to ${esc(last.back_to)}.` : "Check the hub on the Mac."} ${esc(new Date(last.at * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }))}</span></div></div></div>`;
 }
 
+// The version answering right now, and what an update in progress means for the person looking at it.
+function liveCard(st) {
+  const v = st.live, waiting = v.commit && st.commit !== v.commit;
+  const [level, mark, text] = v.state === "trying" ? ["warning", "…", "An update is being tried in a separate copy. You stay on this version until it passes."]
+    : v.state === "switching" ? ["warning", "…", "Switching to the new version now. This page reloads when it's live."]
+    : waiting ? ["warning", "!", `${st.commit} is downloaded but not running yet. Restart to use it.`]
+    : v.state === "checking" ? ["good", "✓", "You're on the new version. For its first 20 seconds the hub goes back by itself if it stops."]
+    : ["good", "✓", "You're on this one. No other copy is running."];
+  return `<div class="card"><div class="row rec"><span class="status status-${level}" aria-hidden="true">${mark}</span>
+    <div class="main"><span class="name">Live now: ${esc(v.commit || "unknown version")}</span>
+      <span class="sub wrap">${esc(text)}</span>
+      <span class="sub wrap">${esc(v.subject)} · ${esc(v.label || "")} · since ${esc(sinceText(v.started))}</span></div></div></div>`;
+}
+
 function drawUpdate(st) {
+  state.version = st.live;
+  drawVersion();
   const body = $(".sheet-body", sheet);
   if (!body) return;
   const job = st.job;
   const running = job && (job.state === "running" || job.state === "restarting");
   const opened = new Set([...body.querySelectorAll("details[data-branch][open]")].map((d) => d.dataset.branch));
   body.innerHTML = `
+    ${liveCard(st)}
     ${lastUpdateHtml(st.last)}
     ${releasesCard(st, running)}
     <details class="advanced" ${st.detached ? "" : "open"}><summary class="section-title"><span>Branches (latest changes, before a release)</span></summary>
     <div class="card">
-      <div class="row"><div class="main"><span class="name small">Running ${esc(st.detached ? `release ${st.release || st.commit}` : st.branch)} · ${esc(st.commit)}</span>
-        <span class="sub wrap">${esc(st.subject)} (${esc(st.when)})</span></div></div>
       <div class="row"><span class="sub wrap">${st.fetch_error ? `Couldn't check GitHub: ${esc(st.fetch_error)}`
         : st.behind ? `${st.behind} new change(s) on GitHub:` : "Up to date with GitHub."}${st.ahead ? ` This Mac has ${st.ahead} commit(s) GitHub doesn't.` : ""}</span></div>
       ${st.incoming.length ? `<div class="row"><ul class="update-list">${st.incoming.map((l) => `<li>${esc(l)}</li>`).join("")}</ul></div>` : ""}
@@ -417,13 +432,13 @@ function drawUpdate(st) {
       <pre>${esc(job.log.join("\n"))}</pre></div>` : ""}`;
   const start = async (branch, restart) => {
     if (branch !== st.branch && !(await ask(`Switch the hub from ${st.branch} to ${branch}?`, { ok: "Switch" }))) return;
-    try { await api("POST", "/api/admin/update", { branch, restart }); pollUpdate(); }
+    try { updateFrom = state.version; await api("POST", "/api/admin/update", { branch, restart }); pollUpdate(); }
     catch (err) { toast(err.message); }
   };
   sheet.querySelectorAll("[data-install]").forEach((b) => b.addEventListener("click", async () => {
     const tag = b.dataset.install;
     if (!confirm(`Move the hub to ${tag} and restart? It's tried out first, then takes over in a few seconds.${(st.releases.find((r) => r.tag === tag) || {}).newer ? "" : " This goes back to an older release; newer data stays as it is."}`)) return;
-    try { await api("POST", "/api/admin/update", { tag, restart: true }); pollUpdate(); }
+    try { updateFrom = state.version; await api("POST", "/api/admin/update", { tag, restart: true }); pollUpdate(); }
     catch (err) { toast(err.message); }
   }));
   const wire = (root) => {
@@ -443,7 +458,7 @@ function drawUpdate(st) {
   $("#upd-restart", sheet).addEventListener("click", async (e) => {
     if (!(await ask("Restart the hub now? It's back in a few seconds.", { ok: "Restart", danger: true }))) return;
     e.target.disabled = true;
-    try { await api("POST", "/api/admin/restart"); toast("Restarting…"); waitForHub(); }
+    try { updateFrom = state.version; await api("POST", "/api/admin/restart"); toast("Restarting…"); waitForHub(); }
     catch (err) { toast(err.message); e.target.disabled = false; }
   });
   if (running && !updatePoll) pollUpdate();
@@ -458,23 +473,31 @@ function pollUpdate() {
       const st = await api("GET", "/api/admin/update?fetch=false");
       drawUpdate(st);
       if (st.job?.state === "running") pollUpdate();
-      else if (st.job?.state === "restarting") waitForHub();
-    } catch { waitForHub(); }      // the hub went away mid-restart
+      else if (st.job?.state === "restarting") waitForHub("update");
+    } catch { waitForHub("update"); }      // the hub went away mid-restart
   }, 1500);
 }
 
-// After a restart: wait until the hub answers again, then reload so the new code and pages are used.
-async function waitForHub() {
+// After a restart: wait for the new process, not just any answer (the old one keeps answering until it hands over),
+// then reload so the new code and pages are used.
+let updateFrom = null, waitingForHub = false;      // the version when the update or restart was asked for
+async function waitForHub(kind = "restart") {
+  if (waitingForHub) return;
+  waitingForHub = true;
+  const before = updateFrom || state.version;
   const body = $(".sheet-body", sheet);
   if (body) body.insertAdjacentHTML("beforeend", `<p class="note" id="upd-wait">Waiting for the hub to come back…</p>`);
-  await new Promise((r) => setTimeout(r, 4000));
-  for (let i = 0; i < 40; i++) {
+  if (before?.commit) sessionStorage.setItem("updating", `${before.commit} ${kind}`);
+  for (let i = 0; i < 90; i++) {
+    await new Promise((r) => setTimeout(r, 1000));
     try {
-      const res = await fetch("/api/health", { cache: "no-store" });
-      if (res.ok) { location.reload(); return; }
+      const res = await fetch("/api/version", { cache: "no-store" });
+      // 404: went to an older version that doesn't say which it is; 401: signed out, the page asks to sign in
+      if (res.status === 404 || res.status === 401 || (res.ok && (await res.json()).started !== before?.started)) { location.reload(); return; }
     } catch {}
-    await new Promise((r) => setTimeout(r, 1500));
   }
+  sessionStorage.removeItem("updating");
+  waitingForHub = false;
   toast("The hub hasn't come back yet. Check the Mac.");
 }
 
@@ -485,6 +508,7 @@ view.addEventListener("click", async (e) => {
   if (!(await ask("Restart the hub now? It's back in a few seconds.", { ok: "Restart", danger: true }))) return;
   b.disabled = true;
   try {
+    updateFrom = state.version;
     await api("POST", "/api/admin/restart");
     openSheet("Restarting the hub", `<p class="note">The hub is restarting. This page reloads when it's back.</p>`);
     waitForHub();

@@ -335,3 +335,32 @@ def test_branch_details_read_like_a_release(repos):
         asyncio.run(u.branch_details("--all"))
     # same version already on main: only the entries main doesn't have
     assert new_notes("## v1.0.0 — X\n- a\n- b\n  more", "## v1.0.0 — X\n- a") == ("v1.0.0 — X", "- b\n  more")
+
+
+def test_the_live_version_is_the_process_not_the_files(repos, monkeypatch):
+    from hub import deploy
+    work, clone = repos
+    monkeypatch.setattr(deploy, "REPO", clone)
+    monkeypatch.setattr(deploy, "_running", None)
+    first = git(clone, "rev-parse", "--short", "HEAD")
+    assert deploy.running()["commit"] == first and deploy.running()["label"] == "main"
+    push_change(work, "second")
+    git(clone, "pull", "-q")
+    assert git(clone, "rev-parse", "--short", "HEAD") != first and deploy.running()["commit"] == first
+
+
+def test_version_route_needs_sign_in_and_answers_carry_it(data_home):
+    from fastapi.testclient import TestClient
+    from hub import app as app_module, deploy
+    with TestClient(app_module.app) as client:
+        hub = app_module.app.state.hub
+        token = {"Authorization": f"Bearer {hub.secrets.access_token()}"}
+        assert client.get("/api/version").status_code == 401
+        assert "x-hub-version" not in client.get("/api/health").headers      # nothing for strangers
+        r = client.get("/api/version", headers=token)
+        assert r.json()["state"] == "live" and r.headers["x-hub-version"] == (deploy.running()["commit"] or "")
+        hub.updater.job = {"state": "running"}
+        assert client.get("/api/version", headers=token).json()["state"] == "trying"
+        hub.updater.job = None
+        deploy.expect("a", "b", "main", False)
+        assert client.get("/api/version", headers=token).json()["state"] == "checking"

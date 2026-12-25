@@ -55,6 +55,26 @@ def _write(name: str, data: dict) -> None:
     os.replace(tmp, path)
 
 
+# ---- which version this process is ----
+_running: dict | None = None
+
+
+def running() -> dict:
+    """The commit this process was started from. Read once, at the start: a pull changes the files, not the process."""
+    global _running
+    if _running is None:
+        def git(*args: str) -> str:
+            try:
+                return subprocess.run(["git", *args], cwd=REPO, capture_output=True, text=True, timeout=10).stdout.strip()
+            except (OSError, subprocess.SubprocessError):
+                return ""
+        commit, _, subject = git("log", "-1", "--format=%h\x1f%s").partition("\x1f")
+        branch = git("rev-parse", "--abbrev-ref", "HEAD")
+        _running = {"commit": commit or None, "subject": subject, "started": time.time(),
+                    "label": branch if branch not in ("", "HEAD") else git("describe", "--tags", "--always") or None}
+    return _running
+
+
 # ---- the guard ----
 def expect(before: str, after: str, label: str, packages: bool) -> None:
     """Called just before restarting into another version."""
