@@ -37,6 +37,7 @@ STEADY_GPM = 1.5          # within this of the target counts as holding it
 MAX_GAP_S = 300           # running then stopped: at most this much of the gap counts as running
 MAX_RUN_GAP_S = 75 * 60   # running at both ends: the whole gap counts, up to this (Pentair reports hourly when idle)
 NO_FLOW_GPM = 2           # a pump at full speed moving less than this isn't moving water: it's priming
+SKIM_GPM, SKIM_HOURS = 55, 3     # the surface only moves leaves into the skimmer at a flow like this
 PRIME_S = 5 * 60          # priming lasts a few minutes after a start or speed change; the pump reports right then
 WATCH, ACT, URGENT = 1.08, 1.15, 1.30
 JUMP = 0.08               # day-over-day rise that counts as sudden
@@ -434,7 +435,7 @@ def flow_efficiency(samples: list[dict]) -> list[dict]:
 
 
 def build_pool(store: PoolStore, programs: list[dict], live: dict | None, tariff: dict, now: datetime,
-               days: int = 14, gallons: float | None = None) -> dict:
+               days: int = 14, gallons: float | None = None, skim: tuple[float, float] = (SKIM_GPM, SKIM_HOURS)) -> dict:
     window = (int(tariff.get("free_start", 20)), int(tariff.get("free_end", 4)))
     samples = store.samples(now - timedelta(days=max(days, 30)))
     maint = store.maintenance(now - timedelta(days=90))
@@ -503,9 +504,9 @@ def build_pool(store: PoolStore, programs: list[dict], live: dict | None, tariff
         cost = {"paid": round(total_paid * paid_rate / 100, 2), "free": round(total_free * free_rate / 100, 2),
                 "per_month": round((total_paid * paid_rate + total_free * free_rate) / 100 / ndays * 30, 2)}
     plan = suggest_plan(programs, eff, window, gallons, (free_rate, paid_rate) if priced else None,
-                        cost["per_month"] if cost else None, energy)
+                        cost["per_month"] if cost else None, energy, *skim)
     return {"live": live, "health": health, "energy": energy, "programs": sched, "efficiency": eff, "plan": plan,
-            "gallons": gallons,
+            "gallons": gallons, "skim": {"gpm": skim[0], "hours": skim[1]},
             "maintenance": effects or [{**m, "label": ACTIONS.get(m["action"], m["action"]), "effect": None} for m in maint[-10:]],
             "findings": findings, "window": {"start": window[0], "end": window[1]}, "cost": cost, "priced": priced,
             "samples": len(samples), "first_sample": samples[0]["t"] if samples else None,
@@ -533,41 +534,57 @@ def watts_at(gpm: float, eff: list[dict]) -> tuple[float, bool] | None:
 
 
 def suggest_plan(programs: list[dict], eff: list[dict], window: tuple[int, int], gallons: float | None,
-                 rates: tuple[float, float] | None, per_month: float | None, energy: list[dict]) -> dict | None:
-    """One turnover a day inside the free hours, set on the pump's own programs. Only when the readings show money
-    to save: the pump runs in paid hours, or moves well over one turnover a day."""
+                 rates: tuple[float, float] | None, per_month: float | None, energy: list[dict],
+                 skim_gpm: float = SKIM_GPM, skim_hours: float = SKIM_HOURS) -> dict | None:
+    """Skim for a few hours, then filter slowly for the rest of one turnover, all inside the free hours, set on the
+    pump's own programs. Only when there's a reason: it runs in paid hours, moves well over one turnover a day, or
+    never runs fast enough to skim."""
     sched = [p for p in programs if p["type"] == "schedule"]
-    if not gallons or not sched or not eff:
+    usable = [p for p in sched if p["target_kind"] == "gpm"]      # a speed (%) program can't take a flow target
+    if not gallons or not usable or not eff:
         return None
-    hours = (window[1] - window[0]) % 24 or 24
-    gpm = max(20, math.ceil(gallons / (hours * 60) / 5) * 5)
-    extra_min = 0
-    top = max(e["gpm"] for e in eff)
-    if gpm > top:                       # can't fit at a flow the pump has shown it reaches: run a little longer before
-        extra_min = math.ceil((gallons / top - hours * 60) / 15) * 15
-        gpm = int(top)
-    w = watts_at(gpm, eff)
-    if w is None:
-        return None
-    watts, measured = w
     enabled = [p for p in sched if p["enabled"]]
     paid_min = sum(minutes_outside(p["start_min"], p["end_min"], window) for p in enabled)
     per_day = statistics.mean(d["gallons"] for d in energy) if energy else 0
-    if not paid_min and per_day < 1.5 * gallons:
+    no_skim = not any(p["target_kind"] == "gpm" and p["target"] >= skim_gpm for p in enabled)
+    if not paid_min and per_day < 1.5 * gallons and not no_skim:
         return None
-    free_rate, paid_rate = rates or (None, None)
-    kwh_day = watts / 1000 * (hours + extra_min / 60)
+    total = ((window[1] - window[0]) % 24 or 24) * 60
+    begin, stop = window[0] * 60, window[1] * 60
+    skim_min = min(int(skim_hours * 60), total)
+    left = gallons - skim_gpm * skim_min
+    runs = []
+    if len(usable) >= 2 and left > 0 and total > skim_min:
+        slow = max(20, math.ceil(left / (total - skim_min) / 5) * 5)
+        if slow < skim_gpm:
+            runs = [{"what": "skim", "gpm": skim_gpm, "start_min": begin % 1440, "end_min": (begin + skim_min) % 1440, "minutes": skim_min},
+                    {"what": "filter", "gpm": slow, "start_min": (begin + skim_min) % 1440, "end_min": stop, "minutes": total - skim_min}]
+    if not runs:                        # one run at the skimming flow, long enough for a turnover
+        need = max(skim_min, math.ceil(gallons / skim_gpm / 15) * 15)
+        extra = max(need - total, 0)    # a big pool: start before the free hours
+        runs = [{"what": "skim", "gpm": skim_gpm, "start_min": (begin - extra) % 1440, "end_min": (begin - extra + need) % 1440, "minutes": need}]
+    for r in runs:
+        w, r["measured"] = watts_at(r["gpm"], eff)
+        r["watts"] = round(w)
+        r["paid_min"] = minutes_outside(r["start_min"], r["end_min"], window)
+    kwh_day = sum(r["watts"] * r["minutes"] / 60000 for r in runs)
     month = None
     if rates:
-        month = round((watts / 1000 * hours * free_rate + watts / 1000 * extra_min / 60 * paid_rate) * 30 / 100, 2)
-    start = (window[0] * 60 - extra_min) % 1440
-    keep = max(enabled or sched, key=lambda p: (p["end_min"] - p["start_min"]) % 1440 - minutes_outside(p["start_min"], p["end_min"], window))
-    changes = [{"number": keep["number"], "name": keep["name"], "enabled": True, "start_min": start, "end_min": window[1] * 60,
-                "target": gpm, "was": {k: keep[k] for k in ("enabled", "start_min", "end_min", "target")}}]
+        month = round(sum(r["watts"] / 60000 * ((r["minutes"] - r["paid_min"]) * rates[0] + r["paid_min"] * rates[1]) for r in runs) * 30 / 100, 2)
+    # the fastest program skims, the one with the most free time filters; every other one is turned off
+    order = sorted(usable, key=lambda p: (not p["enabled"], -p["target"]))
+    keep = [order[0]]
+    if len(runs) > 1:
+        keep.append(min(order[1:], key=lambda p: (not p["enabled"], minutes_outside(p["start_min"], p["end_min"], window))))
+    changes = [{"number": p["number"], "name": p["name"], "what": r["what"], "enabled": True, "start_min": r["start_min"], "end_min": r["end_min"],
+                "target": r["gpm"], "was": {k: p[k] for k in ("enabled", "start_min", "end_min", "target")}} for p, r in zip(keep, runs)]
+    if all(c["was"] == {k: c[k] for k in c["was"]} for c in changes) and len(enabled) == len(keep):
+        return None                     # already set: the readings just haven't caught up
+    kept = {c["number"] for c in changes}
     changes += [{"number": p["number"], "name": p["name"], "enabled": False, "was": {"enabled": True}}
-                for p in enabled if p["number"] != keep["number"]]
-    return {"gpm": gpm, "start_min": start, "end_min": window[1] * 60, "kwh_day": round(kwh_day, 1), "watts": round(watts),
-            "measured": measured, "gallons_day": round(gpm * (hours * 60 + extra_min)), "per_month": month,
+                for p in enabled if p["number"] not in kept]
+    return {"runs": runs, "kwh_day": round(kwh_day, 1), "measured": all(r["measured"] for r in runs), "no_skim": no_skim,
+            "gallons_day": round(sum(r["gpm"] * r["minutes"] for r in runs)), "per_month": month,
             "saves": round(per_month - month, 2) if per_month is not None and month is not None else None,
             "now_gallons_day": round(per_day), "now_paid_minutes": paid_min, "changes": changes}
 

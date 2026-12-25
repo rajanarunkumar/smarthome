@@ -194,7 +194,7 @@ async function renderInsights(fetch = true) {
   if (insightView === "pool") return renderPool(fetch);
   if (insightView === "hvac") return renderHvac(fetch);
   if (insightView === "gas") return renderGas(fetch);
-  if (fetch) state.insights = await api("GET", `/api/insights?days=${insightDays}`);
+  if (fetch) [state.insights] = await Promise.all([api("GET", `/api/insights?days=${insightDays}`), loadTrials()]);
   if (state.tab !== "insights") return;  // the user moved on while this loaded
   const ins = state.insights;
   const css = getComputedStyle(document.documentElement);
@@ -212,6 +212,7 @@ async function renderInsights(fetch = true) {
     ${insightControls()}
     ${nothing ? `<p class="empty">Nothing to show yet. Connect McKinney water and Rain Bird in Settings, set your location, then tap <b>Fetch last 4 weeks</b>.</p>` : `
     ${waterBrief(ins)}
+    ${trialsHtml("sprinkler")}
     <div id="ins-body"></div>`}`;
 
   $("#loc-save")?.addEventListener("click", async (e) => {
@@ -261,6 +262,11 @@ function waterBrief(ins) {
   const s = ins.summary, recs = ins.recommendations || [];
   const acts = sortActions(recs.filter((r) => r.do));
   const share = s.sprinkler_share == null ? null : Math.round(s.sprinkler_share * 100);
+  // most of the water goes to the lawn, but no zone's flow has been measured: a test finds which one
+  if (share >= 30 && ins.has_runs && !trialOpen("sprinkler").length && !ins.zones.some((z) => z.flow_tests)) acts.push({ level: "neutral", do: "Find the zone that uses the most water",
+    title: `Sprinklers are ${share}% of your water, but the zones haven't been measured one by one.`,
+    text: "Each zone runs alone for 10 minutes, one every 2 hours after midnight, when the house uses almost no water. The meter's hourly readings then show each zone's gallons per minute and its share of a week's watering.",
+    button: `<button class="pill primary" data-zone-test>Test each zone</button>` });
   const evidence = recs.filter((r) => !r.do);
   if (ins.leak && !ins.leak.suspect) evidence.push({ level: "good", title: `Overnight use is normal: about ${fmtNum(ins.leak.gallons_per_hour, 1)} gal/hour`,
     text: `1–5 AM with no watering, over ${ins.leak.nights} nights.` });
@@ -637,3 +643,77 @@ function evidenceHtml(findings, parts) {
       <span class="name">${esc(r.title)}</span></summary><p class="note">${esc(r.text)}</p></details>`).join("")}</div>` : ""}
     ${parts.filter(Boolean).map(([title, html, open]) => html ? `<details class="ev" ${open ? "open" : ""}><summary>${esc(title)}</summary><div class="ev-body">${html}</div></details>` : "").join("")}`;
 }
+
+// ---------- try a schedule: what is being tried, its numbers before and after, Keep and Undo (hub/trials.py) ----------
+let trialList = [];
+async function loadTrials() { try { trialList = (await api("GET", "/api/trials")).trials; } catch { trialList = []; } }
+const trialOpen = (kind) => trialList.filter((t) => t.kind === kind && (t.status === "running" || t.status === "kept"));
+const TRIAL_STATUS = { running: "Trying", kept: "Kept", done: "Done", undone: "Undone", replaced: "Replaced" };
+
+function trialNumbers(t) {
+  const r = t.report || {};
+  if (t.kind === "sprinkler") return `<div class="table-wrap"><table class="viz-table"><thead><tr><th>Zone</th><th>Ran</th><th>Gal/min</th><th>A week</th><th>Share</th></tr></thead><tbody>
+    ${r.rows.map((z) => `<tr${z.zone === r.culprit ? ' class="hot"' : ""}><td>${esc(z.label)}</td><td>${esc(new Date(z.start).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" }))}</td>
+      <td>${z.gpm != null ? fmtNum(z.gpm, 1) : z.status === "failed" ? `<span title="${esc(z.note || "")}">no reading</span>` : z.status === "ran" ? "waiting for the meter" : "planned"}</td>
+      <td>${z.week_gal != null ? `${compact(z.week_gal)} gal` : "–"}</td><td>${z.share != null ? `${Math.round(z.share * 100)}%` : "–"}</td></tr>`).join("")}</tbody></table></div>`;
+  const cell = (l, b, a) => `<tr><td>${l}</td><td>${b ?? "–"}</td><td>${a ?? "–"}</td></tr>`;
+  const b = r.before, a = r.after;
+  const rows = t.kind === "pool" ? [["A month", (x) => (x?.month != null ? money(x.month) : null)], ["A day", (x) => (x ? `${fmtNum(x.kwh, 1)} kWh` : null)],
+      ["In paid hours", (x) => (x ? `${fmtNum(x.paid_kwh, 1)} kWh` : null)], ["Water moved a day", (x) => (x ? `${compact(x.gallons)} gal` : null)], ["Days counted", (x) => x?.days]]
+    : [["Paid minutes per degree-day", (x) => (x ? fmtNum(x.min_per_dd, 1) : null)], ["Days counted", (x) => x?.days]];
+  return `<div class="table-wrap"><table class="viz-table"><thead><tr><th></th><th>Before</th><th>Now</th></tr></thead><tbody>${rows.map(([l, f]) => cell(l, f(b), f(a))).join("")}
+    ${r.skim_reached != null ? cell("Flow while skimming", null, `${r.skim_reached} of ${r.skim_gpm} GPM`) : ""}</tbody></table></div>`;
+}
+
+function trialTitle(t) {
+  if (t.kind === "sprinkler") return `Testing each zone alone, ${t.minutes} minutes each`;
+  if (t.kind === "pool") return (t.runs || []).map((x) => `${x.what === "skim" ? "Skim" : "Filter"} ${fmtNum(x.gpm)} GPM ${clock(x.start_min)}–${clock(x.end_min)}`).join(", ");
+  return `${t.name}: ${t.side === "heat" ? "heat" : "cooling"} ${fmtNum(t.offset)} °F ${t.side === "heat" ? "lower" : "higher"}, ${clock(t.start_h * 60)}–${clock(t.end_h * 60)}`;
+}
+
+function trialNote(t) {
+  const r = t.report || {};
+  if (r.verdict) return r.verdict;
+  if (t.kind === "sprinkler") return t.status === "running" && new Date(t.ends) > new Date()
+    ? `One zone every 2 hours after midnight, over ${t.nights} night${t.nights > 1 ? "s" : ""}. A rain delay holds your programs until it ends; they aren't changed.`
+    : r.waiting ? "Your programs are back on. Waiting for My Water Advisor to post the hours." : "The meter showed nothing extra in those hours. Check the Data check below.";
+  return t.kind === "pool" ? "The comparison starts after two full days." : `${t.held ? "Active now. " : ""}The comparison starts after three days with ${t.side === "heat" ? "heating" : "cooling"} weather.`;
+}
+
+function trialsHtml(kind) {
+  const open = trialOpen(kind), last = trialList.find((t) => t.kind === kind && t.status === "done");
+  const show = open.length ? open : last ? [last] : [];
+  if (!show.length) return "";
+  return `<div class="section-title"><span>${open.length ? "Schedule being tried" : "Last zone test"}</span></div>
+    ${show.map((t) => `<div class="card pad trial"><div class="trial-head"><b>${esc(trialTitle(t))}</b><span class="st-badge ok">${TRIAL_STATUS[t.status]}</span></div>
+      <p class="note">Since ${esc(new Date(t.started).toLocaleDateString([], { month: "short", day: "numeric" }))}. ${esc(trialNote(t))}</p>
+      ${trialNumbers(t)}
+      ${t.status === "running" || t.status === "kept" ? `<div class="row-btns">${t.kind === "sprinkler" ? `<button class="pill" data-trial-undo="${t.id}" data-kind="${kind}">Stop the test</button>`
+        : `${t.status === "running" ? `<button class="pill primary" data-trial-keep="${t.id}">Keep it</button>` : ""}<button class="pill" data-trial-undo="${t.id}" data-kind="${kind}">Undo</button>`}</div>` : ""}</div>`).join("")}`;
+}
+
+async function startTrial(btn, body, question, ok, done) {
+  if (!await ask(question, { ok })) return;
+  btn.disabled = true;
+  try { const r = await api("POST", "/api/trials", body); toast(done(r)); await renderInsights(true); }
+  catch (err) { toast(err.message); btn.disabled = false; }
+}
+
+document.addEventListener("click", async (e) => {
+  const z = e.target.closest("[data-zone-test]");
+  if (z) return startTrial(z, { kind: "sprinkler" }, "Run each zone alone for 10 minutes, one every 2 hours after midnight? A rain delay holds your own programs until the test ends, so the lawn only gets the test water.",
+    "Start tonight", (r) => `Starts after midnight, over ${r.nights} night${r.nights > 1 ? "s" : ""}`);
+  const h = e.target.closest("[data-hvac-try]");
+  if (h) return startTrial(h, { kind: "hvac", device_id: h.dataset.hvacTry, side: h.dataset.side, offset: 2 }, `${h.dataset.do}, every day? The hub puts the previous setting back at the end of those hours.`, "Try it", () => "Set. It starts the next time those hours come round");
+  const k = e.target.closest("[data-trial-keep]"), u = e.target.closest("[data-trial-undo]");
+  const b = k || u;
+  if (!b) return;
+  b.disabled = true;
+  try {
+    if (k) await api("POST", `/api/trials/${k.dataset.trialKeep}/keep`);
+    else if (u.dataset.kind === "pool") await api("POST", "/api/pool/plan/undo");
+    else await api("POST", `/api/trials/${u.dataset.trialUndo}/undo`);
+    toast(k ? "Kept. Undo stays available here" : "The previous schedule is back");
+    await renderInsights(true);
+  } catch (err) { toast(err.message); b.disabled = false; }
+});

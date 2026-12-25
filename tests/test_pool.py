@@ -159,20 +159,27 @@ def test_hourly_readings_count_the_whole_hour_and_priming_only_briefly():
     assert abs(full["free_kwh"] + full["paid_kwh"] - (3 * 1.9 * 5 / 60 + (24 - 0.25) * 0.7)) < 0.01
 
 
-def test_a_schedule_is_suggested_only_when_the_readings_show_savings():
+def test_the_schedule_skims_then_filters_inside_the_free_hours():
     from hub.pool import program_fields, suggest_plan, undo_fields
-    progs = [{"number": 13, "name": "Morning", "type": "schedule", "enabled": True, "target": 31, "target_kind": "gpm", "start_min": 240, "end_min": 720},
-             {"number": 7, "name": "Afternoon", "type": "schedule", "enabled": True, "target": 30, "target_kind": "gpm", "start_min": 720, "end_min": 1200},
-             {"number": 4, "name": "Night", "type": "schedule", "enabled": True, "target": 60, "target_kind": "gpm", "start_min": 1200, "end_min": 60}]
+    prog = lambda n, t, a, b, **k: {"number": n, "name": f"P{n}", "type": "schedule", "enabled": True, "target": t, "target_kind": "gpm", "start_min": a, "end_min": b, **k}
+    progs = [prog(13, 31, 240, 720), prog(7, 30, 720, 1200), prog(4, 60, 1200, 60)]
     eff = [{"gpm": 30, "watts": 870}, {"gpm": 45, "watts": 1100}, {"gpm": 55, "watts": 1370}]
-    energy = [{"gallons": 30000}] * 7
-    plan = suggest_plan(progs, eff, (20, 4), 20000, (7.4, 31.1), 105.0, energy)
-    assert plan["gpm"] == 45 and plan["start_min"] == 1200 and plan["end_min"] == 240     # 20,000 gal in 8 h
-    assert plan["watts"] == 1100 and plan["measured"] and plan["saves"] > 70
-    keep, *off = plan["changes"]
-    assert keep["number"] == 4 and {c["number"] for c in off} == {13, 7} and not any(c["enabled"] for c in off)
-    assert program_fields(keep) == {"zp4e10": "1", "zp4e4": "450", "zp4e6": "1200", "zp4e7": "240"}
-    assert undo_fields(keep) == {"zp4e10": "1", "zp4e4": "600", "zp4e6": "1200", "zp4e7": "60"}
-    assert suggest_plan(progs, eff, (20, 4), None, None, None, energy) is None          # no volume: no guess
-    night_only = [dict(progs[2], target=45, end_min=240)]
-    assert suggest_plan(night_only, eff, (20, 4), 20000, (7.4, 31.1), 30.0, [{"gallons": 21600}]) is None   # nothing to save
+    plan = suggest_plan(progs, eff, (20, 4), 20000, (7.4, 31.1), 105.0, [{"gallons": 30000}] * 7)
+    skim, slow = plan["runs"]
+    assert (skim["gpm"], skim["start_min"], skim["end_min"]) == (55, 1200, 1380)         # 8-11 PM, for the leaves
+    assert (slow["gpm"], slow["start_min"], slow["end_min"]) == (35, 1380, 240)          # then the rest of one turnover
+    assert plan["gallons_day"] >= 20000 and plan["measured"] and plan["saves"] > 70 and not plan["no_skim"]
+    first, second, off = plan["changes"]
+    assert first["number"] == 4 and first["enabled"] and second["enabled"] and not off["enabled"]
+    assert program_fields(first) == {"zp4e10": "1", "zp4e4": "550", "zp4e6": "1200", "zp4e7": "1380"}
+    assert undo_fields(first) == {"zp4e10": "1", "zp4e4": "600", "zp4e6": "1200", "zp4e7": "60"}
+    assert suggest_plan(progs, eff, (20, 4), None, None, None, []) is None               # no volume: no guess
+    # already set: nothing to suggest, even while older readings still show more water moved
+    done = [prog(4, 55, 1200, 1380), prog(7, 35, 1380, 240), prog(13, 31, 240, 720, enabled=False)]
+    assert suggest_plan(done, eff, (20, 4), 20000, (7.4, 31.1), 105.0, [{"gallons": 40000}]) is None
+    # one gentle night program never skims, and it's the only one there is
+    lone = suggest_plan([prog(4, 42, 1200, 240)], eff, (20, 4), 20000, (7.4, 31.1), 20.0, [{"gallons": 20000}])
+    assert lone["no_skim"] and [(r["gpm"], r["minutes"]) for r in lone["runs"]] == [(55, 375)]
+    # a speed (%) program is never given a flow target
+    pct = dict(prog(5, 70, 1200, 240), target_kind="speed")
+    assert suggest_plan([pct], eff, (20, 4), 20000, None, None, []) is None

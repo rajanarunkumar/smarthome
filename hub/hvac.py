@@ -353,7 +353,8 @@ def build_hvac(store: HvacStore, thermostats: list[dict], tariff: dict, tmean: d
                         "days": shown, "free_min": round(free_min), "paid_min": round(paid_min), "cost": cost,
                         "lead_min_day": round(lead / n), "trail_min_day": round(trail / n), "maintenance": log,
                         "runs_week": len([r for r in dev_runs if r["start"] >= now - timedelta(days=7)])})
-        recs += _tou_recs(names[dev], health["mode"], shown, lead / n, trail / n, k, _prices(tariff, fees) if priced else None, window)
+        recs += [{**r, "device_id": dev} for r in _tou_recs(names[dev], health["mode"], shown, lead / n, trail / n, k,
+                                                            _prices(tariff, fees) if priced else None, window)]
     fight = fighting([r for r in run_list if r["start"].date().isoformat() >= since])
     if fight >= 10:
         recs.insert(0, {"level": "serious", "title": f"Heating and cooling ran at the same time for {fight:.0f} minutes",
@@ -421,15 +422,17 @@ def _tou_recs(name: str, mode: str, rows: list[dict], lead: float, trail: float,
     if mode == "cool" and lead >= 20:
         out.append({"level": "warning",
                     "title": f"{name}: cooling from {_h((window[0] - 4) % 24)} to {_h(window[0])} costs ${usd_month(lead, prices['paid']):.0f} a month",
-                    "do": f"{name}: raise cooling 2–3 °F from {_h((window[0] - 4) % 24)} to {_h(window[0])}", "usd": round(usd_month(lead, saving)),
-                    "text": f"Raise the cooling setting 2–3 °F from {_h((window[0] - 4) % 24)} and bring it back down at {_h(window[0])}. "
+                    "do": f"{name}: raise cooling 2 °F from {_h((window[0] - 4) % 24)} to {_h(window[0])}", "usd": round(usd_month(lead, saving)),
+                    "side": "cool",
+                    "text": f"Raise the cooling setting 2 °F from {_h((window[0] - 4) % 24)} and bring it back down at {_h(window[0])}. "
                             f"The same cooling after {_h(window[0])} costs only delivery: up to ${usd_month(lead, saving):.0f} a month saved."})
     if mode == "heat" and trail >= 20:
         out.append({"level": "warning",
                     "title": f"{name}: heating from {_h(window[1])} to {_h(window[1] + 4)} costs ${usd_month(trail, prices['paid']):.0f} a month",
-                    "do": f"{name}: warm up before {_h(window[1])}, 2 °F lower until 8 AM", "usd": round(usd_month(trail, saving)),
-                    "text": f"Warm the house to its morning temperature before {_h(window[1])}, and set heat 2 °F lower from "
-                            f"{_h(window[1])} to 8 AM. Up to ${usd_month(trail, saving):.0f} a month saved."})
+                    "do": f"{name}: heat 2 °F lower from {_h(window[1])} to {_h(window[1] + 4)}", "usd": round(usd_month(trail, saving)),
+                    "side": "heat",
+                    "text": f"Set heat 2 °F lower from {_h(window[1])} to {_h(window[1] + 4)}. Warming the house a little more before "
+                            f"{_h(window[1])}, while power is free, keeps it comfortable. Up to ${usd_month(trail, saving):.0f} a month saved."})
     if mode == "cool" and free_usd >= 1:
         out.append({"level": "good", "title": f"{name}: night cooling still costs ${free_usd:.0f} a month in delivery",
                     "text": "Energy is free at night but Oncor delivery isn't. A degree warmer at night trims it."})

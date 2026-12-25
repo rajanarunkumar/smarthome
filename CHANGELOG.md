@@ -47,6 +47,18 @@ When opening a pull request to `main`, add a new section at the top. The version
 - **The log** opens full screen, one entry per row with time, level and source; filter by Warnings or Errors, by
   source or by text; tracebacks fold under their entry; routine HTTP request lines are hidden unless asked for;
   a Latest button when you've scrolled up; Copy what's shown.
+- **Try a schedule, compare, undo.** One tap changes it, the hub keeps what was there before, shows the numbers
+  before and after, and Undo puts it back.
+  - **Sprinklers: test each zone.** Every zone runs alone for 10 minutes, one every 2 hours after midnight, so the
+    hourly meter shows each zone's gallons per minute and its share of a week's watering, and names the biggest
+    user. A rain delay holds the controller's programs (they aren't rewritten) and the hub's own programs wait. It
+    won't start if a night may freeze.
+  - **Pool: skim, then filter.** The suggested schedule now skims at 55 GPM for 3 hours at the start of the free
+    window, then filters slowly for the rest of one turnover. Skimming flow and hours can be changed under Pump
+    programs. The result shows the flow the pump really reached. Undo always returns to the original programs,
+    even after a second change.
+  - **Heating and cooling: Try it.** Heat 2 °F lower for the 4 hours after free power ends, or cooling 2 °F higher
+    for the 4 hours before it starts. The previous setting comes back daily, unless someone changed it meanwhile.
 - **Chart or table, section by section.** Daily water, electricity, gas, pool pump electricity and each
   heating/cooling system have a Chart / Table switch on the section itself, remembered per section. It replaces
   the page-wide Show table button.

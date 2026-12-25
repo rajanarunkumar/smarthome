@@ -58,12 +58,13 @@ from .config import Secrets, data_dir
 from . import weather as weather_api
 from .energy import EnergyStore, build_energy, device_power
 from .hvac import ACTIONS as HVAC_ACTIONS, HvacStore, build_hvac
-from .pool import ACTIONS as POOL_ACTIONS, PoolStore, build_pool
+from .pool import ACTIONS as POOL_ACTIONS, SKIM_GPM, SKIM_HOURS, PoolStore, build_pool
 from .tou import tou_report
 from .bills import BillStore, bills_report, import_folder, tariff_from
 from .history import HistoryStore, align_hourly, build_insights, confirm_with_meter, missing_runs
 from .irrigation import SmartPrograms
 from .flowtest import FlowTests
+from .trials import Trials, hvac_report, pool_report, zone_report
 from .history import minutes_by_hour
 from .photos import PHOTO_MODELS, PhotoStore, assess_with_claude, zone_advice
 from .scheduler import HubScheduler
@@ -151,11 +152,13 @@ class Hub:
         self.nest.on_update = lambda device_id, name, th: self.hvac.record(device_id, name, th, datetime.now())
         self.photos = PhotoStore(self.store.db, data_dir() / "photos")
         self.flowtests = FlowTests(self.store.db, self.rainbird)
+        self.trials = Trials(self.store.db, self)
+        self.irrigation.hold = self.trials.holding_sprinklers
         self.backups = backup_mod.Backups(self.secrets, self.store.db, data_dir(),
                                           client_factory=lambda cfg: backup_mod.make_client(cfg))
         # Replica hubs (hub/sync.py): every hub serves the app; only the leader runs automations and collectors.
         self.sync = Sync(self.secrets, self.store.db, data_dir(), origins=lambda: self.auth.origins)
-        for part in (self.scheduler, self.irrigation, self.flowtests, self.backups):
+        for part in (self.scheduler, self.irrigation, self.flowtests, self.trials, self.backups):
             part.coord = self.sync
         self.sync.on_applied.append(self._synced)
         self.sync.on_leader.append(self._catch_up)
@@ -469,6 +472,7 @@ class Hub:
 
     def start_background(self) -> None:
         self.flowtests.start()
+        self.trials.start()
         self.backups.start()
         self.jobs.start()
         self.camera.start()
@@ -743,6 +747,7 @@ async def lifespan(app: FastAPI):
         yield
     hub.irrigation.close()
     hub.flowtests.close()
+    hub.trials.close()
     hub.backups.close()
     hub.jobs.close()
     hub.ollama.close()
@@ -2340,19 +2345,27 @@ async def pool(request: Request, days: int = 14):
     pumps = hub.pentair.readings()
     pump = pumps[0] if pumps else None
     data = build_pool(hub.pool, pump["programs"] if pump else [], pump["reading"] if pump else None,
-                      tariff_of(hub), datetime.now(), max(7, min(days, 60)), (hub.secrets.get("pool_setup") or {}).get("gallons"))
+                      tariff_of(hub), datetime.now(), max(7, min(days, 60)), *_pool_setup(hub))
     return {**data, "connected": hub.pentair.active, "pump": pump["name"] if pump else None,
             "undo": bool((hub.secrets.get("pool_setup") or {}).get("undo"))}
 
 
+def _pool_setup(hub) -> tuple[float | None, tuple[float, float]]:
+    """(gallons, (skimming GPM, skimming hours)) as set by the person."""
+    s = hub.secrets.get("pool_setup") or {}
+    return s.get("gallons"), (s.get("skim_gpm") or SKIM_GPM, s.get("skim_hours") or SKIM_HOURS)
+
+
 class PoolSetupIn(BaseModel):
     gallons: int | None = Field(None, ge=1000, le=200000)
+    skim_gpm: int | None = Field(None, ge=30, le=120)
+    skim_hours: float | None = Field(None, ge=1, le=8)
 
 
 @app.post("/api/pool/setup")
 async def pool_setup(request: Request, body: PoolSetupIn):
     hub = hub_of(request)
-    hub.secrets.set("pool_setup", {**(hub.secrets.get("pool_setup") or {}), "gallons": body.gallons})
+    hub.secrets.set("pool_setup", {**(hub.secrets.get("pool_setup") or {}), **body.model_dump(exclude_unset=True)})
     return {"ok": True}
 
 
@@ -2373,16 +2386,27 @@ async def pool_plan_apply(request: Request):
     _email(request)
     hub = hub_of(request)
     pump = await _pump_programs(hub, fresh=False)
-    plan = build_pool(hub.pool, pump["programs"], pump["reading"], tariff_of(hub), datetime.now(), 14,
-                      (hub.secrets.get("pool_setup") or {}).get("gallons"))["plan"]
+    now = datetime.now()
+    plan = build_pool(hub.pool, pump["programs"], pump["reading"], tariff_of(hub), now, 14, *_pool_setup(hub))["plan"]
     if not plan:
         raise HubError(409, "There's no change to suggest right now")
     payload, undo = {}, {}
     for c in plan["changes"]:
         payload.update(program_fields(c))
         undo.update(undo_fields(c))
-    await hub.pentair.write_fields(pump["id"], payload)
-    hub.secrets.set("pool_setup", {**(hub.secrets.get("pool_setup") or {}), "undo": {"device": pump["id"], "fields": undo}})
+    setup = hub.secrets.get("pool_setup") or {}
+    if (setup.get("undo") or {}).get("device") == pump["id"]:
+        undo.update(setup["undo"]["fields"])      # a second change: Undo still goes back to the original programs
+    # saved before writing: if the pump takes the change but its answer is lost, Undo is still there
+    hub.secrets.set("pool_setup", {**setup, "undo": {"device": pump["id"], "fields": undo}})
+    try:
+        await hub.pentair.write_fields(pump["id"], payload)
+    except HubError as exc:
+        if exc.status < 500:                      # refused outright: nothing changed on the pump
+            hub.secrets.set("pool_setup", setup)
+        raise
+    hub.trials.close_pool("replaced", now)
+    hub.trials.add("pool", {"runs": plan["runs"], "skim_gpm": plan["runs"][0]["gpm"]}, now)
     await asyncio.sleep(3)
     after = {p["number"]: p for p in (await _pump_programs(hub))["programs"]}
     ok = all(after.get(c["number"], {}).get("enabled") == c["enabled"]
@@ -2395,6 +2419,7 @@ async def pool_plan_apply(request: Request):
 
 @app.post("/api/pool/plan/undo")
 async def pool_plan_undo(request: Request):
+    from datetime import datetime
     _email(request)
     hub = hub_of(request)
     setup = hub.secrets.get("pool_setup") or {}
@@ -2403,6 +2428,7 @@ async def pool_plan_undo(request: Request):
         raise HubError(409, "Nothing to undo")
     await hub.pentair.write_fields(undo["device"], undo["fields"])
     hub.secrets.set("pool_setup", {**setup, "undo": None})
+    hub.trials.close_pool("undone", datetime.now())
     return {"ok": True}
 
 
@@ -2456,6 +2482,81 @@ class HvacLogIn(BaseModel):
     device_id: str | None = Field(None, max_length=120)
     note: str | None = Field(None, max_length=200)
     at: str | None = Field(None, pattern=r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$")
+
+
+# Try a schedule: start it, compare before and after, keep it or undo it (hub/trials.py)
+class TrialIn(BaseModel):
+    kind: Literal["sprinkler", "hvac"]
+    minutes: int = Field(10, ge=5, le=20)                 # sprinklers: how long each zone runs
+    device_id: str | None = Field(None, max_length=120)   # heating and cooling: which thermostat
+    side: Literal["heat", "cool"] | None = None
+    offset: float = Field(2, ge=1, le=4)
+
+
+@app.get("/api/trials")
+async def list_trials(request: Request):
+    from datetime import date, datetime, timedelta
+    from .pool import energy_by_day, priming
+    hub = hub_of(request)
+    tariff, now = tariff_of(hub), datetime.now()
+    window = (int(tariff.get("free_start", 20)), int(tariff.get("free_end", 4)))
+    out, hvac_days = [], None
+    for t in hub.trials.all():
+        started, d = datetime.fromisoformat(t["started"]), t["data"]
+        report = None
+        if t["status"] == "undone" and started < now - timedelta(days=7):
+            continue
+        if t["kind"] == "sprinkler":
+            tests = hub.trials._tests(t)
+            report = zone_report(tests, {int(z): m for z, m in d["weekly_min"].items()}, hub.rainbird.zone_label)
+        elif t["kind"] == "pool":
+            samples = hub.pool.samples(started - timedelta(days=15))
+            fees = 1 + (tariff.get("fees_pct") or 0) / 100
+            rates = ((tariff.get("night_delivery_cents", tariff.get("delivery_cents")) or 0) * fees,
+                     ((tariff.get("energy_cents") or 0) + (tariff.get("delivery_cents") or 0)) * fees) if tariff.get("delivery_cents") else None
+            report = pool_report(energy_by_day(samples, window), [s for s in samples if s["running"] and not priming(s) and s["target_kind"] == "gpm"], started, rates, d["skim_gpm"])
+        elif t["kind"] == "hvac":
+            if hvac_days is None:
+                hvac_days = {s["id"]: s["days"] for s in build_hvac(hub.hvac, [], tariff, _tmean(hub, 60), {}, now, 60)["systems"]}
+            report = hvac_report(hvac_days.get(d["device"], []), _tmean(hub, 60), d["side"], started)
+        out.append({"id": t["id"], "kind": t["kind"], "status": t["status"], "started": t["started"], "ended": t["ended"],
+                    **{k: d.get(k) for k in ("name", "device", "side", "offset", "start_h", "end_h", "ends", "nights", "minutes", "runs") if d.get(k) is not None},
+                    "held": bool(d.get("held")), "report": report})
+    return {"trials": out}
+
+
+@app.post("/api/trials")
+async def start_trial(request: Request, body: TrialIn):
+    from datetime import datetime
+    _email(request)
+    hub, now = hub_of(request), datetime.now()
+    if body.kind == "sprinkler":
+        t = await hub.trials.start_sprinkler(body.minutes, now)
+        return {"id": t["id"], "nights": t["data"]["nights"]}
+    if not body.device_id or not body.side:
+        raise HubError(400, "Pick a thermostat")
+    tariff = tariff_of(hub)
+    start, end = int(tariff.get("free_start", 20)), int(tariff.get("free_end", 4))
+    hours = (end, end + 4) if body.side == "heat" else (start - 4, start)
+    if not 0 <= hours[0] < hours[1] <= 24:
+        raise HubError(409, "Your plan's free hours don't leave room for this change")
+    t = await hub.trials.start_hvac(body.device_id, body.side, body.offset, hours, now)
+    return {"id": t["id"]}
+
+
+@app.post("/api/trials/{trial_id}/undo")
+async def undo_trial(request: Request, trial_id: int):
+    from datetime import datetime
+    _email(request)
+    await hub_of(request).trials.undo(trial_id, datetime.now())
+    return {"ok": True}
+
+
+@app.post("/api/trials/{trial_id}/keep")
+async def keep_trial(request: Request, trial_id: int):
+    _email(request)
+    hub_of(request).trials.keep(trial_id)
+    return {"ok": True}
 
 
 @app.post("/api/hvac/maintenance")
@@ -2686,7 +2787,7 @@ STORED_SETTINGS = {
 DATA_GROUPS = {
     "Rooms and names": ["rooms", "device_rooms", "device_names"],
     "Sign-in": ["sessions", "passkeys", "app_tokens"],
-    "Schedules and programs": ["hub_schedules", "irrigation_programs", "irrigation_decisions", "flow_tests"],
+    "Schedules and programs": ["hub_schedules", "irrigation_programs", "irrigation_decisions", "flow_tests", "trials"],
     "Water, sprinklers and weather history": ["watering", "water_hourly", "water_daily", "weather"],
     "Electricity history": ["energy_interval", "device_activity"],
     "Gas history": ["gas_daily"],

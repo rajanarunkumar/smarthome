@@ -85,8 +85,8 @@ class HistoryStore:
 
     # Reading
     def runs(self, since: date) -> list[dict]:
-        rows = self.db.execute("SELECT started, zone, minutes, source FROM watering WHERE started >= ? ORDER BY started",
-                               (since.isoformat(),))
+        rows = self.db.execute("SELECT started, zone, minutes, source FROM watering WHERE started >= ? "
+                               "AND NOT (source = 'inferred' AND minutes > ?) ORDER BY started", (since.isoformat(), MAX_RUN_MIN))
         return [dict(r) for r in rows]
 
     def aligned_hourly(self, since: date, runs: list[dict] | None = None,
@@ -582,7 +582,7 @@ def build_insights(store: HistoryStore, zone_label, areas: dict[int, float], day
     today = today or date.today()
     since = today - timedelta(days=days - 1)
     learn_since = today - timedelta(days=90)  # flow estimates use more history than the chart shows
-    runs_all = [r for r in store.runs(learn_since) if r["minutes"] <= MAX_RUN_MIN]
+    runs_all = store.runs(learn_since)
     hourly_all, align = store.aligned_hourly(learn_since, runs_all, tz_name)
     estimated = zone_flow(runs_all, hourly_all)
     measured = measured or {}

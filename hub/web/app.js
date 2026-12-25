@@ -2097,7 +2097,7 @@ async function openRoomSuggest() {
       <label class="row room-move"><input type="checkbox" data-i="${i}" checked>
         <span class="main"><span class="name">${esc(dev(c.device_id)?.name || c.device_id)}</span><span class="sub">${esc(c.reason)}</span></span>
         <span class="room-pick"><input type="text" list="room-names" data-room="${i}" value="${esc(c.room)}" maxlength="40" aria-label="Room">
-          ${c.new_room ? `<span class="st-badge on" data-new="${i}">new</span>` : ""}</span></label>`).join("")}</div>
+          ${c.new_room ? `<span class="st-badge ok" data-new="${i}">new</span>` : ""}</span></label>`).join("")}</div>
     <div class="row-btns"><button class="pill primary" id="rooms-apply">Move ${plan.changes.length} device(s)</button></div>`
     : `<p class="note">Nothing in the names points to a room.</p>`}
     ${unsure.length ? `<div class="section-title"><span>Couldn't tell</span></div>
@@ -2107,7 +2107,7 @@ async function openRoomSuggest() {
   sheet.querySelectorAll("[data-room]").forEach((inp) => inp.addEventListener("input", () => {
     const i = inp.dataset.room, isNew = inp.value.trim() && !known.has(inp.value.trim().toLowerCase());
     let b = sheet.querySelector(`[data-new="${i}"]`);
-    if (isNew && !b) inp.insertAdjacentHTML("afterend", `<span class="st-badge on" data-new="${i}">new</span>`);
+    if (isNew && !b) inp.insertAdjacentHTML("afterend", `<span class="st-badge ok" data-new="${i}">new</span>`);
     if (!isNew && b) b.remove();
   }));
   const btn = $("#rooms-apply", sheet);

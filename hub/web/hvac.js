@@ -30,7 +30,7 @@ function hvacSetupHtml(connected) {
 }
 
 async function renderHvac(fetch = true) {
-  if (fetch) state.hvac = await api("GET", `/api/hvac?days=${insightDays}`);
+  if (fetch) [state.hvac] = await Promise.all([api("GET", `/api/hvac?days=${insightDays}`), loadTrials()]);
   if (state.tab !== "insights" || insightView !== "hvac") return;
   const p = state.hvac;
   const anyConnected = p.connected.nest || p.connected.lennox;
@@ -43,7 +43,9 @@ async function renderHvac(fetch = true) {
     return;
   }
   const levels = p.systems.map((x) => (HVAC_LEVEL[x.health.level] || HVAC_LEVEL.learning)[0]);
-  const acts = [...p.recommendations.filter((r) => r.do)];
+  const trying = new Set(trialOpen("hvac").map((t) => t.device));
+  const acts = p.recommendations.filter((r) => r.do && !(r.side && trying.has(r.device_id))).map((r) => r.side
+    ? { ...r, button: `<button class="pill primary" data-hvac-try="${esc(r.device_id)}" data-side="${r.side}" data-do="${esc(r.do)}">Try it</button>` } : r);
   for (const x of p.systems) {
     const lv = (HVAC_LEVEL[x.health.level] || HVAC_LEVEL.learning)[0];
     for (const a of x.health.actions) acts.push({ level: lv === "neutral" ? "warning" : lv, do: `${p.systems.length > 1 ? `${x.name}: ` : ""}${a.label}`,
@@ -64,6 +66,7 @@ async function renderHvac(fetch = true) {
         ["Running now", running.length ? running.map((x) => x.live.hvac === "COOLING" ? "Cooling" : "Heating").join(", ") : "Idle", running.map((x) => esc(x.name)).join(", ")],
         ["Runs this week", String(p.systems.reduce((t, x) => t + (x.runs_week || 0), 0)), ""]],
       actions })}
+    ${trialsHtml("hvac")}
     ${evidenceHtml(p.recommendations.filter((r) => !r.do), [
       ...p.systems.map((x, i) => [x.name, systemHtml(x), i === 0]),
       ["Log maintenance", `${p.systems.length > 1 ? `<div class="row"><select id="hvac-dev" aria-label="Which system"><option value="">All systems</option>${p.systems.map((x) => `<option value="${esc(x.id)}">${esc(x.name)}</option>`).join("")}</select></div>` : ""}

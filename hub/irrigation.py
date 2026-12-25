@@ -71,6 +71,11 @@ class SmartPrograms:
     def start(self) -> None:
         self._task = asyncio.create_task(self._loop())
 
+    @staticmethod
+    def hold() -> bool:
+        """True while a zone test is running (hub/trials.py): programs wait so the meter only sees the test."""
+        return False
+
     async def _loop(self) -> None:
         while True:
             try:
@@ -130,7 +135,7 @@ class SmartPrograms:
         return decision
 
     async def run_due(self, now: datetime) -> list[int]:
-        if not self.coord.leader():
+        if not self.coord.leader() or self.hold():
             return []
         stamp, hhmm, day = now.strftime("%Y-%m-%d %H:%M"), now.strftime("%H:%M"), DAYS[now.weekday()]
         started = []
