@@ -101,7 +101,8 @@ def test_moved_brands_appear_as_devices_and_take_commands(tmp_path):
     async def go():
         fake, ha, url = await started(tmp_path)
         await ha.connect(url, TOKEN)
-        assert await ha.devices() == []                       # nothing moved yet
+        ha.served_by_hub = lambda: {"tuya", "hue", "nest", "schlage", "kasa"}
+        assert await ha.devices() == []                       # nothing moved yet, and the hub reads all four itself
         ha.moved = {"tuya", "hue", "nest", "schlage"}
         devs = {d.id: d for d in await ha.devices()}
         blind, light = devs["ha:cover.living_room_blinds"], devs["ha:light.kitchen"]

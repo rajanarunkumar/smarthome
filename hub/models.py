@@ -24,7 +24,7 @@ class Device(BaseModel):
     name: str
     model: str | None = None
     model_id: str | None = None        # the maker's model code (Hue "LCA001"), when it differs from the display model
-    kind: Literal["plug", "dimmer", "light", "speaker", "tv", "appliance", "vacuum", "purifier", "pool", "lock", "meter", "sprinkler", "thermostat", "doorbell", "camera", "blind"]
+    kind: Literal["plug", "dimmer", "light", "speaker", "tv", "appliance", "vacuum", "purifier", "pool", "lock", "meter", "sprinkler", "thermostat", "doorbell", "camera", "blind", "sensor"]
     room_id: int | None = None
     online: bool = True
     on: bool | None = None
@@ -53,6 +53,8 @@ class Device(BaseModel):
     # Thermostats: {"current", "humidity", "mode", "modes", "hvac", "heat", "cool", "eco", "fan"} in °F
     thermostat: dict[str, Any] | None = None
     watts: float | None = None        # power the device itself measures right now (energy-monitoring plugs, pool pump)
+    # Home Assistant devices: extra controls, [{"id": entity id, "type": select|number|button|switch, "label", "value", …}]
+    controls: list[dict[str, Any]] = []
     capabilities: list[str] = []
 
 
@@ -79,6 +81,8 @@ class StateIn(BaseModel):
     fan_minutes: int | None = Field(None, ge=0, le=720)    # thermostats: run the fan; 0 stops the timer
     position: int | None = Field(None, ge=0, le=100)       # blinds: 0 closed, 100 open
     favorite: str | None = Field(None, min_length=1, max_length=200)  # speakers: play a Sonos favorite
+    control: str | None = Field(None, pattern=r"^[a-z_]+\.[a-z0-9_]+$", max_length=255)  # HA devices: which extra control
+    value: str | float | bool | None = None                                             # …and what to set it to
 
 
 class DevicePatch(BaseModel):

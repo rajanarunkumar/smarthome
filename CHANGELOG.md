@@ -6,6 +6,45 @@ then `.venv/bin/pip install -r requirements.txt` and restart the hub (Admin → 
 
 When opening a pull request to `main`, add a new section at the top. The version in its heading becomes the tag.
 
+## v0.6.0 — Everything in Home Assistant on the hub; Energy dashboard; Atmos gas insights
+
+### Added
+- **Every Home Assistant device shows on the hub**, from every integration, not just the brands that moved:
+  Sony Bravia, Samsung, Android TV, Apple TV, Chromecast and Nest speakers and displays, WiiM, DLNA, HomeKit, Matter…
+  - TVs and speakers: on/off, volume, mute, play/pause and their **inputs and apps**.
+  - Each device's other Home Assistant entities show on it: sensors and binary sensors as **readings** (battery,
+    power, motion, ink levels, internet speed…), and selects, numbers, buttons and remotes as **controls**.
+  - Devices with only sensors (the printer, the router, Home Assistant's backup) show as sensor devices.
+  - Brands the hub reads itself (Rain Bird, LG ThinQ, Govee, Dyson, Pentair, Ring, Nest, Lennox) aren't shown
+    twice. Hue rooms and zones, settings toggles, and Home Assistant's own system entities (sun, zones, people,
+    text-to-speech, the shopping list) aren't devices.
+  - Controls only reach entities of the same device, and never a lock.
+- **Home Assistant Energy dashboard:** the hub sends its electricity (Smart Meter Texas, 15-minute) and water
+  (My Water Advisor, hourly) history to Home Assistant every hour as long-term statistics, `smarthome:electricity`
+  and `smarthome:water`, and sets them as the dashboard's grid and water sources if none are set. Home Assistant
+  doesn't read the meters again (Smart Meter Texas allows about two reads an hour). Settings → Home Assistant
+  shows when it last sent, with **Send now**.
+- **Electricity cost in the Energy dashboard**, from your TXU bills: each 15-minute reading priced with the bill
+  that covers its day (energy plus delivery in paid hours, delivery only in the free-night window, fees, taxes and
+  the base charge), sent as `smarthome:electricity_cost`. Over the last three bills it comes within about 3% of what
+  TXU charged; a newly imported bill reprices its period.
+
+- **Atmos Energy gas, read by the hub itself** (Settings → Atmos Energy gas). Daily gas for about two years back,
+  independent of Home Assistant. The sign-in and download follow the community integration ha-atmos-energy-sensor
+  (MIT, credited in the code). Insights → **Gas**:
+  - always-on gas (water heater, stove, dryer) separated from heating;
+  - heating per degree of cold, and recent days against what the weather explains;
+  - CCF per hour of furnace heating, from the thermostats' run time, and whether it's creeping up;
+  - the same weeks last year, weather-adjusted.
+
+### Changed
+- Home Assistant's copy of a brand is hidden only while the hub reads that brand itself; if the hub's own
+  connection isn't set up, Home Assistant's devices for it show.
+- Removed the libraries of the connectors dropped in v0.5.0 (python-kasa, soco, aiowebostv, deebot-client,
+  pyschlage, tinytuya, zeroconf). New: xlrd, for Atmos's spreadsheet.
+- Community integrations (Lennox S30, Dyson Local, Govee cloud) come from Home Assistant's built-in **Marketplace**
+  (Settings → Marketplace). HACS doesn't run on Home Assistant 2026.11 and newer.
+
 ## v0.5.0 — Home Assistant runs the devices; replica hubs on two Macs
 
 ### Changed

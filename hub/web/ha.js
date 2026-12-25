@@ -6,7 +6,10 @@ function haSettingsCard() {
     <div class="card">${h.connected ? `
       <div class="row"><div class="main"><span class="name">${h.online ? "Connected" : "Connecting…"}${h.version ? ` · ${esc(h.version)}` : ""}</span>
         <span class="sub wrap">${esc(h.url || "")} · ${h.entities ?? 0} entities${h.devices ? ` · ${h.devices} device(s) served from HA` : ""}${h.error ? ` · ${esc(h.error)}` : ""}</span></div>
-        <button class="pill primary" id="ha-move">Move to Home Assistant…</button><button class="pill danger" id="ha-off">Disconnect</button></div>` : `
+        <button class="pill primary" id="ha-move">Move to Home Assistant…</button><button class="pill danger" id="ha-off">Disconnect</button></div>
+      <div class="row"><div class="main"><span class="name">Energy dashboard</span>
+        <span class="sub wrap" id="ha-energy">The hub sends its electricity and water history to Home Assistant's Energy dashboard every hour.</span></div>
+        <button class="pill" id="ha-energy-now">Send now</button></div>` : `
       <div class="row"><div class="main"><span class="name">Not connected</span>
         <span class="sub wrap">Home Assistant takes over the device connections; the hub keeps the insights (see docs/PLAN-HOME-ASSISTANT.md).
           In Home Assistant: your profile → Security → <b>Long-lived access tokens</b> → Create token, and paste it here.</span></div></div>
@@ -21,6 +24,15 @@ function bindHaSettings(accountButton) {
     (r) => `Home Assistant ${r.version || ""} connected: ${r.entities} entities`);
   accountButton("#ha-off", () => api("DELETE", "/api/ha/account"), () => "Home Assistant disconnected; every brand is back on the hub");
   $("#ha-move")?.addEventListener("click", openMigration);
+  const line = (r) => !r || !r.at ? "The hub sends its electricity and water history to Home Assistant's Energy dashboard every hour."
+    : r.ok ? `Sent ${new Date(r.at).toLocaleString()}${Object.keys(r.sent || {}).length ? `: ${Object.entries(r.sent).map(([k, n]) => `${k} ${n} hour(s)`).join(", ")}` : ""}${r.dashboard?.length ? ` · added ${r.dashboard.join(" and ")} to the dashboard` : ""}`
+    : `Not sent: ${r.error}`;
+  if ($("#ha-energy")) api("GET", "/api/ha/energy").then((r) => { $("#ha-energy").textContent = line(r); }).catch(() => {});
+  $("#ha-energy-now")?.addEventListener("click", async (e) => {
+    e.target.disabled = true;
+    try { $("#ha-energy").textContent = line(await api("POST", "/api/ha/energy/sync")); } catch (err) { toast(err.message); }
+    e.target.disabled = false;
+  });
 }
 
 const MIGRATION_STATE = (r) => r.stays ? ["stays", "Stays in the hub"]
@@ -71,7 +83,7 @@ async function openMigration() {
 // ---------- setting up a brand in Home Assistant, step by step (HA's own config flow) ----------
 function setupLine(st) {
   if (st.entries.length) return `In Home Assistant: ${st.entries.map((e) => `${esc(e.title)}${e.state && e.state !== "loaded" ? ` (${esc(e.state.replace(/_/g, " "))})` : " ✓"}`).join(", ")}`;
-  if (st.hacs) return `Needs ${esc(st.hacs)} from HACS in Home Assistant first.`;
+  if (st.hacs) return `Needs ${esc(st.hacs)} from Home Assistant's Marketplace first (Settings → Marketplace).`;
   return st.discovered ? `Home Assistant found ${st.discovered} on the network, ready to add.` : "Not set up in Home Assistant yet.";
 }
 
