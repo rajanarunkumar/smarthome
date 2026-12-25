@@ -470,7 +470,7 @@ document.addEventListener("click", async (e) => {
       await api("DELETE", `/api/energy/appliances/${del.dataset.fixedDel}`);
     } else {
       const f = state.energy.fixed_loads.find((x) => String(x.id) === edit.dataset.fixedEdit);
-      const kwh = prompt(`kWh per year for ${f.name} (from its yellow EnergyGuide label; empty for the typical figure)`, f.kwh_year ?? "");
+      const kwh = await askText(`kWh per year for ${f.name} (from its yellow EnergyGuide label; empty for the typical figure)`, f.kwh_year ?? "");
       if (kwh === null) return;
       await api("PUT", `/api/energy/appliances/${f.id}`, { name: f.name, type: f.type, kwh_year: kwh.trim() ? Number(kwh) : null });
     }
@@ -480,7 +480,7 @@ document.addEventListener("click", async (e) => {
 
 // Power when on, entered by the owner (e.g. an incandescent chandelier): counted exactly instead of guessed.
 async function editWatts(id, name, now) {
-  const answer = prompt(`Power used by ${name} when on, in watts (empty to clear).\nExample: 2 chandeliers with 8 × 60 W bulbs = 960`, now || "");
+  const answer = await askText(`Power used by ${name} when on, in watts (empty to clear).\nExample: 2 chandeliers with 8 × 60 W bulbs = 960`, now || "");
   if (answer === null) return false;
   const watts = answer.trim() ? Number(answer.trim()) : null;
   if (watts !== null && !(watts >= 1 && watts <= 20000)) { toast("Enter a number of watts between 1 and 20000"); return false; }

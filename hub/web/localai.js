@@ -68,7 +68,7 @@ async function loadLocalAi(fresh = false) {
   box.querySelectorAll("[data-machine-model]").forEach((s) => s.addEventListener("change", () => save(r.machines.find((m) => m.id === s.dataset.machineModel), { model: s.value })));
   box.querySelectorAll("[data-machine-role]").forEach((s) => s.addEventListener("change", () => save(r.machines.find((m) => m.id === s.dataset.machineRole), { role: s.value })));
   box.querySelectorAll("[data-machine-remove]").forEach((b) => b.addEventListener("click", async () => {
-    if (!confirm("Remove this machine? Queued work moves to the others.")) return;
+    if (!(await ask("Remove this machine? Queued work moves to the others.", { ok: "Remove", danger: true }))) return;
     try { await api("DELETE", `/api/ai/machines/${b.dataset.machineRemove}`); } catch (err) { toast(err.message); }
     loadLocalAi();
   }));
@@ -86,7 +86,7 @@ async function loadLocalAi(fresh = false) {
   });
   box.querySelectorAll("[data-pull]").forEach((b) => b.addEventListener("click", async () => {
     let model = box.querySelector(`[data-pull-pick="${b.dataset.pull}"]`).value;
-    if (!model) model = (prompt("Model name from ollama.com/library, e.g. gemma4:12b") || "").trim();
+    if (!model) model = (await askText("Model name from ollama.com/library, e.g. gemma4:12b") || "").trim();
     if (!model) return;
     try { await api("POST", `/api/ai/machines/${b.dataset.pull}/pull`, { model }); } catch (err) { toast(err.message); }
     loadLocalAi();

@@ -1,0 +1,124 @@
+"use strict";
+// Now tab: what the house is using right now (devices, live), next to the meters (electricity, water, gas),
+// which arrive late: each says how fresh it is.
+
+let nowMeters = null;
+let nowMetersAt = 0;
+
+async function renderNow({ fetch = true, signal, live = () => true } = {}) {
+  if (state.devices.length) drawNow(); else setView(skeleton(4));
+  if (!fetch) return;
+  const meters = Date.now() - nowMetersAt > 300000 || !nowMeters;
+  await Promise.all([
+    loadDevices({ signal }),
+    meters ? api("GET", "/api/now", undefined, { signal }).then((m) => { nowMeters = m; nowMetersAt = Date.now(); }) : null,
+  ]);
+  if (live()) drawNow();
+}
+
+// Keep it current while it's on screen: devices every 15 s, the meters every 5 minutes.
+setInterval(() => {
+  if (state.tab !== "now" || document.hidden || !state.signedIn) return;
+  renderNow({ fetch: true, live: () => state.tab === "now" }).catch(() => {});
+}, 15000);
+
+const fmtW = (w) => w >= 1000 ? `${(w / 1000).toFixed(w >= 10000 ? 0 : 1)} kW` : `${Math.round(w)} W`;
+const fmtMin = (m) => m >= 60 ? `${Math.floor(m / 60)} h ${m % 60 ? `${m % 60} min` : ""}`.trim() : `${m} min`;
+const hourLabel = (t) => new Date(`${t.length === 13 ? `${t}:00` : t}`).toLocaleTimeString([], { hour: "numeric" });
+const throughLabel = (t) => new Date(t.length === 13 ? `${t}:00` : t).toLocaleTimeString([], { hour: "numeric", minute: t.length > 13 ? "2-digit" : undefined });
+
+// Small bar chart: one bar per point, labels under the first, middle and last.
+function bars(points, { color, unit, digits = 1, label, fmt = (t) => t }) {
+  if (!points.length) return "";
+  const max = Math.max(...points.map((p) => p.v), 0.0001);
+  const W = 300, H = 90, gap = 2, bw = (W - gap * (points.length - 1)) / points.length;
+  const marks = [0, Math.floor(points.length / 2), points.length - 1];
+  return `<svg class="viz now-bars" viewBox="0 0 ${W} ${H + 16}" role="img" aria-label="${esc(label)}">
+    ${points.map((p, i) => {
+      const h = Math.max((p.v / max) * H, p.v > 0 ? 2 : 0);
+      return `<rect x="${(i * (bw + gap)).toFixed(1)}" y="${(H - h).toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="2" fill="${color}">
+        <title>${esc(fmt(p.t))}: ${p.v.toFixed(digits)} ${unit}</title></rect>`;
+    }).join("")}
+    ${marks.map((i) => `<text class="viz-axis" x="${(i * (bw + gap) + bw / 2).toFixed(1)}" y="${H + 13}" text-anchor="${i === 0 ? "start" : i === points.length - 1 ? "end" : "middle"}">${esc(fmt(points[i].t))}</text>`).join("")}
+  </svg>`;
+}
+
+function drawNow() {
+  const css = getComputedStyle(document.documentElement);
+  const C = { el: css.getPropertyValue("--viz-4").trim(), water: css.getPropertyValue("--viz-1").trim(), gas: css.getPropertyValue("--viz-2").trim(), heat: "#e8642a", cool: "#2a78d6" };
+  const devs = state.devices.filter((d) => d.online);
+  const m = nowMeters || {};
+
+  // live: power
+  const drawing = devs.filter((d) => d.watts > 0 && isActive(d)).sort((a, b) => b.watts - a.watts);
+  const total = drawing.reduce((s, d) => s + d.watts, 0);
+  // live: heating and cooling
+  const th = devs.filter((d) => d.kind === "thermostat" && d.thermostat);
+  const today = Object.fromEntries((m.hvac_today || []).map((x) => [x.device_id, x]));
+  const running = th.filter((d) => ["HEATING", "COOLING"].includes(d.thermostat.hvac));
+  // live: water users
+  const sprinklers = devs.filter((d) => d.kind === "sprinkler");
+  const watering = sprinklers.filter((d) => d.on);
+  const pool = devs.filter((d) => d.kind === "pool");
+
+  const tiles = [
+    { label: "Using now", value: total ? fmtW(total) : "–", sub: `${drawing.length} device${drawing.length === 1 ? "" : "s"} reporting`, live: total > 0 },
+    { label: "Heating and cooling", value: running.length ? (running.some((d) => d.thermostat.hvac === "HEATING") ? "Heating" : "Cooling") : th.length ? "Idle" : "–",
+      sub: running.length ? running.map((d) => d.name).join(", ") : `${th.length} thermostat${th.length === 1 ? "" : "s"}`, live: running.length > 0, cls: running.some((d) => d.thermostat.hvac === "COOLING") ? "cool" : "heat" },
+    { label: "Sprinklers", value: watering.length ? "Watering" : sprinklers.length ? "Idle" : "–", sub: watering.length ? watering.map((d) => d.media || d.name).join(", ") : (sprinklers[0]?.media || ""), live: watering.length > 0, cls: "water" },
+  ];
+  if (pool.length) tiles.push({ label: "Pool pump", value: pool.some((d) => d.on) ? "Running" : "Off", sub: pool.map((d) => d.media || "").filter(Boolean).join(", "), live: pool.some((d) => d.on) });
+
+  const meter = (title, data, html, note) => `
+    <div class="card pad meter">
+      <div class="meter-head"><span class="name">${title}</span>${data}</div>${html}
+      <p class="note">${note}</p></div>`;
+  const el = m.electricity, wa = m.water, gas = m.gas;
+
+  setView(`
+    <div class="section-title"><span>Live</span><span class="small live-tag"><span class="live-dot pulse"></span> updates every 15 s</span></div>
+    <div class="now-tiles">${tiles.map((t) => `
+      <div class="now-tile ${t.live ? `live ${t.cls || ""}` : ""}"><span class="g-label">${esc(t.label)}</span>
+        <span class="g-value">${esc(t.value)}</span><span class="g-sub">${esc(t.sub || "")}</span></div>`).join("")}</div>
+
+    ${th.length ? `<div class="section-title"><span>Thermostats</span></div>
+    <div class="card">${th.map((d) => {
+      const t = d.thermostat, x = today[d.id] || {};
+      const doing = t.hvac === "HEATING" ? "heat" : t.hvac === "COOLING" ? "cool" : "";
+      const set = t.mode === "COOL" ? t.cool : t.mode === "HEAT" ? t.heat : null;
+      return `<button class="row" data-open="${esc(d.id)}">
+        <span class="hvac-badge ${doing}" aria-hidden="true">${t.current != null ? Math.round(t.current) + "°" : "–"}</span>
+        <span class="main"><span class="name">${esc(d.name)}</span>
+          <span class="sub">${doing ? (doing === "heat" ? "Heating" : "Cooling") : t.mode === "OFF" ? "Off" : "Idle"}${set != null ? ` · set to ${Math.round(set)}°` : ""}${t.humidity != null ? ` · ${Math.round(t.humidity)}% humidity` : ""}</span></span>
+        <span class="sub-value">${x.heat_min || x.cool_min ? `${x.heat_min ? `${fmtMin(x.heat_min)} heat` : ""}${x.heat_min && x.cool_min ? " · " : ""}${x.cool_min ? `${fmtMin(x.cool_min)} cool` : ""} today` : ""}</span></button>`;
+    }).join("")}</div>` : ""}
+
+    ${watering.length ? `<div class="section-title"><span>Watering</span></div>
+    <div class="card">${watering.map((d) => `<div class="row"><span class="hvac-badge water" aria-hidden="true">${icon("sprinkler")}</span>
+      <div class="main"><span class="name">${esc(d.name)}</span><span class="sub">${esc(d.media || "Running")}</span></div>
+      <button class="pill small danger" data-stop="${esc(d.id)}">Stop</button></div>`).join("")}</div>` : ""}
+
+    <div class="section-title"><span>Power by device</span><span class="small">${total ? fmtW(total) : ""}</span></div>
+    <div class="card">${drawing.length ? drawing.slice(0, 12).map((d) => `
+      <button class="row power-row" data-open="${esc(d.id)}" style="--share:${Math.max(2, (d.watts / drawing[0].watts) * 100).toFixed(1)}%">
+        <span class="tile-icon small">${deviceIcon(d)}</span>
+        <span class="main"><span class="name">${esc(d.name)}</span><span class="power-bar" aria-hidden="true"></span></span>
+        <span class="sub-value">${fmtW(d.watts)}</span></button>`).join("")
+      : `<div class="row"><span class="sub wrap">No device is reporting its power right now. Plugs with energy monitoring, and switches that report watts, show here.</span></div>`}</div>
+
+    <div class="section-title"><span>Meters</span></div>
+    ${el ? meter("Electricity", `<span class="meter-val">${el.total} kWh</span>`,
+        bars(el.hours, { color: C.el, unit: "kWh", digits: 2, label: "Electricity by hour", fmt: hourLabel }),
+        `Smart Meter Texas, 24 hours through ${esc(throughLabel(el.through))} ${esc(el.label)}. It posts about a day late.${el.peak_kw ? ` Peak ${el.peak_kw} kW at ${esc(throughLabel(el.peak_at))}.` : ""}`)
+      : ""}
+    ${wa ? meter("Water", `<span class="meter-val">${wa.total} gal</span>`,
+        bars(wa.hours, { color: C.water, unit: "gal", digits: 0, label: "Water by hour", fmt: hourLabel }),
+        `My Water Advisor, 24 hours through ${esc(throughLabel(wa.through))} ${esc(wa.label)}. Hourly, a few hours behind.`)
+      : ""}
+    ${gas?.days?.length ? meter("Gas", `<span class="meter-val">${gas.days[gas.days.length - 1].v} CCF</span>`,
+        bars(gas.days, { color: C.gas, unit: "CCF", digits: 1, label: "Gas by day", fmt: (t) => new Date(`${t}T12:00`).toLocaleDateString([], { month: "short", day: "numeric" }) }),
+        `Atmos Energy, daily through ${esc(new Date(`${gas.through}T12:00`).toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" }))}. Gas comes once a day.`)
+      : ""}
+    ${!el && !wa && !gas ? `<p class="empty">Connect Smart Meter Texas, McKinney water or Atmos Energy (More → Utilities) to see the meters here.</p>` : ""}
+  `);
+}

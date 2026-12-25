@@ -51,7 +51,7 @@ async function loadCamera() {
           <span class="sub wrap">${e.analysed ? esc(e.summary || "") : e.job_id ? "Waiting for the local AI…" : "Motion (set up Local AI to say what it was)"}</span>
           ${camBadges(e) ? `<span class="sub">${esc(camBadges(e))}</span>` : ""}</div></div>`).join("") || `<div class="row"><span class="sub">No motion yet.</span></div>`}`;
   $("#cam-off", box).addEventListener("click", async () => {
-    if (!confirm("Disconnect the camera? Its saved snapshots stay until they expire after 7 days.")) return;
+    if (!(await ask("Disconnect the camera? Its saved snapshots stay until they expire after 7 days.", { ok: "Disconnect", danger: true }))) return;
     try { await api("DELETE", "/api/camera"); } catch (err) { toast(err.message); }
     loadCamera();
   });

@@ -99,46 +99,75 @@ function drawAdmin() {
   const staleCaches = d.caches.filter((c) => c.entries.some((e) => e.stale)).length;
   const failedJobs = Object.values(d.jobs).filter((j) => j.ok === false).length;
 
+  const problems = [
+    ...activeBrands.filter((b) => brandHealth(b) === "bad").map((b) => `${esc(b.label)} isn't answering`),
+    ...Object.entries(d.jobs).filter(([, j]) => j.ok === false).map(([n]) => `Background job “${esc(n)}” failed`),
+    d.backup?.overdue ? `No good backup to S3 since ${d.backup.last_ok_at ? esc(new Date(d.backup.last_ok_at).toLocaleDateString()) : "it was set up"}` : "",
+    (p.cpu_pct ?? 0) >= 90 ? `CPU at ${p.cpu_pct}%` : "",
+    h.disk_free_gb != null && h.disk_free_gb < 10 ? `Only ${h.disk_free_gb} GB free on disk` : "",
+  ].filter(Boolean);
+  const tool = (attrs, ic, title, sub) => `<button class="row tool-row" ${attrs}>
+      <span class="set-ic" aria-hidden="true">${icon(ic)}</span><span class="main"><span class="name">${title}</span>${sub ? `<span class="sub">${sub}</span>` : ""}</span>${icon("chevron", "ic chev")}</button>`;
+  const busyTool = (key, label, attrs, sub) => {
+    const t0 = adminBusy.get(key);
+    return t0 ? `<div class="row tool-row busy"><span class="spinner" aria-hidden="true"></span><span class="main"><span class="name">${label}…</span>
+        <span class="sub"><span class="elapsed" data-since="${t0}">${Math.round((Date.now() - t0) / 1000)} s</span></span></span></div>`
+      : `<button class="row tool-row" ${attrs}><span class="set-ic" aria-hidden="true">${icon("refresh")}</span><span class="main"><span class="name">${label}</span><span class="sub">${sub}</span></span></button>`;
+  };
+
   setView(`
-    <div class="adm-actions">
-      ${busyButton("raw", "Refresh raw data", 'data-adm="raw"', "pill primary")}
-      ${busyButton("backfill", "Fetch last 4 weeks", 'data-adm="backfill"')}
-      ${busyButton("cache-reload", "Reload caches", 'data-adm="cache" data-reload="1"')}
-      ${busyButton("cache-clear", "Clear caches", 'data-adm="cache" data-reload="0"')}
-      <button class="pill" data-update-open>Update…</button>
-      <button class="pill" data-log-open>Log</button>
-      <button class="pill" data-data-open>Data</button>
-      <button class="pill" data-jobs-open>AI jobs</button>
-      <button class="pill" data-profile>What's using CPU?</button>
-      <button class="pill" data-ha-admin>Home Assistant</button>
-      <button class="pill danger" data-restart>Restart hub</button>
+    <button class="back-link" data-back="settings">${icon("chevron", "ic back")} More</button>
+    <div class="health ${problems.length ? "bad" : "ok"}" role="status">
+      <span class="health-dot" aria-hidden="true">${problems.length ? "!" : "✓"}</span>
+      <div class="main"><span class="name">${problems.length ? plural(problems.length, "problem") : "Everything's running"}</span>
+        <span class="sub wrap">${problems.length ? problems.join(" · ") : `Up ${fmtDur(p.uptime_s)} · ${activeBrands.length} brands answering · ${esc(p.commit || "")}`}</span></div>
     </div>
-    ${d.backup?.overdue ? `<div class="adm-result bad" role="alert">No good backup to S3 since ${d.backup.last_ok_at ? esc(new Date(d.backup.last_ok_at).toLocaleString()) : "it was set up"}.
-      The hub tries within a minute of starting and hourly after a failure; see Settings → Backup for the error, or tap Data → Check the backup.</div>` : ""}
     ${adminResult ? `<div class="adm-result ${adminResult.ok ? "" : "bad"}" role="status">${adminResult.html}</div>` : ""}
 
     <div class="adm-grid">
-      <div class="adm-card"><div class="adm-label">${dot("ok")} Hub up</div><div class="adm-value">${fmtDur(p.uptime_s)}</div>
-        <div class="adm-sub">${esc(p.commit || "")} · Python ${esc(p.python)} · pid ${p.pid}</div></div>
       <div class="adm-card"><div class="adm-label">${dot(lvl(p.cpu_pct, 50, 90))} CPU</div><div class="adm-value">${p.cpu_pct ?? "–"}%</div>
         <div class="adm-sub">${d.in_use ? "app in use: screens kept current" : `idle${d.idle_for_s != null ? ` for ${fmtDur(d.idle_for_s)}` : ""}: background work minimal`} · load ${h.load_avg.join(" · ")}</div>${spark(S, "cpu_pct")}</div>
       <div class="adm-card"><div class="adm-label">${dot(lvl(p.rss_mb, 600, 1200))} Memory</div><div class="adm-value">${p.rss_mb ?? "–"} MB</div>
         <div class="adm-sub">peak ${p.peak_rss_mb} MB</div>${spark(S, "rss_mb")}</div>
+      <div class="adm-card"><div class="adm-label">${dot(badBrands ? "bad" : "ok")} Brands</div><div class="adm-value">${activeBrands.length - badBrands}/${activeBrands.length}</div>
+        <div class="adm-sub">${badBrands ? `${badBrands} with problems` : "all answering"}</div></div>
+      <div class="adm-card"><div class="adm-label">${dot(lvl(h.disk_free_gb == null ? null : 100 - h.disk_free_gb, 90, 95))} Disk free</div><div class="adm-value">${h.disk_free_gb ?? "–"} GB</div>
+        <div class="adm-sub">of ${h.disk_total_gb ?? "–"} GB</div></div>
+    </div>
+
+    <div class="section-title"><span>Tools</span></div>
+    <div class="card">
+      ${tool("data-update-open", "upload", "Update the hub", "Releases, branches, restart")}
+      ${tool("data-ha-admin", "house", "Home Assistant", "Start, stop, restart")}
+      ${tool("data-data-open", "database", "Data", "What's stored, export, backup check")}
+      ${tool("data-log-open", "list", "Log", "The hub's log file")}
+      ${tool("data-jobs-open", "sparkle", "AI jobs", "Local AI queue")}
+      ${tool("data-profile", "cpu", "What's using CPU?", "Profile the hub for a few seconds")}
+    </div>
+    <div class="section-title"><span>Refresh</span></div>
+    <div class="card">
+      ${busyTool("raw", "Read every brand now", 'data-adm="raw"', "Skips the caches and collects history")}
+      ${busyTool("backfill", "Fetch the last 4 weeks", 'data-adm="backfill"', "Water, electricity and weather history")}
+      ${busyTool("cache-reload", "Reload caches", 'data-adm="cache" data-reload="1"', "Read everything again in the background")}
+      ${busyTool("cache-clear", "Clear caches", 'data-adm="cache" data-reload="0"', "Start empty; the next screen waits for the devices")}
+    </div>
+    <div class="card danger-card"><button class="row tool-row danger" data-restart><span class="set-ic" aria-hidden="true">${icon("power")}</span>
+      <span class="main"><span class="name">Restart the hub</span><span class="sub">Back in about 10 seconds</span></span></button></div>
+
+    ${fold("system", "System details", `${p.threads} threads · ${d.requests.per_min} requests/min`, `<div class="adm-grid">
+      <div class="adm-card"><div class="adm-label">${dot("ok")} Hub up</div><div class="adm-value">${fmtDur(p.uptime_s)}</div>
+        <div class="adm-sub">${esc(p.commit || "")} · Python ${esc(p.python)} · pid ${p.pid}</div></div>
       <div class="adm-card"><div class="adm-label">${dot(lvl(L.lag_p95_ms, 50, 250))} Event loop lag</div><div class="adm-value">${fmtMs(L.lag_p95_ms)}</div>
         <div class="adm-sub">p95 over 5 min · max ${fmtMs(L.lag_max_ms)}</div>${spark(S, "lag_p95_ms")}</div>
       <div class="adm-card"><div class="adm-label">${dot("ok")} Requests</div><div class="adm-value">${d.requests.per_min}/min</div>
         <div class="adm-sub">${d.requests.slow.length} slow (over 1 s) recently</div>${spark(S, "req_per_min")}</div>
       <div class="adm-card"><div class="adm-label">${dot(lvl(devRoute?.p95_ms, 1000, 4500))} Device list</div><div class="adm-value">${fmtMs(devRoute?.p95_ms)}</div>
         <div class="adm-sub">p95 · ${devRoute?.count ?? 0} calls</div>${spark(S, "devices_p95_ms")}</div>
-      <div class="adm-card"><div class="adm-label">${dot(badBrands ? "bad" : "ok")} Brands</div><div class="adm-value">${activeBrands.length - badBrands}/${activeBrands.length}</div>
-        <div class="adm-sub">${badBrands ? `${badBrands} with problems` : "all answering"}</div></div>
-      <div class="adm-card"><div class="adm-label">${dot(lvl(h.disk_free_gb == null ? null : 100 - h.disk_free_gb, 90, 95))} Disk free</div><div class="adm-value">${h.disk_free_gb ?? "–"} GB</div>
-        <div class="adm-sub">of ${h.disk_total_gb ?? "–"} GB</div></div>
       <div class="adm-card"><div class="adm-label">${dot("ok")} Database</div><div class="adm-value">${fmtBytes(dbSize)}</div>
         <div class="adm-sub">log ${fmtBytes(h.files?.["logs/hub.log"])} · photos ${fmtBytes(h.files?.["photos/"])}</div></div>
       <div class="adm-card"><div class="adm-label">${dot("ok")} Process</div><div class="adm-value">${p.threads} thr</div>
         <div class="adm-sub">${p.asyncio_tasks ?? "–"} tasks · ${p.open_fds ?? "–"} files open</div></div>
-    </div>
+    </div>`)}
 
     ${fold("mcp", "MCP clients", mcp?.clients.length ? `${mcp.connected} connected · ${mcp.clients.length} seen` : "none yet", mcpClientsHtml(mcp))}
 
@@ -353,7 +382,7 @@ function drawUpdate(st) {
       <pre>${esc(job.log.join("\n"))}</pre></div>` : ""}`;
   const start = async (restart) => {
     const branch = $("#upd-branch", sheet).value;
-    if (branch !== st.branch && !confirm(`Switch the hub from ${st.branch} to ${branch}?`)) return;
+    if (branch !== st.branch && !(await ask(`Switch the hub from ${st.branch} to ${branch}?`, { ok: "Switch" }))) return;
     try { await api("POST", "/api/admin/update", { branch, restart }); pollUpdate(); }
     catch (err) { toast(err.message); }
   };
@@ -366,7 +395,7 @@ function drawUpdate(st) {
   $("#upd-go", sheet).addEventListener("click", () => start(true));
   $("#upd-pull", sheet).addEventListener("click", () => start(false));
   $("#upd-restart", sheet).addEventListener("click", async (e) => {
-    if (!confirm("Restart the hub now? It's back in about 10 seconds.")) return;
+    if (!(await ask("Restart the hub now? It's back in about 10 seconds.", { ok: "Restart", danger: true }))) return;
     e.target.disabled = true;
     try { await api("POST", "/api/admin/restart"); toast("Restarting…"); waitForHub(); }
     catch (err) { toast(err.message); e.target.disabled = false; }
@@ -407,7 +436,7 @@ async function waitForHub() {
 view.addEventListener("click", async (e) => {
   const b = e.target.closest("[data-restart]");
   if (!b) return;
-  if (!confirm("Restart the hub now? It's back in about 10 seconds.")) return;
+  if (!(await ask("Restart the hub now? It's back in about 10 seconds.", { ok: "Restart", danger: true }))) return;
   b.disabled = true;
   try {
     await api("POST", "/api/admin/restart");
@@ -524,7 +553,7 @@ async function openHaAdmin(message) {
   });
   sheet.querySelectorAll("[data-ha-act]").forEach((b) => b.addEventListener("click", async () => {
     const act = b.dataset.haAct;
-    if (act === "stop" && !confirm("Stop Home Assistant? Devices it runs won't respond until it's started again.")) return;
+    if (act === "stop" && !(await ask("Stop Home Assistant? Devices it runs won't respond until it's started again.", { ok: "Stop", danger: true }))) return;
     sheet.querySelectorAll("[data-ha-act]").forEach((x) => (x.disabled = true));
     b.textContent = { start: "Starting…", stop: "Stopping…", restart: "Restarting…" }[act];
     try { const r = await api("POST", `/api/admin/ha/${act}`); openHaAdmin(r.message); }

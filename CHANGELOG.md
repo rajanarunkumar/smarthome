@@ -6,6 +6,29 @@ then `.venv/bin/pip install -r requirements.txt` and restart the hub (Admin → 
 
 When opening a pull request to `main`, add a new section at the top. The version in its heading becomes the tag.
 
+## v0.7.0 — A new look: Now tab, a Home that says what matters, tidier More
+
+### Added
+- **Now tab**: what the house uses right now (power by device, heating or cooling, sprinklers, pool pump), updated
+  every 15 seconds, next to the meters: the latest 24 hours of electricity and water and two weeks of gas. Each meter
+  says how fresh it is (Smart Meter Texas is about a day late, water a few hours, gas daily).
+- **Home**: a short list of what needs attention (a door unlocked, a low battery, devices not responding, the air
+  filter, gas above what the weather explains, a missed backup) and cards for inside temperature, power in use,
+  and yesterday's electricity (with its cost), water and gas. Tap one to go to its insight. Scenes are a row of
+  shortcuts at the top; the full list is one tap away.
+- **Tiles show the value that matters** (68°, 80%, 42 W) large. Meters and sensors get their own icons and group.
+- **Tile gestures**: tap a tile to turn it on or off, hold it for its controls, slide across a light or blind to set
+  its brightness or position. Turning something on or off offers **Undo**.
+
+### Changed
+- Five tabs instead of six: Home, Now, Insights, Schedules, More. Settings and Admin live under **More**: a short
+  grouped list (Devices, Utilities, Assistant and AI, Data, Hub) with each one's status; tap for its page.
+- **Hub health** (was Admin): a one-line summary of anything wrong, four key numbers, the tools as a list, and the
+  rest folded under System details.
+- New buttons throughout: filled and tinted, with a pressed state and a spinner while working. Confirmations and
+  questions are in-app dialogs instead of the browser's pop-ups.
+- Gas readings Atmos reports that no house could burn in a day (a meter swap or reset) are left out of every figure.
+
 ## v0.6.0 — Everything in Home Assistant on the hub; Energy dashboard; Atmos gas insights
 
 ### Added

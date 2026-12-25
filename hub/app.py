@@ -38,7 +38,7 @@ from . import carryover, migration
 from .adapters.ha_adapter import HA_ONLY_BRANDS
 from .ha_control import HaControl
 from .ha_energy import HaEnergy
-from .gas import GasStore, build_gas
+from .gas import GasStore, build_gas, plausible
 from .ha_setup import HaSetup
 from .adapters.atmos_adapter import AtmosAdapter
 from .adapters.water_adapter import WaterAdvisorAdapter
@@ -1415,6 +1415,114 @@ async def atmos_connect(request: Request, body: AtmosIn):
 async def atmos_disconnect(request: Request):
     await hub_of(request).atmos.disconnect()
     return {"ok": True}
+
+
+@app.get("/api/home")
+async def home_glance(request: Request):
+    """The top of the Home tab: things that need attention and yesterday's numbers. Cheap reads only."""
+    from datetime import date, datetime, timedelta
+    hub = hub_of(request)
+    today = date.today()
+    alerts: list[dict] = []
+    readings: list[dict] = []
+    if hub.backups.health().get("overdue"):
+        alerts.append({"level": "warning", "title": "Backup hasn't run", "text": "No good backup to S3 lately.", "go": "settings:backup"})
+    # HVAC filter: thermostats recorded, and no filter change in 60 days
+    if hub.hvac.samples(datetime.now() - timedelta(days=2)):
+        last = max((m["at"][:10] for m in hub.hvac.maintenance() if m["action"] == "filter"), default=None)
+        if last is None or (today - date.fromisoformat(last)).days > 60:
+            alerts.append({"level": "warning", "title": "Air filter due",
+                           "text": "No filter change logged yet." if last is None else f"Last changed {last}.", "go": "insights:hvac"})
+    # gas: warnings from the Gas view
+    if hub.gas.count():
+        g = build_gas(hub.gas.rows(today - timedelta(days=400)), {}, {}, 28, today)
+        for r in g["recommendations"]:
+            if r["level"] == "warning":
+                alerts.append({"level": "warning", "title": r["title"], "text": r["text"], "go": "insights:gas"})
+                break
+        if g["series"]:
+            last = g["series"][-1]
+            readings.append({"label": "Gas", "value": f"{last['ccf']:g} CCF", "sub": _day_label(last["day"], today), "go": "insights:gas"})
+    # electricity: the last full day from the meter, with its cost
+    row = hub.store.db.execute("SELECT substr(slot,1,10) d, SUM(kwh), COUNT(*) FROM energy_interval "
+                               "GROUP BY d HAVING COUNT(*) >= 90 ORDER BY d DESC LIMIT 1").fetchone()
+    if row:
+        day, kwh = row[0], row[1]
+        cost = 0.0
+        for (slot, k) in hub.store.db.execute("SELECT slot, kwh FROM energy_interval WHERE slot LIKE ?", (day + "%",)):
+            price = electricity_price(hub, datetime.fromisoformat(slot))
+            if price is None:
+                cost = None
+                break
+            cost += k * price[0] / 100 + price[1] / 4
+        readings.append({"label": "Electricity", "value": f"{kwh:.0f} kWh",
+                         "sub": _day_label(day, today) + (f" · ${cost:.2f}" if cost is not None else ""), "go": "insights:energy"})
+    water = hub.history.water_daily(today - timedelta(days=3))
+    if water:
+        day = max(water)
+        readings.append({"label": "Water", "value": f"{water[day]:.0f} gal", "sub": _day_label(day, today), "go": "insights:water"})
+    else:   # only hourly so far: the last 24 hours we have
+        hourly = hub.history.water_hourly(today - timedelta(days=2))
+        if hourly:
+            last = max(hourly)
+            cut = (datetime.fromisoformat(last) - timedelta(hours=23)).strftime("%Y-%m-%dT%H")
+            readings.append({"label": "Water", "value": f"{sum(g for h, g in hourly.items() if h >= cut):.0f} gal",
+                             "sub": "24 h to " + datetime.fromisoformat(last).strftime("%-I %p").lower(), "go": "insights:water"})
+    w = hub.history.weather(today).get(today.isoformat())
+    if w and w.get("tmax_f") is not None:
+        readings.insert(0, {"label": "Outside", "value": f"{w['tmax_f']:.0f}°", "sub": "high today" + (f" · {w['rain_in']:.2f} in rain" if w.get("rain_in") else "")})
+    return {"alerts": alerts, "readings": readings}
+
+
+@app.get("/api/now")
+async def now_view(request: Request):
+    """The Now tab's meters: the latest day of electricity (15-minute), the last 24 hours of water we have, two
+    weeks of gas, and today's heating and cooling time. Devices themselves come from /api/devices."""
+    from datetime import date, datetime, timedelta
+    from .hvac import daily as hvac_daily, runs as hvac_runs
+    hub = hub_of(request)
+    today = date.today()
+    out: dict = {}
+    last = hub.store.db.execute("SELECT MAX(slot) FROM energy_interval").fetchone()[0]
+    if last:
+        end = datetime.fromisoformat(last)
+        start = end - timedelta(hours=24) + timedelta(minutes=15)
+        rows = hub.store.db.execute("SELECT slot, kwh FROM energy_interval WHERE slot >= ? ORDER BY slot",
+                                    (start.strftime("%Y-%m-%dT%H:%M"),)).fetchall()
+        hours: dict[str, float] = {}
+        for slot, kwh in rows:
+            hours[slot[:13]] = hours.get(slot[:13], 0.0) + kwh
+        peak = max(rows, key=lambda r: r[1]) if rows else None
+        out["electricity"] = {"through": last, "hours": [{"t": h, "v": round(v, 3)} for h, v in hours.items()],
+                              "total": round(sum(r[1] for r in rows), 1), "peak_kw": round(peak[1] * 4, 2) if peak else None,
+                              "peak_at": peak[0] if peak else None, "label": _day_label(last[:10], today)}
+    water = hub.history.water_hourly(today - timedelta(days=3))
+    if water:
+        lasth = max(water)
+        cut = (datetime.fromisoformat(lasth) - timedelta(hours=23)).strftime("%Y-%m-%dT%H")
+        hrs = sorted((h, g) for h, g in water.items() if h >= cut)
+        out["water"] = {"through": lasth, "hours": [{"t": h, "v": round(g, 1)} for h, g in hrs], "total": round(sum(g for _, g in hrs)),
+                        "label": _day_label(lasth[:10], today)}
+    if hub.gas.count():
+        rows = [r for r in hub.gas.rows(today - timedelta(days=14))]
+        rows, _ = plausible(rows)
+        out["gas"] = {"days": [{"t": r["day"], "v": r["ccf"], "temp": r["avg_temp_f"]} for r in rows],
+                      "through": rows[-1]["day"] if rows else None}
+    since = datetime.combine(today, datetime.min.time())
+    samples = hub.hvac.samples(since)
+    if samples:
+        tariff = tariff_of(hub)
+        run_list = hvac_runs(samples, (int(tariff.get("free_start", 20)), int(tariff.get("free_end", 4))))
+        out["hvac_today"] = [{"device_id": dev, "heat_min": round(sum(r["heat_min"] for r in rows)),
+                              "cool_min": round(sum(r["cool_min"] for r in rows))}
+                             for dev, rows in hvac_daily(run_list, samples, {}).items()]
+    return out
+
+
+def _day_label(day: str, today) -> str:
+    from datetime import date, timedelta
+    d = date.fromisoformat(day)
+    return "today" if d == today else "yesterday" if d == today - timedelta(days=1) else d.strftime("%a %-d %b")
 
 
 @app.get("/api/gas")
