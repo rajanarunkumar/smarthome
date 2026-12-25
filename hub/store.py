@@ -51,7 +51,7 @@ class Store:
         return dict(row) if row else None
 
     def room_by_name(self, name: str) -> dict | None:
-        row = self.db.execute("SELECT id, name FROM rooms WHERE name = ?", (name,)).fetchone()
+        row = self.db.execute("SELECT id, name FROM rooms WHERE name = ? COLLATE NOCASE", (name,)).fetchone()
         return dict(row) if row else None
 
     def add_room(self, name: str) -> dict:

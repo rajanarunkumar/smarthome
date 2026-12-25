@@ -1054,6 +1054,24 @@ async def rename_room(request: Request, room_id: int, room: RoomIn):
     return {"ok": True}
 
 
+@app.post("/api/rooms/suggest")
+async def suggest_rooms(request: Request):
+    """A plan putting every device without a room into one, from its name; new rooms are created on apply."""
+    from .rooms import suggest
+    hub = hub_of(request)
+    devices, _ = await hub.devices()
+    moves, unsure = suggest([{"id": d.id, "name": d.name, "kind": d.kind, "room_id": d.room_id} for d in devices],
+                            hub.store.rooms())
+    if not moves:
+        return {"plan": None, "unsure": unsure}
+    plan = await hub.chat._make_plan({"summary": "Put devices into rooms",
+                                      "changes": [{"type": "move", **m} for m in moves]})
+    new = {m["device_id"]: m["new"] for m in moves}
+    for c in plan["changes"]:
+        c["new_room"] = new.get(c["device_id"], False)
+    return {"plan": plan, "unsure": unsure, "rooms": [r["name"] for r in hub.store.rooms()]}
+
+
 @app.delete("/api/rooms/{room_id}")
 async def delete_room(request: Request, room_id: int):
     hub_of(request).store.delete_room(room_id)
@@ -1745,6 +1763,7 @@ class ChatIn(BaseModel):
 
 class PlanApplyIn(BaseModel):
     only: list[int] | None = None     # indexes of the changes to apply; all when omitted
+    rooms: dict[int, str] | None = None   # a different room for a "move" change, by index (the person edited it)
 
 
 @app.post("/api/chat")
@@ -1754,7 +1773,7 @@ async def chat_send(request: Request, body: ChatIn):
 
 @app.post("/api/chat/plans/{plan_id}/apply")
 async def chat_apply(request: Request, plan_id: str, body: PlanApplyIn = Body(PlanApplyIn())):
-    return await hub_of(request).chat.apply_plan(plan_id, body.only)
+    return await hub_of(request).chat.apply_plan(plan_id, body.only, body.rooms)
 
 
 # Local AI: the Macs running Ollama, and the job queue that spreads work across them

@@ -47,6 +47,11 @@ When opening a pull request to `main`, add a new section at the top. The version
 - **The log** opens full screen, one entry per row with time, level and source; filter by Warnings or Errors, by
   source or by text; tracebacks fold under their entry; routine HTTP request lines are hidden unless asked for;
   a Latest button when you've scrolled up; Copy what's shown.
+- **Sort into rooms.** "No room yet" on Home has a Sort into rooms button. It suggests a room for each device
+  from its name: an existing room when its name appears ("Kitchen speaker" goes to Kitchen), otherwise the usual
+  room for words like island, porch or vanity, or the obvious place for a pool pump or sprinklers. Rooms that
+  don't exist yet are marked new and created on apply. Every row can be unticked or given another room first;
+  devices nothing points to are listed, not guessed.
 - **Ask Home is a full screen, not a small pop-up.** On a phone it fills the screen; on a laptop it's a
   panel on the right, so the page stays in view (⌘K or Ctrl+K opens it). The message box stays at the bottom,
   grows with what you type, and Enter sends (Shift+Enter for a new line). Suggestions are cards, replies show

@@ -850,3 +850,11 @@ details.ev > .ev-body > .section-title:first-child { margin-top: 0; }
 }
 .sheet.chat .chat-msg.err { background: color-mix(in srgb, var(--danger) 10%, var(--card)); padding: 10px 14px; border-radius: 14px; }
 .sheet .chat-model-pick:focus:not(:focus-visible) { outline: none; }
+
+.room-move { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 4px 10px; }
+@media (max-width: 560px) { .room-move { grid-template-columns: auto minmax(0, 1fr); } .room-pick { grid-column: 2; } .room-pick input { flex: 1; width: auto; } }
+.room-move input[type=checkbox] { flex: none; width: 18px; height: 18px; accent-color: var(--accent); }
+.room-pick { display: flex; align-items: center; gap: 6px; flex: none; }
+.room-pick input { width: 150px; padding: 7px 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: inherit; font: inherit; font-size: 14px; }
+.row-btns { display: flex; gap: 8px; margin-top: 12px; }
+.chip-btn .ic { width: 14px; height: 14px; vertical-align: -2px; }

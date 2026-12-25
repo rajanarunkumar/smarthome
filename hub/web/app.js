@@ -462,6 +462,7 @@ function renderRooms() {
         <div class="room-head">
           <h2>${esc(title)}</h2>
           <span class="room-count">${on ? `${on} on` : ""}</span>
+          ${roomId == null && title === "No room yet" ? `<span class="room-actions"><button class="chip-btn" data-rooms-suggest>${icon("sparkle", "ic")} Sort into rooms</button></span>` : ""}
           ${roomId != null && canPower ? `<span class="room-actions">
             <button class="chip-btn" data-room-power="${roomId}" data-on="true" aria-label="All on in ${esc(title)}">All on</button>
             <button class="chip-btn" data-room-power="${roomId}" data-on="false" aria-label="All off in ${esc(title)}">All off</button>
@@ -2080,3 +2081,56 @@ function photoModelRow() {
     <select id="photo-model" class="model-select">${Object.entries(PHOTO_MODEL_LABELS).map(([id, label]) =>
       `<option value="${id}" ${id === m ? "selected" : ""}>${label}</option>`).join("")}</select></label>`;
 }
+
+
+// ---------- sort devices without a room into rooms: one plan to check, edit and apply ----------
+async function openRoomSuggest() {
+  let r;
+  try { r = await api("POST", "/api/rooms/suggest"); } catch (err) { toast(err.message); return; }
+  const plan = r.plan;
+  const unsure = r.unsure || [];
+  const dev = (id) => state.devices.find((d) => d.id === id);
+  openSheet("Sort into rooms", `
+    ${plan ? `<p class="note">From each device's name. Change a room by typing, untick what should stay put. Rooms marked new are created.</p>
+    <datalist id="room-names">${[...new Set([...(r.rooms || []), ...plan.changes.map((c) => c.room)])].map((n) => `<option value="${esc(n)}">`).join("")}</datalist>
+    <div class="card room-plan">${plan.changes.map((c, i) => `
+      <label class="row room-move"><input type="checkbox" data-i="${i}" checked>
+        <span class="main"><span class="name">${esc(dev(c.device_id)?.name || c.device_id)}</span><span class="sub">${esc(c.reason)}</span></span>
+        <span class="room-pick"><input type="text" list="room-names" data-room="${i}" value="${esc(c.room)}" maxlength="40" aria-label="Room">
+          ${c.new_room ? `<span class="st-badge on" data-new="${i}">new</span>` : ""}</span></label>`).join("")}</div>
+    <div class="row-btns"><button class="pill primary" id="rooms-apply">Move ${plan.changes.length} device(s)</button></div>`
+    : `<p class="note">Nothing in the names points to a room.</p>`}
+    ${unsure.length ? `<div class="section-title"><span>Couldn't tell</span></div>
+      <p class="note">${unsure.map((u) => esc(u.name)).join(", ")}. Hold one on Home to pick its room.</p>` : ""}`);
+  if (!plan) return;
+  const known = new Set((r.rooms || []).map((n) => n.toLowerCase()));
+  sheet.querySelectorAll("[data-room]").forEach((inp) => inp.addEventListener("input", () => {
+    const i = inp.dataset.room, isNew = inp.value.trim() && !known.has(inp.value.trim().toLowerCase());
+    let b = sheet.querySelector(`[data-new="${i}"]`);
+    if (isNew && !b) inp.insertAdjacentHTML("afterend", `<span class="st-badge on" data-new="${i}">new</span>`);
+    if (!isNew && b) b.remove();
+  }));
+  const btn = $("#rooms-apply", sheet);
+  const count = () => { const n = sheet.querySelectorAll("[data-i]:checked").length; btn.textContent = `Move ${n} device(s)`; btn.disabled = !n; };
+  sheet.querySelectorAll("[data-i]").forEach((c) => c.addEventListener("change", count));
+  btn.addEventListener("click", async () => {
+    const only = [...sheet.querySelectorAll("[data-i]:checked")].map((c) => Number(c.dataset.i));
+    const rooms = {};
+    sheet.querySelectorAll("[data-room]").forEach((inp) => { const v = inp.value.trim(); if (v && v !== plan.changes[inp.dataset.room].room) rooms[inp.dataset.room] = v; });
+    btn.disabled = true; btn.textContent = "Moving…";
+    try {
+      const res = await api("POST", `/api/chat/plans/${encodeURIComponent(plan.id)}/apply`, { only, rooms });
+      const failed = res.results.filter((x) => !x.ok).length;
+      toast(failed ? `${res.results.length - failed} moved, ${failed} failed` : `${res.results.length} device(s) moved`);
+      state.rooms = await api("GET", "/api/rooms");
+      const idOf = Object.fromEntries(state.rooms.map((x) => [x.name.toLowerCase(), x.id]));
+      only.forEach((i, k) => {
+        if (!res.results[k]?.ok) return;
+        const d = dev(plan.changes[i].device_id);
+        if (d) d.room_id = idOf[(rooms[i] || plan.changes[i].room).toLowerCase()] ?? d.room_id;
+      });
+      sheet.close();
+    } catch (err) { toast(err.message); count(); }
+  });
+}
+document.addEventListener("click", (e) => { if (e.target.closest("[data-rooms-suggest]")) openRoomSuggest(); });
