@@ -6,6 +6,20 @@ then `.venv/bin/pip install -r requirements.txt` and restart the hub (Admin → 
 
 When opening a pull request to `main`, add a new section at the top. The version in its heading becomes the tag.
 
+## v0.4.0 — Set up Home Assistant from the hub
+
+### Added
+- **Set up in Home Assistant**, per brand, in Settings → Home Assistant → Move to Home Assistant. The hub runs Home
+  Assistant's own setup for that integration and shows its questions, help text, errors and QR codes in the hub.
+  Brands Home Assistant has already found on the network (Hue, Sonos, Kasa, LG TV, Govee) are one tap: *Add to Home
+  Assistant*. Sign-ins typed there go straight to Home Assistant; the hub doesn't keep or log them.
+- Each brand shows what's already set up in Home Assistant (and whether it loaded), and which ones still need
+  HACS first (Lennox S30, Dyson Local).
+
+### Fixed
+- Devices from an integration added while the hub is running are matched to their brand straight away (the hub
+  re-reads Home Assistant's device lists when they change), instead of after a restart.
+
 ## v0.3.0 — Sonos alarms and favorites
 
 ### Added

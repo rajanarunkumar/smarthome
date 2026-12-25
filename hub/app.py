@@ -12,7 +12,7 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import Body, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -41,6 +41,7 @@ from .adapters.thinq_adapter import ThinQAdapter
 from .adapters.tuya_adapter import TuyaAdapter
 from .adapters.ha_adapter import HomeAssistant
 from . import migration
+from .ha_setup import HaSetup
 from .adapters.water_adapter import WaterAdvisorAdapter
 from .auth import SESSION_COOKIE, Auth
 from .cache import LoadingCache
@@ -131,6 +132,7 @@ class Hub:
             "chat_running": self.chat.running > 0, "collecting": self.collecting, "in_use": self.in_use()})
         self.chat = Chat(self)
         self.camera = Camera(self.secrets, self.store.db, data_dir() / "camera", jobs=self.jobs)
+        self.ha_setup = HaSetup(self.ha)
         self.ha.on_change = lambda eid, old, new: self.device_cache.invalidate("ha")
         self.apply_migration()
         self.lennox.idle = lambda: not self.in_use()
@@ -1686,7 +1688,47 @@ async def migration_report(request: Request):
     hub = hub_of(request)
     if not hub.last_devices:
         await hub.devices()
-    return migration.report(hub)
+    rep = migration.report(hub)
+    if hub.ha.connected:
+        try:
+            setup = await hub.ha_setup.overview()
+        except HubError as exc:
+            setup, rep["setup_error"] = {}, exc.message
+        for row in rep["rows"]:
+            row["setup"] = setup.get(row["brand"])
+    return rep
+
+
+# Adding integrations to Home Assistant from the hub (hub/ha_setup.py). A signed-in person only: it adds
+# connections to HA, and what's typed (sign-ins for HA) goes straight through to HA without being stored.
+@app.post("/api/ha/setup/{brand}")
+async def ha_setup_start(request: Request, brand: str):
+    who = _email(request)
+    log.info("%s is setting up %s in Home Assistant", who, brand)
+    return await hub_of(request).ha_setup.start(brand)
+
+
+class FlowIn(BaseModel):
+    values: dict[str, Any] = {}
+
+
+@app.post("/api/ha/flow/{flow_id}")
+async def ha_flow_submit(request: Request, flow_id: str, body: FlowIn):
+    _email(request)
+    return await hub_of(request).ha_setup.submit(flow_id, body.values)
+
+
+@app.get("/api/ha/flow/{flow_id}")
+async def ha_flow_poll(request: Request, flow_id: str):
+    _email(request)
+    return await hub_of(request).ha_setup.poll(flow_id)
+
+
+@app.delete("/api/ha/flow/{flow_id}")
+async def ha_flow_cancel(request: Request, flow_id: str):
+    _email(request)
+    await hub_of(request).ha_setup.cancel(flow_id)
+    return {"ok": True}
 
 
 class SourceIn(BaseModel):

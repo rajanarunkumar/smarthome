@@ -2,7 +2,8 @@
 
 Status: decided 2026-11-26, being built. **Built so far:** the hub's Home Assistant connection
 (`hub/adapters/ha_adapter.py`: WebSocket, registries, live state changes, service calls) and the checklist
-(`hub/migration.py`, Settings → Home Assistant → Move to Home Assistant…). **Next:** Rain Bird run logging from HA
+(`hub/migration.py`, Settings → Home Assistant → Move to Home Assistant…), and adding each integration to HA from
+the hub through HA's config flows (`hub/ha_setup.py`). **Next:** Rain Bird run logging from HA
 events, matching history across the id change (`kasa:…` → `ha:light.…`), then deleting moved adapters. Decisions:
 1. **HA runs in a virtual machine on the Mac** (setup below).
 2. **Alexa and Google: the free manual setup** (what it needs is below).

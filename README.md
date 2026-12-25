@@ -249,6 +249,20 @@ Tuning (in `~/hubcam/config.json` on the camera, then `sudo systemctl restart hu
 of the picture that must change, default 0.02), `pixel_delta` (how much a spot must change, default 25), and
 `min_gap_s` (seconds between events, default 10).
 
+## Moving devices to Home Assistant
+
+1. In Home Assistant: your profile → Security → **Long-lived access tokens** → Create token (an administrator
+   account, as adding integrations needs one).
+2. In the hub: Settings → Home Assistant → paste HA's address (e.g. `http://10.0.0.x` or
+   `http://homeassistant.local:8123`) and the token → Connect.
+3. **Move to Home Assistant…** lists every brand. Tap **Set up in Home Assistant** (or **Add to Home Assistant** for
+   what HA already found on the network) and answer HA's questions in the hub: press the Hue bridge button, accept
+   the prompt on the LG TV, scan the Smart Life code, sign in to Ring or Schlage. Sign-ins go straight to Home
+   Assistant. Lennox and Dyson need HACS in Home Assistant first. Nest's Google sign-in is easier in Home Assistant
+   itself (*Open in Home Assistant*).
+4. Once a brand's devices show up, switch its **Source** to Home Assistant and use it for a week. Then **Remove
+   from hub** deletes the hub's own login for it, so the duplicate connection is gone.
+
 ## Releases and updating (Admin → Update)
 
 Every merge into `main` is a release, tagged `v0.1.0`, `v0.2.0`, … with notes from `CHANGELOG.md`, published by

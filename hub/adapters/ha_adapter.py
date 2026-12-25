@@ -159,6 +159,9 @@ class HomeAssistant(Adapter):
                     self.devices_reg = {d["id"]: d for d in devs or []}
                     self.areas = {a["area_id"]: a["name"] for a in areas or []}
                     await self._call({"type": "subscribe_events", "event_type": "state_changed"})
+                    # New integrations add entities and devices: re-read the registries when they change.
+                    for ev in ("entity_registry_updated", "device_registry_updated", "area_registry_updated"):
+                        await self._call({"type": "subscribe_events", "event_type": ev})
                     self.connected, self.error = True, None
                     self._ready.set()
                     await reader
@@ -191,6 +194,9 @@ class HomeAssistant(Adapter):
                     err = item.get("error") or {}
                     fut.set_exception(HubError(400, f"Home Assistant: {err.get('message') or err.get('code') or 'failed'}"))
         elif item.get("type") == "event":
+            if (item.get("event") or {}).get("event_type", "state_changed").endswith("_registry_updated"):
+                self._schedule_registry_reload()
+                return
             ev = (item.get("event") or {}).get("data") or {}
             eid, new = ev.get("entity_id"), ev.get("new_state")
             if not eid:
@@ -205,6 +211,26 @@ class HomeAssistant(Adapter):
                     self.on_change(eid, old, new)
                 except Exception as exc:  # noqa: BLE001
                     log.debug("on_change: %s", exc)
+
+    def _schedule_registry_reload(self) -> None:
+        """Registry events come in bursts when an integration is added; reload once, a moment later."""
+        if getattr(self, "_reload", None) and not self._reload.done():
+            return
+
+        async def reload() -> None:
+            await asyncio.sleep(2)
+            try:
+                ents, devs, areas = await asyncio.gather(
+                    self._call({"type": "config/entity_registry/list"}), self._call({"type": "config/device_registry/list"}),
+                    self._call({"type": "config/area_registry/list"}))
+                self.entities = {e["entity_id"]: e for e in ents or []}
+                self.devices_reg = {d["id"]: d for d in devs or []}
+                self.areas = {a["area_id"]: a["name"] for a in areas or []}
+                if self.on_change:
+                    self.on_change("", None, None)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("registry reload: %s", exc)
+        self._reload = asyncio.get_running_loop().create_task(reload())
 
     async def _call(self, msg: dict, timeout: float = 20) -> Any:
         if self._ws is None:
