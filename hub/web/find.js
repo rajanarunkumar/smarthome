@@ -161,6 +161,7 @@ function searchItems() {
   page("Heating and cooling insights", "thermostat", "hvac filter", () => goTo("insights", "hvac"));
   page("Gas insights", "flame", "furnace atmos", () => goTo("insights", "gas"));
   page("Hub health", "heart", "admin restart logs", () => goTo("admin"));
+  page("What's new in this version", "list", "release notes changelog changes version", () => openNotes());
   page("Update the hub", "upload", "release branch version", () => openUpdate());
   for (const [, titles] of SETTINGS_GROUPS) for (const t of titles) add("page", SETTINGS_LABEL[t] || t, "Settings", "cpu", "settings account connect", () => goTo("settings", t));
   return items;

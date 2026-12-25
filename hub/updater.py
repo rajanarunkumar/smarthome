@@ -186,6 +186,23 @@ class Updater:
                 "to_install": int(await self.git("rev-list", "--count", f"HEAD..{ref}")),
                 "dropped": int(await self.git("rev-list", "--count", f"{ref}..HEAD"))}
 
+    async def version_notes(self, commit: str | None) -> dict:
+        """The notes of the version that commit is, then of each one before it, from the changelog as it was there
+        (a pull that isn't running yet changes the file, not what this answers)."""
+        text = await self.git("show", f"{commit}:CHANGELOG.md", check=False) if commit else ""
+        days = dict(line.split("\x1f") for line in (await self.git(
+            "for-each-ref", "--format=%(refname:short)\x1f%(creatordate:short)", "refs/tags/v*", check=False)).splitlines() if "\x1f" in line)
+        versions = []
+        for tag in [line[3:].split(" ", 1)[0] for line in text.splitlines() if line.startswith("## v")][:30]:
+            title, notes = changelog_section(text, tag)
+            versions.append({"version": tag, "title": title, "notes": notes[:40000], "released": days.get(tag)})
+        commits = []
+        if versions and commit:
+            for line in (await self.git("log", "--no-merges", "-n", "10", "--format=%h\x1f%s\x1f%cs", commit)).splitlines():
+                h, subject, day = (line.split("\x1f") + ["", ""])[:3]
+                commits.append({"commit": h, "subject": subject, "date": day})
+        return {"versions": versions, "commits": commits}
+
     async def _contains(self, tag: str) -> bool:
         proc = await asyncio.create_subprocess_exec("git", "merge-base", "--is-ancestor", tag, "HEAD", cwd=self.repo,
                                                     stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)

@@ -318,12 +318,13 @@ async function openUpdate() {
 function mdNotes(text) {
   const inline = (t) => esc(t).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/(^|[^*])\*([^*]+)\*/g, "$1<i>$2</i>").replace(/`([^`]+)`/g, "<code>$1</code>");
   const out = [];
-  let list = false, item = null;
-  const flush = () => { if (item !== null) { out.push(`<li>${inline(item)}</li>`); item = null; } };
+  let list = false, item = null, subs = [];
+  const flush = () => { if (item !== null) { out.push(`<li>${inline(item)}${subs.length ? `<ul>${subs.map((x) => `<li>${inline(x)}</li>`).join("")}</ul>` : ""}</li>`); item = null; subs = []; } };
   for (const raw of (text || "").split("\n")) {
     const line = raw.trimEnd();
     if (/^- /.test(line)) { if (!list) { out.push("<ul>"); list = true; } flush(); item = line.slice(2); continue; }
-    if (item !== null && /^\s+\S/.test(line)) { item += " " + line.trim(); continue; }
+    if (item !== null && /^\s+- /.test(line)) { subs.push(line.trim().slice(2)); continue; }
+    if (item !== null && /^\s+\S/.test(line)) { if (subs.length) subs[subs.length - 1] += " " + line.trim(); else item += " " + line.trim(); continue; }
     flush();
     if (list) { out.push("</ul>"); list = false; }
     const h = line.match(/^#{2,4}\s+(.*)/);
@@ -400,6 +401,32 @@ function liveCard(st) {
     <div class="main"><span class="name">Live now: ${esc(v.commit || "unknown version")}</span>
       <span class="sub wrap">${esc(text)}</span>
       <span class="sub wrap">${esc(v.subject)} · ${esc(v.label || "")} · since ${esc(sinceText(v.started))}</span></div></div></div>`;
+}
+
+// ---------- what's new: the live version's notes, then the version before it, then older ones ----------
+async function openNotes() {
+  openSheet("What's new", `<p class="note">Loading…</p>`);
+  const body = $(".sheet-body", sheet);
+  let r;
+  try { r = await api("GET", "/api/version/notes"); } catch (err) { body.innerHTML = `<p class="note">${esc(err.message)}</p>`; return; }
+  const v = r.live, [now, prev, ...older] = r.versions;
+  const date = (d) => new Date(`${d}T12:00`).toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" });
+  const section = (x, tag, open, extra = "") => `<details class="release" data-version="${esc(x.version)}" ${open ? "open" : ""}>
+      <summary class="row"><span class="main"><span class="sub">${esc([tag, x.released ? `released ${date(x.released)}` : x === now ? "not released yet" : ""].filter(Boolean).join(" · "))}</span><span class="name wrap">${esc(x.title)}</span></span>${icon("chevron", "ic chev")}</summary>
+      ${extra}<div class="release-notes">${mdNotes(x.notes) || "<p>No notes.</p>"}</div></details>`;
+  const latest = r.commits.length ? `<details class="why notes-commits"><summary>Latest changes in this build</summary>
+      <ul class="update-list">${r.commits.map((c) => `<li>${esc(c.subject)} <span class="sub">${esc(c.commit)}, ${esc(c.date)}</span></li>`).join("")}</ul></details>` : "";
+  body.innerHTML = `
+    <div class="card"><div class="row"><span class="main"><span class="name">${esc(now?.version || "This version")} · ${esc(v.commit || "unknown build")}</span>
+      <span class="sub">Live since ${esc(sinceText(v.started))}</span></span>
+      <button class="pill small" id="notes-update">Update the hub</button></div></div>
+    ${prev ? `<div class="inline notes-jump"><button class="chip-btn" id="notes-prev">Jump to the previous version, ${esc(prev.version)}</button></div>` : ""}
+    ${now ? `<div class="card notes-card">${section(now, "This version", true, latest)}</div>` : `<p class="note">This build has no release notes.</p>`}
+    ${prev ? `<div class="card notes-card">${section(prev, "Previous version", true)}</div>` : ""}
+    ${older.length ? `<div class="section-title"><span>Older versions</span></div><div class="card">${older.map((x) => section(x, "", false)).join("")}</div>` : ""}`;
+  $("#notes-update", body).onclick = () => openUpdate();
+  const jump = $("#notes-prev", body);
+  if (jump) jump.onclick = () => $(`[data-version="${CSS.escape(prev.version)}"]`, body).scrollIntoView({ block: "start", behavior: "smooth" });
 }
 
 function drawUpdate(st) {

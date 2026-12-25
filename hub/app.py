@@ -1010,6 +1010,11 @@ async def version(request: Request):
     return {**deploy.running(), "state": state}
 
 
+@app.get("/api/version/notes")
+async def version_notes(request: Request):
+    return {"live": await version(request), **await hub_of(request).updater.version_notes(deploy.running()["commit"])}
+
+
 @app.get("/api/status")
 async def status(request: Request):
     hub = hub_of(request)

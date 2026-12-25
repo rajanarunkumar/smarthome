@@ -364,3 +364,22 @@ def test_version_route_needs_sign_in_and_answers_carry_it(data_home):
         hub.updater.job = None
         deploy.expect("a", "b", "main", False)
         assert client.get("/api/version", headers=token).json()["state"] == "checking"
+
+
+def test_version_notes_are_the_running_version_then_the_ones_before(repos):
+    work, clone = repos
+    (work / "CHANGELOG.md").write_text("# Changelog\n\n## v0.1.0 — First\n\n- Rooms\n")
+    git(work, "add", ".")
+    git(work, "commit", "-qm", "first release")
+    git(work, "tag", "v0.1.0")
+    (work / "CHANGELOG.md").write_text("# Changelog\n\n## v0.2.0 — Next\n\n- A thing\n\n## v0.1.0 — First\n\n- Rooms\n")
+    git(work, "commit", "-qam", "second")
+    git(work, "push", "-q", "--tags", "origin", "main")
+    git(clone, "pull", "-q", "--tags")
+    live = git(clone, "rev-parse", "--short", "HEAD")
+    push_change(work, "third")                      # pulled, but the hub still runs `live`
+    (clone / "CHANGELOG.md").write_text("## v9.9.9 — Not running\n- x\n")
+    r = asyncio.run(FakePython(clone).version_notes(live))
+    assert [(v["version"], v["notes"], bool(v["released"])) for v in r["versions"]] == [("v0.2.0", "- A thing", False), ("v0.1.0", "- Rooms", True)]
+    assert r["commits"][0]["subject"] == "second"
+    assert asyncio.run(FakePython(clone).version_notes(None)) == {"versions": [], "commits": []}

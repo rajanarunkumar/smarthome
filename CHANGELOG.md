@@ -24,6 +24,7 @@ When opening a pull request to `main`, add a new section at the top. The version
   room. Lights and Media have **All off** with Undo; Security has **Lock all** when a door is unlocked.
 - **Which version is live** is always clear: a label at the top of every tab names it, More says since
   when, the Update sheet says whether an update is still being tried or has taken over, and a page left open through an update offers to load the new one.
+  Tap the label for what's new: the live version's notes, then the previous version's, then older ones.
 - **Speaker groups** made in Home Assistant show on Home and under Media, to play, stop or set the volume of all at once.
 - **Devices without a room** are called out at the top of Home with a proposal: one tap approves it, with Undo.
 - **Search** (⌘K, Ctrl+K or the magnifier): devices, rooms, scenes, pages, settings and actions such as "turn off

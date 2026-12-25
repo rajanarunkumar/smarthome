@@ -918,3 +918,10 @@ svg.viz.now-bars { display: block; width: 100%; max-width: 620px !important; }
 .ver::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 5px; border-radius: 50%; background: var(--status-good); }
 .ver.busy::before, .ver.warn::before { background: var(--status-warning); }
 .ver.warn { color: var(--ink); font-weight: 600; }
+.release .chev { flex: none; transition: transform .15s; }
+.release[open] > summary .chev { transform: rotate(90deg); }
+.release .name.wrap { white-space: normal; }
+.release { scroll-margin-top: 76px; }
+.notes-commits { margin: 0 16px 4px; }
+.notes-jump { margin: 10px 0; }
+.notes-card { margin: 10px 0 14px; }

@@ -97,12 +97,12 @@ function drawVersion() {
     : v.state === "switching" ? ["busy", `${v.commit} · switching`] : v.state === "checking" ? ["busy", `${v.commit} · just updated`] : ["", `${v.commit} · live`];
   el.className = `ver ${cls}`;
   el.textContent = text;
-  el.setAttribute("aria-label", `Hub version ${text}. Open update details`);
+  el.setAttribute("aria-label", `Hub version ${text}. Open what's new`);
   clearTimeout(verTimer);
   if (v.state !== "live") verTimer = setTimeout(loadVersion, v.state === "checking" ? 8000 : 3000);
 }
 let verTimer;
-document.getElementById("ver")?.addEventListener("click", () => { if (!sheet.open) openUpdate(); });
+document.getElementById("ver")?.addEventListener("click", () => { if (!sheet.open) ["trying", "switching"].includes(state.version?.state) ? openUpdate() : openNotes(); });
 function noteVersion(v) {
   if (!v) return;
   pageVersion ??= v;
