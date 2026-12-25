@@ -113,7 +113,7 @@ ${levitonNow(m.leviton, C)}
     <div class="section-title"><span>Meters</span></div>
     ${rangeBar("now")}
     ${m.range ? metersBetween(m, C, meter) : ""}
-    ${m.range ? "" : `
+    ${m.range ? "" : `<div class="meters">
     ${el ? meter("Electricity", `<span class="meter-val">${el.total} kWh</span>`,
         bars(el.hours, { color: C.el, unit: "kWh", digits: 2, label: "Electricity by hour", fmt: hourLabel }),
         `Smart Meter Texas, 24 hours through ${esc(throughLabel(el.through))} ${esc(el.label)}. It posts about a day late.${el.peak_kw ? ` Peak ${el.peak_kw} kW at ${esc(throughLabel(el.peak_at))}.` : ""}`)
@@ -126,6 +126,7 @@ ${levitonNow(m.leviton, C)}
         bars(gas.days, { color: C.gas, unit: "CCF", digits: 1, label: "Gas by day", fmt: (t) => new Date(`${t}T12:00`).toLocaleDateString([], { month: "short", day: "numeric" }) }),
         `Atmos Energy, daily through ${esc(new Date(`${gas.through}T12:00`).toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" }))}. Gas comes once a day.`)
       : ""}
+    </div>
     ${!el && !wa && !gas ? `<p class="empty">Connect Smart Meter Texas, McKinney water or Atmos Energy (More → Utilities) to see the meters here.</p>` : ""}`}
   `);
 }
@@ -152,7 +153,7 @@ function metersBetween(m, C, meter) {
       ${hv.map((x) => `<div class="row"><span class="main"><span class="name small">${esc(x.name)}</span></span>
         <span class="sub-value">${[x.heat_min && `${fmtMin(x.heat_min)} heat`, x.cool_min && `${fmtMin(x.cool_min)} cool`].filter(Boolean).join(" · ")}</span></div>`).join("")}</div>`,
   ].filter(Boolean);
-  return html.join("") || `<p class="empty">No readings for these dates. Electricity and gas arrive about a day late.</p>`;
+  return html.length ? `<div class="meters">${html.join("")}</div>` : `<p class="empty">No readings for these dates. Electricity and gas arrive about a day late.</p>`;
 }
 
 // Leviton switches and dimmers: today's kWh from the My Leviton cloud, by hour and by switch.
