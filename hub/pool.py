@@ -467,7 +467,7 @@ def build_pool(store: PoolStore, programs: list[dict], live: dict | None, tariff
         findings.append({"level": "warning", "title": f"Running now in paid hours: {live['watts']:.0f} W",
                          "text": f"{live['gpm'] or 0:.0f} GPM. If this isn't a program you meant to run, stop it from the Rooms tab."})
     eff = flow_efficiency(samples)
-    if len(eff) >= 2:
+    if len(eff) >= 2 and eff[0]["gal_per_kwh"] >= 1.1 * eff[-1]["gal_per_kwh"]:
         lo, hi = eff[0], eff[-1]
         findings.append({"level": "good", "title": f"Lower flow moves water {lo['gal_per_kwh'] / hi['gal_per_kwh']:.1f}× cheaper",
                          "text": f"Measured: {lo['gpm']:.0f} GPM uses {lo['watts']} W ({lo['gal_per_kwh']:,} gal/kWh); "
