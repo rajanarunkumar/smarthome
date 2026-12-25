@@ -52,6 +52,7 @@ def ha(tmp_path):
     h.entities = {k: {"entity_id": k, **v} for k, v in ENTITIES.items()}
     h.devices_reg = DEVICES
     h.moved = set(HA_ONLY_BRANDS)
+    h.served_by_hub = lambda: {"rainbird", "thinq", "govee"}     # the hub reads these itself
     h.calls = []
 
     async def call(msg, timeout=20):
@@ -77,6 +78,8 @@ def test_every_integration_shows_and_nothing_twice(ha):
     assert porch.battery == 80 and {"label": "Motion", "value": "Motion"} in porch.details
     assert devs["ha:light.desk"].controls[0]["type"] == "select"
     assert set(ha.names()) == set(devs)
+    ha.served_by_hub = lambda: set()                                # Rain Bird not connected in the hub: HA's shows
+    assert "ha:switch.rainbird_zone_1" in {d.id for d in asyncio.run(ha.devices())}
 
 
 def test_controls_and_inputs(ha):

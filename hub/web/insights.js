@@ -131,6 +131,7 @@ function insightControls() {
         <button class="${insightView === "energy" ? "on" : ""}" data-view="energy" role="tab">Electricity</button>
         <button class="${insightView === "pool" ? "on" : ""}" data-view="pool" role="tab">Pool</button>
         <button class="${insightView === "hvac" ? "on" : ""}" data-view="hvac" role="tab">HVAC</button>
+        <button class="${insightView === "gas" ? "on" : ""}" data-view="gas" role="tab">Gas</button>
       </span>
       ${[14, 21, 28].map((n) => `<button class="pill ${n === insightDays ? "primary" : ""}" data-days="${n}" aria-label="Last ${n} days">${n / 7} wk</button>`).join("")}
     </div>
@@ -160,6 +161,7 @@ async function renderInsights(fetch = true) {
   if (insightView === "energy") return renderEnergy(fetch);
   if (insightView === "pool") return renderPool(fetch);
   if (insightView === "hvac") return renderHvac(fetch);
+  if (insightView === "gas") return renderGas(fetch);
   if (fetch) state.insights = await api("GET", `/api/insights?days=${insightDays}`);
   if (state.tab !== "insights") return;  // the user moved on while this loaded
   const ins = state.insights;
@@ -494,3 +496,37 @@ document.addEventListener("click", async (e) => {
   if (label) { label.textContent = done.watts ? `${done.watts} W` : "Not entered"; b.textContent = done.watts ? "Edit" : "Set watts"; b.dataset.wattsNow = done.watts ?? ""; }
   else if (state.tab === "insights") render(true);
 });
+
+// ---------- Gas (Atmos Energy, daily): always-on use, heating, and the furnace ----------
+let gasData = null;
+async function renderGas(fetch = true) {
+  if (fetch || !gasData) gasData = await api("GET", `/api/gas?days=${insightDays}`);
+  if (state.tab !== "insights" || insightView !== "gas") return;
+  const g = gasData, s = g.summary || {};
+  const css = getComputedStyle(document.documentElement);
+  const C = { base: css.getPropertyValue("--viz-1").trim(), heat: css.getPropertyValue("--viz-2").trim(), exp: css.getPropertyValue("--viz-4").trim() };
+  view.innerHTML = `${insightControls()}
+    ${!g.has_gas ? `<p class="empty">${g.connected ? "Fetching gas history from Atmos Energy… check back in a minute." : "Connect Atmos Energy in Settings to see your gas use."}${g.error ? ` ${esc(g.error)}` : ""}</p>` : `
+    <div class="tiles">
+      <div class="tile"><span class="tile-label">Gas used</span><span class="tile-value">${fmtNum(s.total_ccf)}</span><span class="tile-sub">CCF, ${g.series.length} days</span></div>
+      <div class="tile"><span class="tile-label">Per day</span><span class="tile-value">${fmtNum(s.per_day, 1)}</span><span class="tile-sub">CCF</span></div>
+      <div class="tile"><span class="tile-label">Always on</span><span class="tile-value">${s.always_on_share == null ? "–" : `${Math.round(s.always_on_share * 100)}%`}</span><span class="tile-sub">${g.model ? `${fmtNum(g.model.base, 1)} CCF a day` : "needs warmer days"}</span></div>
+      <div class="tile"><span class="tile-label">Furnace</span><span class="tile-value">${s.ccf_per_heat_hour == null ? "–" : fmtNum(s.ccf_per_heat_hour, 2)}</span><span class="tile-sub">CCF per hour of heating</span></div>
+    </div>
+    ${g.recommendations.length ? `<div class="section-title"><span>What the gas says</span></div>
+    <div class="card">${g.recommendations.map((r) => `
+      <div class="row rec"><span class="status status-${r.level}" aria-hidden="true">${STATUS_ICON[r.level]}</span>
+        <div class="main"><span class="name">${esc(r.title)}</span><span class="sub wrap">${esc(r.text)}</span></div></div>`).join("")}</div>` : ""}
+    ${insightTable ? `<div class="table-wrap"><table class="viz-table"><thead><tr><th>Day</th><th>Gas (CCF)</th><th>Always on</th><th>Heating</th><th>Expected</th><th>Avg temp (°F)</th><th>Heating time</th></tr></thead>
+      <tbody>${g.series.map((r) => `<tr><td>${esc(shortDay(r.day))}</td><td>${fmtNum(r.ccf, 1)}</td><td>${fmtNum(r.always_on, 1)}</td><td>${fmtNum(r.heating, 1)}</td><td>${fmtNum(r.expected, 1)}</td><td>${fmtNum(r.temp_f)}</td><td>${r.heat_min ? fmtDuration(r.heat_min) : "–"}</td></tr>`).join("")}</tbody></table></div>`
+    : `<div class="section-title"><span>Daily gas</span></div>
+      <div class="card pad chart" id="chart-gas">${legend([["Always on", C.base], ["Heating", C.heat], ["Expected for the weather", C.exp, "line"]])}</div>
+      <p class="note">Daily readings from Atmos Energy, usually a day or two behind. Since ${esc(g.first_day)}: ${g.stored_days} days stored.</p>`}`}`;
+  bindInsightControls();
+  if (g.has_gas && !insightTable) {
+    columnChart($("#chart-gas"), { days: g.series.map((r) => r.day), unit: "CCF", digits: 1, label: "Daily gas in CCF",
+      stacks: [{ name: "Always on", color: C.base, values: g.series.map((r) => r.always_on ?? r.ccf) },
+               { name: "Heating", color: C.heat, values: g.series.map((r) => r.heating) }],
+      line: { name: "Expected for the weather", color: C.exp, values: g.series.map((r) => r.expected) } });
+  }
+}

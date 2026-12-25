@@ -16,7 +16,7 @@ const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 const DAY_LABEL = { mon: "Mon", tue: "Tue", wed: "Wed", thu: "Thu", fri: "Fri", sat: "Sat", sun: "Sun" };
 const BRAND = { cast: "Chromecast", braviatv: "Sony Bravia", samsungtv: "Samsung TV", androidtv_remote: "Android TV", apple_tv: "Apple TV",
   wiim: "WiiM", dlna_dmr: "DLNA", homekit_controller: "HomeKit", matter: "Matter", ipp: "Printer", upnp: "Router", backup: "Home Assistant backup",
-  ha: "Home Assistant", webostv: "LG TV", kasa: "Kasa", hue: "Hue", sonos: "Sonos", lg: "LG", govee: "Govee", thinq: "LG ThinQ", dyson: "Dyson", ecovacs: "Ecovacs", pentair: "Pentair", schlage: "Schlage", smt: "Smart Meter Texas", water: "My Water Advisor", rainbird: "Rain Bird", ring: "Ring", nest: "Nest", lennox: "Lennox", tuya: "Smart Life", hub: "Hub" };
+  ha: "Home Assistant", webostv: "LG TV", kasa: "Kasa", hue: "Hue", sonos: "Sonos", lg: "LG", govee: "Govee", thinq: "LG ThinQ", dyson: "Dyson", ecovacs: "Ecovacs", pentair: "Pentair", schlage: "Schlage", smt: "Smart Meter Texas", water: "My Water Advisor", atmos: "Atmos Energy", rainbird: "Rain Bird", ring: "Ring", nest: "Nest", lennox: "Lennox", tuya: "Smart Life", hub: "Hub" };
 // These brands have no rename API, so the hub keeps the name.
 const HUB_NAMED = new Set(["govee", "lg", "thinq", "dyson", "ecovacs", "pentair", "schlage", "smt", "water", "rainbird", "ring", "nest", "lennox", "tuya"]);
 
@@ -806,6 +806,7 @@ function renderSettings() {
   const pentair = state.status?.pentair || {};
   const smt = state.status?.smt || {};
   const water = state.status?.water || {};
+  const atmos = state.status?.atmos || {};
   const rainbird = state.status?.rainbird || {};
   const ring = state.status?.ring || {};
   const nest = state.status?.nest || {};
@@ -944,6 +945,13 @@ function renderSettings() {
         <button class="pill primary" id="water-on">Connect</button></div>`,
       "Daily water use from <b>My Water Advisor 2</b>, the City of McKinney's meter portal. Read only.",
       `${count("water")} meter(s)`, "water")}
+    ${accountCard("Atmos Energy gas", atmos, `
+      <div class="row key-row"><input type="email" id="atmos-user" placeholder="Atmos Energy email or username" autocomplete="off">
+        <input type="password" id="atmos-pw" placeholder="Password" autocomplete="off">
+        <input type="text" id="atmos-acct" placeholder="Account number (only if your login has several)" inputmode="numeric" autocomplete="off">
+        <button class="pill primary" id="atmos-on">Connect</button></div>`,
+      "Daily gas use from the <b>Atmos Energy Account Center</b>, for the Gas insights. The hub signs in like the website and only reads. Daily figures need a wireless meter.",
+      `${atmos.days ?? 0} day(s) of gas${atmos.error ? ` · ${esc(atmos.error)}` : ""}`, "atmos")}
 
     ${govee.account ? "" : `<div class="section-title"><span>Found automatically</span></div>
     <div class="card"><div class="row"><div class="main"><span class="name">Govee</span><span class="sub wrap">${count("govee")} light(s). Without the account, a light only shows up after you turn on <b>LAN Control</b> for it in the Govee app.</span></div></div></div>`}
@@ -1009,6 +1017,8 @@ function renderSettings() {
     (r) => `Pentair connected: ${r.devices} device(s)`);
   accountButton("#smt-on", () => api("POST", "/api/smt/account", { username: val("#smt-user"), password: $("#smt-pw").value }),
     (r) => `Smart Meter Texas connected: ${r.devices} meter(s)`);
+  accountButton("#atmos-on", () => api("POST", "/api/atmos/account", { username: val("#atmos-user"), password: $("#atmos-pw").value, account: val("#atmos-acct") || null }),
+    (r) => `Atmos Energy connected: ${r.days} day(s) this billing period. Fetching about two years of history…`);
   accountButton("#water-on", () => api("POST", "/api/water/account", { username: val("#water-user"), password: $("#water-pw").value }),
     (r) => `My Water Advisor connected: ${r.devices} meter(s)`);
   $("#pentair-raw")?.addEventListener("click", async () => {
@@ -1071,7 +1081,7 @@ function renderSettings() {
     try { location.href = (await api("POST", "/api/nest/link")).url; }
     catch (err) { toast(err.message); e.target.disabled = false; }
   });
-  for (const b of ["dyson", "pentair", "smt", "water", "rainbird", "ring", "nest", "lennox"]) accountButton(`#${b}-off`, () => api("DELETE", `/api/${b}/account`), () => `${BRAND[b]} disconnected`);
+  for (const b of ["dyson", "pentair", "smt", "water", "atmos", "rainbird", "ring", "nest", "lennox"]) accountButton(`#${b}-off`, () => api("DELETE", `/api/${b}/account`), () => `${BRAND[b]} disconnected`);
   accountButton("#govee-off", () => api("DELETE", "/api/govee/account"), () => "Govee account disconnected");
   accountButton("#thinq-off", () => api("DELETE", "/api/thinq/account"), () => "LG ThinQ disconnected");
   $("#add-room").addEventListener("click", async () => {

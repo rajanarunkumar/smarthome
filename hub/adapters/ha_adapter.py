@@ -27,6 +27,7 @@ BRAND_PLATFORMS: dict[str, tuple[str, ...]] = {
     "hue": ("hue",), "kasa": ("tplink",), "sonos": ("sonos",), "lg": ("webostv",), "govee": ("govee_light_local", "govee"),
     "thinq": ("lg_thinq",), "dyson": ("dyson_local",), "ecovacs": ("ecovacs",), "schlage": ("schlage",), "ring": ("ring",),
     "nest": ("nest",), "lennox": ("lennoxs30",), "tuya": ("tuya",), "rainbird": ("rainbird",), "pentair": ("screenlogic",),
+    "atmos": ("atmos_energy",),
 }
 # Brands the hub has no connector for any more: their devices always come from HA.
 HA_ONLY_BRANDS = {"hue", "kasa", "sonos", "schlage", "lg", "ecovacs", "tuya"}
@@ -83,6 +84,7 @@ class HomeAssistant(Adapter):
         self.version: str | None = None
         self.error: str | None = None
         self.moved: set[str] = set()             # hub brands whose devices come from HA (set by the hub)
+        self.served_by_hub = lambda: set()        # brands the hub reads itself right now (set by the hub)
         self.on_change = None                    # callback(entity_id, old_state, new_state), set by the hub
         self._task: asyncio.Task | None = None
         self._ws: Any = None
@@ -303,7 +305,7 @@ class HomeAssistant(Adapter):
 
     def _shown_here(self, entity_id: str) -> bool:
         brand = self._brand_of(entity_id)
-        return self._shown(entity_id) and (brand is None or brand in self.moved)
+        return self._shown(entity_id) and (brand is None or brand in self.moved or brand not in self.served_by_hub())
 
     def is_device(self, entity_id: str) -> bool:
         """A thing a person controls, shown as a device of its own."""

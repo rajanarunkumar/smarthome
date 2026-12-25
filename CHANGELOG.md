@@ -6,7 +6,7 @@ then `.venv/bin/pip install -r requirements.txt` and restart the hub (Admin → 
 
 When opening a pull request to `main`, add a new section at the top. The version in its heading becomes the tag.
 
-## v0.6.0 — Everything in Home Assistant on the hub; electricity, water and cost in its Energy dashboard
+## v0.6.0 — Everything in Home Assistant on the hub; Energy dashboard; Atmos gas insights
 
 ### Added
 - **Every Home Assistant device shows on the hub**, from every integration, not just the brands that moved:
@@ -29,7 +29,19 @@ When opening a pull request to `main`, add a new section at the top. The version
   the base charge), sent as `smarthome:electricity_cost`. Over the last three bills it comes within about 3% of what
   TXU charged; a newly imported bill reprices its period.
 
+- **Atmos Energy gas, read by the hub itself** (Settings → Atmos Energy gas). Daily gas for about two years back,
+  independent of Home Assistant. The sign-in and download follow the community integration ha-atmos-energy-sensor
+  (MIT, credited in the code). Insights → **Gas**:
+  - always-on gas (water heater, stove, dryer) separated from heating;
+  - heating per degree of cold, and recent days against what the weather explains;
+  - CCF per hour of furnace heating, from the thermostats' run time, and whether it's creeping up;
+  - the same weeks last year, weather-adjusted.
+
 ### Changed
+- Home Assistant's copy of a brand is hidden only while the hub reads that brand itself; if the hub's own
+  connection isn't set up, Home Assistant's devices for it show.
+- Removed the libraries of the connectors dropped in v0.5.0 (python-kasa, soco, aiowebostv, deebot-client,
+  pyschlage, tinytuya, zeroconf). New: xlrd, for Atmos's spreadsheet.
 - Community integrations (Lennox S30, Dyson Local, Govee cloud) come from Home Assistant's built-in **Marketplace**
   (Settings → Marketplace). HACS doesn't run on Home Assistant 2026.11 and newer.
 

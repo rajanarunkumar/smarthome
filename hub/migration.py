@@ -38,7 +38,8 @@ GUIDE: dict[str, tuple[str, str]] = {
 }
 STAYS = {"smt": "Smart Meter Texas: HA only reads the meter total; the hub needs the 15-minute data.",
          "water": "My Water Advisor: no Home Assistant integration.",
-         "pentair": "Pentair Home: no confirmed Home Assistant integration yet."}
+         "pentair": "Pentair Home: no confirmed Home Assistant integration yet.",
+         "atmos": "Atmos Energy: the hub reads the gas itself for its insights; Home Assistant's Atmos integration feeds its Energy dashboard."}
 
 
 def hints(hub: Any, brand: str) -> list[str]:

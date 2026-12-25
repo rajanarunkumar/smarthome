@@ -38,7 +38,9 @@ from . import carryover, migration
 from .adapters.ha_adapter import HA_ONLY_BRANDS
 from .ha_control import HaControl
 from .ha_energy import HaEnergy
+from .gas import GasStore, build_gas
 from .ha_setup import HaSetup
+from .adapters.atmos_adapter import AtmosAdapter
 from .adapters.water_adapter import WaterAdvisorAdapter
 from .auth import SESSION_COOKIE, Auth
 from .cache import LoadingCache
@@ -77,7 +79,7 @@ CATCH_UP_MAX_DAYS = 90        # after a long stop, fetch at most this far back i
 COLLECT_SECONDS = 4 * 3600
 RECORD_SECONDS = 120          # thermostats (in memory, no network) and, while in use, everything cached
 IDLE_RECORD_SECONDS = 600     # other brands that feed insights, while nobody uses the app
-CLOUD_BRANDS = {"thinq", "pentair", "smt", "water", "ring", "nest", "govee"}
+CLOUD_BRANDS = {"thinq", "pentair", "smt", "water", "ring", "nest", "govee", "atmos"}
 CLOUD_WARM_SECONDS = 60
 INSIGHT_BRANDS = {"ha", "govee", "thinq", "pentair", "dyson", "lennox", "nest"}
 FREE_BRANDS = {"lennox", "ha"}      # state already in memory (Lennox keeps its own connection): reading it costs nothing
@@ -105,13 +107,14 @@ class Hub:
         self.pentair = PentairAdapter(self.secrets)
         self.smt = SmartMeterTexasAdapter(self.secrets)
         self.water = WaterAdvisorAdapter(self.secrets)
+        self.atmos = AtmosAdapter(self.secrets)
         self.rainbird = RainBirdAdapter(self.secrets)
         self.ring = RingAdapter(self.secrets)
         self.nest = NestAdapter(self.secrets)
         self.lennox = LennoxAdapter(self.secrets)
         self.ha = HomeAssistant(self.secrets)
         # Hue, Kasa, Sonos, Schlage, LG TV, Ecovacs and Smart Life come from Home Assistant only (HA_ONLY_BRANDS).
-        self.adapters: list[Adapter] = [self.govee, self.thinq, self.dyson, self.pentair, self.smt, self.water,
+        self.adapters: list[Adapter] = [self.govee, self.thinq, self.dyson, self.pentair, self.smt, self.water, self.atmos,
                                         self.rainbird, self.ring, self.nest, self.lennox, self.ha]
         self.scheduler = HubScheduler(self.store.db, self._apply)
         self.adapters.append(self.scheduler)
@@ -127,11 +130,13 @@ class Hub:
         self.ha_control = HaControl(self.ha, self.secrets)
         self.ha_energy = HaEnergy(self.ha, self.store.db, self.secrets, price=lambda t: electricity_price(self, t))
         self.ha.on_change = lambda eid, old, new: self.device_cache.invalidate("ha")
+        self.ha.served_by_hub = lambda: {a.brand for a in self.adapters if a.brand != "ha" and a.active}
         self.apply_migration()
         self.lennox.idle = lambda: not self.in_use()
         self.rainbird.idle = lambda: not self.in_use()
         self.updater = Updater()
         self.history = HistoryStore(self.store.db)
+        self.gas = GasStore(self.store.db)
         self.irrigation = SmartPrograms(self.store.db, self.history, self.rainbird)
         self.energy = EnergyStore(self.store.db)
         self.pool = PoolStore(self.store.db)
@@ -222,6 +227,13 @@ class Hub:
                     self.history.aligned_hourly(since, None, tz_name)[0], busy, datetime.now())
             except HubError as exc:
                 problems.append(f"Water: {exc.message}")
+        if self.atmos.active:
+            try:
+                # the current billing period and the one before (late readings); everything (about 2 years) the first time
+                back = 1 if self.gas.count() else 30
+                report["gas_days"] = self.gas.put(await self.atmos.daily(back=back))
+            except HubError as exc:
+                problems.append(f"Gas: {exc.message}")
         if self.smt.active:
             try:
                 have = self.energy.interval_days(date.today() - timedelta(days=days + 1))
@@ -1378,6 +1390,50 @@ async def water_connect(request: Request, body: UserPassIn):
     return await hub_of(request).water.connect(body.username, body.password)
 
 
+class AtmosIn(BaseModel):
+    username: str = Field(min_length=3, max_length=200)
+    password: str = Field(min_length=1, max_length=200)
+    account: str | None = Field(None, pattern=r"^\d{6,20}$")
+
+
+@app.post("/api/atmos/account")
+async def atmos_connect(request: Request, body: AtmosIn):
+    hub = hub_of(request)
+    out = await hub.atmos.connect(body.username, body.password, body.account)
+
+    async def backfill():   # about two years of daily gas, a period every couple of seconds
+        try:
+            hub.gas.put(await hub.atmos.daily(back=30))
+            hub.data_version += 1
+        except HubError as exc:
+            log.warning("Atmos Energy history: %s", exc.message)
+    asyncio.create_task(backfill())
+    return out
+
+
+@app.delete("/api/atmos/account")
+async def atmos_disconnect(request: Request):
+    await hub_of(request).atmos.disconnect()
+    return {"ok": True}
+
+
+@app.get("/api/gas")
+async def gas_insights(request: Request, days: int = 28):
+    from datetime import date, datetime, timedelta
+    from .hvac import daily as hvac_daily, runs as hvac_runs
+    hub = hub_of(request)
+    days = max(7, min(days, 365))
+    since = datetime.now() - timedelta(days=days + 1)
+    tariff = tariff_of(hub)
+    run_list = hvac_runs(hub.hvac.samples(since), (int(tariff.get("free_start", 20)), int(tariff.get("free_end", 4))))
+    heat: dict[str, float] = {}
+    for rows in hvac_daily(run_list, hub.hvac.samples(since), {}).values():
+        for r in rows:
+            heat[r["day"]] = heat.get(r["day"], 0.0) + r["heat_min"]
+    data = build_gas(hub.gas.rows(), _tmean(hub, 400), heat, days, date.today())
+    return {**data, "connected": hub.atmos.active, "error": hub.atmos.error}
+
+
 @app.delete("/api/water/account")
 async def water_disconnect(request: Request):
     await hub_of(request).water.disconnect()
@@ -2348,6 +2404,7 @@ STORED_SETTINGS = {
     "schlage": ("Schlage email and password", "password"),
     "smt": ("Smart Meter Texas username and password", "password"),
     "water": ("My Water Advisor email and password", "password"),
+    "atmos": ("Atmos Energy email and password", "password"),
     "rainbird": ("Rain Bird controller address and password, zone names and sizes", "password"),
     "ring": ("Ring sign-in token (not the password)", "key"),
     "gemini": ("Google Gemini API key (Ask Home)", "key"),
@@ -2372,6 +2429,7 @@ DATA_GROUPS = {
     "Schedules and programs": ["hub_schedules", "irrigation_programs", "irrigation_decisions", "flow_tests"],
     "Water, sprinklers and weather history": ["watering", "water_hourly", "water_daily", "weather"],
     "Electricity history": ["energy_interval", "device_activity"],
+    "Gas history": ["gas_daily"],
     "Pool pump history": ["pool_samples", "pool_maintenance"],
     "Heating and cooling history": ["hvac_samples", "hvac_maintenance"],
     "Electricity bills": ["bills"],
