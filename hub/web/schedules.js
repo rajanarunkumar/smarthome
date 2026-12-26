@@ -80,7 +80,7 @@ function renderSchedules() {
   const seg = (name, items, on, label) => `<span class="segmented" role="group" aria-label="${label}">${items.map(([v, l]) => `<button class="${on === v ? "on" : ""}" ${name}="${v}" aria-pressed="${on === v}">${l}</button>`).join("")}</span>`;
   const loose = cal ? list.filter((s) => !onCalendar(s)) : [];
   const noBlinds = !blinds && (schedUi.kind === "blinds" || schedUi.kind === "all") ? `<div class="card"><div class="row"><span class="tile-ic">${icon("blind")}</span>
-      <div class="main"><span class="name small">Your blinds aren't in the hub yet</span><span class="sub wrap">Add Smart Life in Home Assistant and they appear here, ready to schedule.</span></div>
+      <div class="main"><span class="name small">Your blinds aren't in the hub yet</span><span class="sub wrap">Sign in to Smart Life and they appear here, ready to schedule. Have the app's User Code ready: Me → ⚙ → Account and Security.</span></div>
       <button class="pill small" data-sched-setup>Set up</button></div></div>` : "";
   const unread = [...(info.own_app_only || []), ...(info.kasa_missing ? [`${info.kasa_missing} Kasa device${info.kasa_missing > 1 ? "s" : ""}`] : [])];
   setView(`
@@ -111,7 +111,7 @@ view.addEventListener("click", (e) => {
   if (k) { schedUi.kind = k; renderSchedules(); }
   if (id) openSchedule(state.schedules.find((s) => s.id === id));
   if (e.target.closest("[data-sched-new]")) openScheduleEditor(null, { kind: schedPickKind() });
-  if (e.target.closest("[data-sched-setup]")) goTo("settings", "Home Assistant");
+  if (e.target.closest("[data-sched-setup]")) runSetup("tuya", "Smart Life");
 });
 view.addEventListener("change", async (e) => {
   const id = e.target.dataset.toggleSched;

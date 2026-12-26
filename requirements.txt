@@ -20,6 +20,7 @@ pillow>=10  # zone photo analysis
 boto3>=1.36  # S3 backups; replica hubs use its conditional writes (IfMatch, IfNoneMatch)
 cryptography>=42  # backup encryption
 pypdf>=5.0
+segno>=1.6  # QR codes for Home Assistant's set-up steps (Smart Life), drawn here so the code never leaves the hub
 mcp>=2.3  # MCP server (python -m hub.mcp_server) for Claude and other MCP clients
 # Intel Macs only: newer releases have no Intel wheels and need a Rust compiler (webauthn 3 requires cbor2 6)
 webauthn<3; sys_platform == "darwin" and platform_machine == "x86_64"

@@ -31,6 +31,10 @@ When opening a pull request to `main`, add a new section at the top. The version
   the hub ran a release, the branches were folded away and easy to miss. Previews, releases and branches start closed;
   tap one to read it. Whole sections fold too, and the hub remembers which.
 
+### Fixed
+- **Smart Life can be set up from the hub.** Brands that only come from Home Assistant said “Moved” even with no devices
+  and had no way to set them up; the code to scan wasn't drawn either.
+
 ### Not possible
 - Govee, Nest, Dyson, LG ThinQ, Leviton and Smart Life don't let the hub read the schedules made in their apps.
 
