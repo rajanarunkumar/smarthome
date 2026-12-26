@@ -119,3 +119,20 @@ def test_speaker_groups_show_but_other_groups_do_not(ha):
     assert {"ha:media_player.a", "ha:media_player.b", "ha:light.desk"} <= set(devs) and "ha:light.all_lights" not in devs
     asyncio.run(ha.set_state(g.id, StateIn(volume=20)))
     assert ha.calls == [("media_player", "volume_set", "media_player.all_speakers", {"volume_level": 0.2})]
+
+
+def test_google_and_alexa_groups(ha):
+    ha.devices_reg = {**ha.devices_reg, "g": {"id": "g", "model": "Google Cast Group"}, "n": {"id": "n", "model": "Google Nest Mini"},
+                      "w": {"id": "w", "model": "Speaker Group", "model_id": "A3C9PE6TNYLTCH"}}
+    for eid, platform, dev in (("media_player.downstairs", "cast", "g"), ("media_player.hall", "cast", "n"), ("media_player.everywhere", "alexa_devices", "w")):
+        ha.states[eid] = {"entity_id": eid, "state": "idle", "attributes": {"friendly_name": eid.split(".")[1].title(), "supported_features": 4096 | (256 if platform == "cast" else 0)}}
+        ha.entities[eid] = {"entity_id": eid, "platform": platform, "device_id": dev}
+    devs = {d.id: d for d in asyncio.run(ha.devices())}
+    assert [devs[f"ha:media_player.{n}"].group for n in ("downstairs", "hall", "everywhere")] == ["Google Home", None, "Alexa"]
+    assert asyncio.run(ha.sync_speaker_groups(wait=0.01)) == [{"app": "Google Home", "connected": True, "groups": ["Downstairs"]},
+                                                              {"app": "Alexa", "connected": True, "groups": ["Everywhere"]}]
+    assert [c[:2] for c in ha.calls] == [("homeassistant", "reload_config_entry")] * 2
+    ha.calls.clear()
+    for n in ("everywhere", "downstairs"):
+        asyncio.run(ha.set_state(f"ha:media_player.{n}", StateIn(on=False)))
+    assert [c[1] for c in ha.calls] == ["media_stop", "turn_off"]

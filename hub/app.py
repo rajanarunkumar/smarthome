@@ -11,6 +11,7 @@ import logging
 import sqlite3
 import time
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 
 from typing import Any, Literal
@@ -64,15 +65,18 @@ from .bills import BillStore, bills_report, import_folder, tariff_from
 from .history import HistoryStore, align_hourly, build_insights, confirm_with_meter, missing_runs
 from .irrigation import SmartPrograms
 from .flowtest import FlowTests
+from .waterevents import WaterEvents
 from . import deploy
 from .ranges import Period
 from .rooms_out import RoomsOut
 from .trials import Trials, hvac_report, pool_report, zone_report
 from .history import minutes_by_hour
 from .photos import PHOTO_MODELS, PhotoStore, assess_with_claude, zone_advice
+from .schedule_sources import OWN_APP_ONLY, SOURCES
 from .scheduler import HubScheduler
+from .sun import local_clock
 from .sync import SECRETS, Gone, Sync
-from .models import DAYS, Device, DevicePatch, HubError, Schedule, ScheduleIn, StateIn
+from .models import DAYS, Device, DevicePatch, HubError, Schedule, ScheduleEdit, ScheduleIn, StateIn
 
 log = logging.getLogger("hub")
 WEB_DIR = Path(__file__).parent / "web"
@@ -123,7 +127,7 @@ class Hub:
         # Hue, Kasa, Sonos, Schlage, LG TV, Ecovacs and Smart Life come from Home Assistant only (HA_ONLY_BRANDS).
         self.adapters: list[Adapter] = [self.govee, self.thinq, self.dyson, self.pentair, self.smt, self.water, self.atmos,
                                         self.leviton, self.rainbird, self.ring, self.nest, self.lennox, self.ha]
-        self.scheduler = HubScheduler(self.store.db, self._apply)
+        self.scheduler = HubScheduler(self.store.db, self._apply, lambda: self.secrets.get("location"))
         self.adapters.append(self.scheduler)
         self.last_devices: dict[str, Device] = {}
         self.machines = Machines(self.secrets)
@@ -155,8 +159,10 @@ class Hub:
         self.nest.on_update = lambda device_id, name, th: self.hvac.record(device_id, name, th, datetime.now())
         self.photos = PhotoStore(self.store.db, data_dir() / "photos")
         self.flowtests = FlowTests(self.store.db, self.rainbird)
+        self.water_events = WaterEvents(self.store.db)
         self.trials = Trials(self.store.db, self)
         self.rooms_out = RoomsOut(self)
+        self.schedule_sources = [source(self) for source in SOURCES]        # schedules kept elsewhere (hub/schedule_sources.py)
         self.irrigation.hold = self.trials.holding_sprinklers
         self.backups = backup_mod.Backups(self.secrets, self.store.db, data_dir(),
                                           client_factory=lambda cfg: backup_mod.make_client(cfg))
@@ -182,7 +188,7 @@ class Hub:
         self.scene_cache = LoadingCache("scenes", self._load_scenes, max_size=4,
                                         refresh_after=30, expire_after=600, timeout=8)
         self.schedule_cache = LoadingCache("schedules", self._load_schedules, max_size=4,
-                                           refresh_after=30, expire_after=600, timeout=8)
+                                           refresh_after=30, expire_after=600, timeout=25)
         self.caches = {c.name: c for c in (self.device_cache, self.scene_cache, self.schedule_cache)}
         self._devices_wanted = float("-inf")
         self.last_use = float("-inf")     # last request from a person using the app
@@ -387,7 +393,7 @@ class Hub:
                     devices = [d for r in results if isinstance(r, list) for d in r]
                     brands = {b for b, r in zip(brands, results) if isinstance(r, list)}
                 scope = tuple(f"{p}:" for a in self.adapters if a.brand in brands for p in a.prefixes)
-                self.energy.observe([d for d in devices if not d.members], datetime.now(), scope=scope)
+                self.energy.observe([d for d in devices if not d.group], datetime.now(), scope=scope)
                 self.hvac.record_devices(devices, datetime.now())
                 if "pentair" in brands:
                     for pump in self.pentair.readings():
@@ -488,7 +494,7 @@ class Hub:
         self._ha_energy_task = asyncio.create_task(self._ha_energy_loop())
         self.telemetry.start()
         logging.getLogger().addHandler(self.telemetry.logs)
-        self._by_prefix = {p: a for a in self.adapters for p in a.prefixes}
+        self._by_prefix = {p: a for a in [*self.adapters, *self.schedule_sources] for p in a.prefixes}
 
     async def _apply(self, device_id: str, state: StateIn) -> None:
         await self.set_state(device_id, state)
@@ -539,13 +545,15 @@ class Hub:
         return [scene for scenes in results for scene in scenes]
 
     async def _load_schedules(self, _key=None) -> tuple[list[Schedule], list[str]]:
-        adapters = self.active_adapters()
-        results = await asyncio.gather(*(a.schedules() for a in adapters), return_exceptions=True)
+        if not self.last_devices:
+            await self.devices()
+        adapters = [*self.active_adapters(), *(a for a in self.schedule_sources if a.active)]
+        results = await asyncio.gather(*(asyncio.wait_for(a.schedules(), 20) for a in adapters), return_exceptions=True)
         schedules: list[Schedule] = []
         errors: list[str] = []
         for adapter, result in zip(adapters, results):
             if isinstance(result, BaseException):
-                errors.append(f"{adapter.brand}: {getattr(result, 'message', result)}")
+                errors.append(f"{adapter.label or adapter.brand} schedules: {getattr(result, 'message', None) or str(result) or 'no answer in time'}")
             else:
                 schedules.extend(result)
         return schedules, errors
@@ -712,6 +720,8 @@ class Hub:
                 raise HubError(404, f"Unknown device {device_id}")
             if device.kind == "lock":
                 raise HubError(400, "Locks can't be scheduled.")
+            if spec.action.position is not None and device.kind != "blind":
+                raise HubError(400, f"{device.name} isn't a blind, so it has no position.")
             native = "schedule" in device.capabilities and self.adapter_for(device_id).native_schedule(spec)
             by_adapter.setdefault(self.adapter_for(device_id) if native else self.scheduler, []).append(device_id)
         created: list[Schedule] = []
@@ -724,10 +734,28 @@ class Hub:
         schedules, errors = await (self.schedule_cache.refresh() if fresh else self.schedule_cache.get())
         schedules = list(schedules)
         names = self.device_names()
+        from datetime import datetime
+        now = datetime.now()
         for s in schedules:
-            s.device_names = [names.get(d, d) for d in s.device_ids]
-        schedules.sort(key=lambda s: (s.trigger.time if s.trigger and s.trigger.time else "99", s.name))
+            if s.device_ids:
+                s.device_names = [names.get(d, d) for d in s.device_ids]
+            s.at, s.next_run = self._when(s, now)
+        schedules.sort(key=lambda s: (s.at or "99", s.name))
         return schedules, errors
+
+    def _when(self, s: Schedule, now: "datetime") -> tuple[str | None, str | None]:
+        """Its clock time today, and when it runs next."""
+        from datetime import timedelta
+        if s.trigger is None:
+            return None, None
+        t, place = s.trigger, self.secrets.get("location")
+        clock = lambda day: t.time if t.type == "time" else local_clock(t.type, t.offset_min, day, place)  # noqa: E731
+        for i in range(8 if s.enabled else 0):
+            day = now.date() + timedelta(days=i)
+            at = clock(day)
+            if at and DAYS[day.weekday()] in s.days and f"{day}T{at}" > now.isoformat()[:16]:
+                return clock(now.date()), f"{day}T{at}"
+        return clock(now.date()), None
 
     def device_names(self) -> dict[str, str]:
         names: dict[str, str] = {}
@@ -1076,7 +1104,7 @@ async def group_off(request: Request, group: str):
         raise HubError(404, "Unknown group")
     hub = hub_of(request)
     devices, _ = await hub.devices()
-    targets = [d.id for d in devices if d.kind in OFF_GROUPS[group] and not d.members and d.online and "onoff" in d.capabilities
+    targets = [d.id for d in devices if d.kind in OFF_GROUPS[group] and not d.group and d.online and "onoff" in d.capabilities
                and (d.playing if d.kind == "speaker" else d.on)]
     results = await asyncio.gather(*(hub.set_state(i, StateIn(on=False)) for i in targets), return_exceptions=True)
     failed = [i for i, r in zip(targets, results) if isinstance(r, BaseException)]
@@ -1147,7 +1175,7 @@ async def suggest_rooms(request: Request):
     hub = hub_of(request)
     devices, _ = await hub.devices()
     moves, unsure = suggest([{"id": d.id, "name": d.name, "kind": d.kind, "room_id": d.room_id} for d in devices
-                             if not d.members and d.kind != "meter"],
+                             if not d.group and d.kind != "meter"],
                             hub.store.rooms())
     if not moves:
         return {"plan": None, "unsure": unsure}
@@ -1171,7 +1199,7 @@ async def set_room_state(request: Request, room_id: int, state: StateIn):
     # Locks and blinds are never part of "All on / All off" (turning the lights off shouldn't close the blinds),
     # and "All on" doesn't start the music.
     # A speaker group reaches into other rooms, so a room never switches one.
-    skip = {d.id for d in hub.last_devices.values() if d.members or d.kind in ("blind", "lock") or (state.on and d.kind == "speaker")}
+    skip = {d.id for d in hub.last_devices.values() if d.group or d.kind in ("blind", "lock") or (state.on and d.kind == "speaker")}
     targets = [d for d, r in hub.store.room_map().items()
                if r == room_id and d not in skip]
     results = await asyncio.gather(
@@ -1201,7 +1229,12 @@ async def activate_scene(request: Request, scene_id: str, dynamic: bool = Body(F
 @app.get("/api/schedules")
 async def list_schedules(request: Request, fresh: bool = False):
     schedules, errors = await hub_of(request).named_schedules(fresh)
-    return {"schedules": schedules, "errors": errors}
+    from datetime import date
+    hub = hub_of(request)
+    brands = {d.brand for d in hub.last_devices.values()}
+    kasa = next((a.missing for a in hub.schedule_sources if a.brand == "kasa_rules"), 0)
+    return {"schedules": schedules, "errors": errors, "own_app_only": [label for b, label in OWN_APP_ONLY.items() if b in brands],
+            "kasa_missing": kasa, "sun": {k: local_clock(k, 0, date.today(), hub.secrets.get("location")) for k in ("sunrise", "sunset")}}
 
 
 @app.post("/api/schedules")
@@ -1224,6 +1257,18 @@ async def device_favorites(request: Request, device_id: str):
 @app.patch("/api/schedules/{schedule_id}")
 async def toggle_schedule(request: Request, schedule_id: str, body: EnabledIn):
     await hub_of(request).adapter_for(schedule_id).set_schedule_enabled(schedule_id, body.enabled)
+    return {"ok": True}
+
+
+@app.put("/api/schedules/{schedule_id}")
+async def update_schedule(request: Request, schedule_id: str, spec: ScheduleEdit):
+    """Change a schedule where it lives. Fields that place can't change are ignored (see each schedule's "edit")."""
+    hub = hub_of(request)
+    for device_id in spec.device_ids:
+        d = hub.last_devices.get(device_id)
+        if d is not None and (d.kind == "lock" or spec.action.position is not None and d.kind != "blind"):
+            raise HubError(400, "Locks can't be scheduled." if d.kind == "lock" else f"{d.name} isn't a blind, so it has no position.")
+    await hub.adapter_for(schedule_id).update_schedule(schedule_id, spec)
     return {"ok": True}
 
 
@@ -2140,6 +2185,24 @@ async def ha_energy_sync(request: Request):
     return await hub_of(request).ha_energy.sync()
 
 
+# Speaker groups made in the Google Home and Alexa apps, as Home Assistant brings them.
+@app.get("/api/speaker-groups")
+async def speaker_groups(request: Request):
+    ha = hub_of(request).ha
+    return {"apps": ha.speaker_groups() if ha.active else []}
+
+
+@app.post("/api/speaker-groups/sync")
+async def speaker_groups_sync(request: Request):
+    _email(request)
+    hub = hub_of(request)
+    if not hub.ha.active:
+        raise HubError(409, "Connect Home Assistant first: it brings the Google and Alexa speakers.")
+    apps = await hub.ha.sync_speaker_groups()
+    hub.device_cache.invalidate("ha")
+    return {"apps": apps}
+
+
 # Admin → Home Assistant: start, stop, restart (hub/ha_control.py). A signed-in person only.
 @app.get("/api/admin/ha")
 async def admin_ha_status(request: Request):
@@ -2887,6 +2950,39 @@ async def cancel_flow_tests(request: Request):
     return {"ok": True}
 
 
+# "From 11:45 to 1:45 it was baths": what the meter says about a stretch of time (hub/waterevents.py)
+class WaterEventIn(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+    start: datetime
+    end: datetime
+    people: int | None = Field(None, ge=1, le=50)
+
+
+@app.get("/api/water/events")
+async def water_events(request: Request):
+    hub = hub_of(request)
+    tz_name = (hub.secrets.get("location") or {}).get("timezone", "America/Chicago")
+    return {"events": hub.water_events.results(lambda since: hub.history.aligned_hourly(since, None, tz_name)[0],
+                                               lambda since: set(minutes_by_hour(hub.history.runs(since))), datetime.now())}
+
+
+@app.post("/api/water/events")
+async def add_water_event(request: Request, body: WaterEventIn):
+    return {"id": hub_of(request).water_events.save(body.name, body.start.replace(tzinfo=None), body.end.replace(tzinfo=None), body.people)}
+
+
+@app.put("/api/water/events/{event_id}")
+async def edit_water_event(request: Request, event_id: int, body: WaterEventIn):
+    hub_of(request).water_events.save(body.name, body.start.replace(tzinfo=None), body.end.replace(tzinfo=None), body.people, event_id)
+    return {"ok": True}
+
+
+@app.delete("/api/water/events/{event_id}")
+async def delete_water_event(request: Request, event_id: int):
+    hub_of(request).water_events.delete(event_id)
+    return {"ok": True}
+
+
 # What is stored, and where (names and counts only, never values)
 STORED_SETTINGS = {
     "access_token": ("Hub API token (for scripts)", "token"),
@@ -2927,7 +3023,7 @@ DATA_GROUPS = {
     "Rooms and names": ["rooms", "device_rooms", "device_names", "favorites"],
     "Sign-in": ["sessions", "passkeys", "app_tokens"],
     "Schedules and programs": ["hub_schedules", "irrigation_programs", "irrigation_decisions", "flow_tests", "trials"],
-    "Water, sprinklers and weather history": ["watering", "water_hourly", "water_daily", "weather"],
+    "Water, sprinklers and weather history": ["watering", "water_hourly", "water_daily", "water_events", "weather"],
     "Electricity history": ["energy_interval", "device_activity"],
     "Gas history": ["gas_daily"],
     "Pool pump history": ["pool_samples", "pool_maintenance"],

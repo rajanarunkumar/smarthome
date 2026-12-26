@@ -110,7 +110,7 @@ Govee, LG TV, LG ThinQ, Dyson, Ecovacs, Pentair, Schlage, Ring, Nest, Lennox and
 
 - **Rooms tab:** every device grouped by room, power switches, "all on/off" per room. Tap a device to rename it (the name is written back to the brand), move it to a room, or set brightness, color and white temperature.
 - **Scenes tab:** your Hue scenes by room, including dynamic scenes.
-- **Schedules tab:** hub schedules at set times (the Mac must be awake). For sunrise/sunset or schedules that run without the Mac, use Home Assistant automations.
+- **Schedules tab:** every schedule the hub can read, by time, room or app: Kasa rules, Hue app automations, Sonos alarms, timed Home Assistant automations, Rain Bird, the pool pump, Lennox and the hub's own (set times, sunrise or sunset; the Mac must be awake).
 - **Settings tab:** Home Assistant connection and setup, other accounts, and room management.
 
 ### Run it

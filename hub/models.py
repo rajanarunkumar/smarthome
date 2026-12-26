@@ -45,7 +45,8 @@ class Device(BaseModel):
     ready: bool | None = None          # LG laundry: Remote Start is on at the machine
     delay_max: int | None = None       # LG laundry: longest delayed start, in hours
     battery: int | None = None
-    members: list[str] = []            # a speaker group: the ids of the speakers in it
+    group: str | None = None           # a speaker group: where it was made ("Google Home", "Alexa", "Home Assistant")
+    members: list[str] = []            # the ids of the speakers in it, when known (Google and Alexa don't say)
     level: int | None = None           # fan speed and similar 1..level_max settings
     level_max: int | None = None
     details: list[dict[str, str]] = []  # read-only readings, [{"label": ..., "value": ...}]
@@ -96,6 +97,7 @@ class Action(BaseModel):
     on: bool
     brightness: int | None = Field(None, ge=1, le=100)
     volume: int | None = Field(None, ge=1, le=100)     # speakers: alarm / start volume
+    position: int | None = Field(None, ge=0, le=100)   # blinds: 0 closed, 100 open
 
 
 class Trigger(BaseModel):
@@ -119,6 +121,10 @@ class ScheduleIn(BaseModel):
     enabled: bool = True
 
 
+class ScheduleEdit(ScheduleIn):
+    device_ids: list[str] = []         # a rule on a plug belongs to that plug
+
+
 class Schedule(BaseModel):
     id: str
     brand: str
@@ -134,6 +140,14 @@ class Schedule(BaseModel):
     can_delete: bool = True
     can_toggle: bool = True
     summary: str | None = None
+    detail: list[str] = []             # more about it, one line each
+    edit: list[str] = []               # what can be changed here: name, devices, action, time, days
+    where: str | None = None           # the app to change it in, when that isn't here
+    open: Literal["pool", "sprinklers"] | None = None     # the page here that changes it
+    at: str | None = None              # its clock time today (sunrise and sunset worked out)
+    also: list[str] = []               # other start times on the same days
+    until: str | None = None           # when the first run ends, for what runs for a set time
+    next_run: str | None = None
 
 
 class Scene(BaseModel):

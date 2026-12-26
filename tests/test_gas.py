@@ -126,7 +126,7 @@ def test_routes(tmp_path, monkeypatch):
         hub = app_module.app.state.hub
         token = {"Authorization": f"Bearer {hub.secrets.access_token()}"}
         assert client.get("/api/gas", headers=token).json()["has_gas"] is False
-        hub.gas.put(history(days=60))
+        hub.gas.put(history(days=60, today=date.today()))
         g = client.get("/api/gas?days=28", headers=token).json()
         assert g["has_gas"] and len(g["series"]) == 28
         assert client.post("/api/atmos/account", json={"username": "me@example.com", "password": "x", "account": "abc"}, headers=token).status_code == 422

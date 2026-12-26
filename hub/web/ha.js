@@ -36,6 +36,7 @@ function bindHaSettings(accountButton) {
 }
 
 const MIGRATION_STATE = (r) => r.stays ? ["stays", "Stays in the hub"]
+  : r.moved && !r.ha_entities ? (r.setup?.sign_in ? ["todo", "Signed out in Home Assistant"] : r.setup?.entries.length ? ["todo", "Set up in Home Assistant, but no devices came from it"] : ["todo", "Not set up"])
   : r.moved ? ["done", "✓ Moved"]
   : r.source === "ha" ? ["trial", "On Home Assistant (trial)"]
   : !r.hub_connected ? ["idle", "Not used"]
@@ -55,12 +56,12 @@ async function openMigration() {
       const [cls, label] = MIGRATION_STATE(r);
       return `<div class="card mig ${cls}">
         <div class="row"><div class="main"><span class="name">${esc(r.label)}</span>
-          <span class="sub wrap">${esc(label)}${r.stays ? ` · ${esc(r.note || "")}` : r.ha_only ? ` · ${r.ha_entities} device(s) from Home Assistant; the hub's own connection was removed` : r.hub_devices != null ? ` · hub ${r.hub_devices} device(s), Home Assistant found ${r.matched} of them${r.ha_entities ? ` (${r.ha_entities} entities)` : ""}` : ""}</span></div></div>
+          <span class="sub wrap">${esc(label)}${r.stays ? ` · ${esc(r.note || "")}` : r.ha_only ? !r.ha_entities ? "" : ` · ${r.ha_entities} device(s) from Home Assistant; the hub's own connection was removed` : r.hub_devices != null ? ` · hub ${r.hub_devices} device(s), Home Assistant found ${r.matched} of them${r.ha_entities ? ` (${r.ha_entities} entities)` : ""}` : ""}</span></div></div>
         ${r.stays ? "" : `
         ${r.unmatched?.length && r.ha_entities ? `<div class="row"><span class="sub wrap">Not matched by name yet: ${esc(r.unmatched.join(", "))}. Rename them in Home Assistant to match, or ignore if they're gone.</span></div>` : ""}
-        ${r.moved || !r.setup ? "" : `<div class="row"><span class="sub wrap">${setupLine(r.setup)}</span>
-          <button class="pill ${r.setup.entries.length ? "" : "primary"}" data-ha-setup="${esc(r.brand)}">${r.setup.entries.length ? "Add another" : r.setup.discovered ? "Add to Home Assistant" : "Set up in Home Assistant"}</button></div>`}
-        ${r.moved ? "" : `<details class="mig-help"><summary class="sub">What you'll need and the steps</summary><div class="sub wrap">${esc(r.needs)}${r.hints?.length ? `<br>${r.hints.map(esc).join("<br>")}` : ""}<br><b>Steps:</b> ${esc(r.steps)}</div></details>`}
+        ${!r.setup || (r.moved && r.ha_entities && !r.setup.sign_in) ? "" : `<div class="row"><span class="sub wrap">${setupLine(r.setup)}</span>
+          <button class="pill ${r.setup.entries.length && !r.setup.sign_in ? "" : "primary"}" data-ha-setup="${esc(r.brand)}">${r.setup.sign_in ? "Sign in again" : r.setup.entries.length ? "Add another" : r.setup.discovered ? "Add to Home Assistant" : "Set up in Home Assistant"}</button></div>`}
+        ${r.moved && r.ha_entities ? "" : `<details class="mig-help"><summary class="sub">What you'll need and the steps</summary><div class="sub wrap">${esc(r.needs)}${r.hints?.length ? `<br>${r.hints.map(esc).join("<br>")}` : ""}<br><b>Steps:</b> ${esc(r.steps)}</div></details>`}
         ${r.moved ? "" : `<div class="row">
           <label class="inline"><span class="sub">Source</span><select data-mig-source="${esc(r.brand)}">
             <option value="hub" ${r.source === "hub" ? "selected" : ""}>Hub</option>
@@ -130,6 +131,7 @@ function drawStep(st, brand, label) {
         ${st.discovered ? `<span class="sub">Found on the network by Home Assistant</span>` : ""}</div></div>
       ${st.description ? `<div class="row"><span class="sub wrap pre">${esc(st.description)}</span></div>` : ""}
       ${(st.images || []).map((src) => `<div class="row"><img class="ha-qr" src="${esc(src)}" alt="Code to scan"></div>`).join("")}
+      ${st.images?.length ? `<div class="row"><span class="sub wrap">Scan it with the app on your phone. If this is that phone, open the hub on another screen.</span></div>` : ""}
       ${Object.entries(st.errors || {}).map(([k, v]) => `<div class="row"><span class="sub wrap warn">${k === "base" ? "" : esc(k) + ": "}${esc(v)}</span></div>`).join("")}
       </div>
       ${st.fields.map(fieldHtml).join("")}
@@ -152,7 +154,7 @@ function drawStep(st, brand, label) {
     }, 2000);
   } else if (st.type === "create_entry") {
     html = `<div class="card mig done"><div class="row"><span class="name">✓ ${esc(st.description)}</span></div>
-      <div class="row"><span class="sub wrap">Its devices show up in the list in a few seconds. Check them in Home Assistant, then switch this brand's source to Home Assistant.</span></div></div>
+      <div class="row"><span class="sub wrap">${st.ha_only ? "Its devices show up in the hub in a few seconds." : "Its devices show up in the list in a few seconds. Check them in Home Assistant, then switch this brand's source to Home Assistant."}</span></div></div>
       <div class="inline">${back}${haLink}</div>`;
   } else {
     html = `<div class="card"><div class="row"><span class="sub wrap">${esc(st.description || "Stopped.")}</span></div></div><div class="inline">${back}${haLink}</div>`;

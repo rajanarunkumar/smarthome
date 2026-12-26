@@ -140,6 +140,16 @@ def test_tuya_qr_code_is_shown_as_an_image(ha):
     assert step["images"] == [QR] and "Smart Life app" in step["description"] and "base64" not in step["description"]
 
 
+def test_qr_selector_is_drawn_and_a_signed_out_brand_signs_in_again(ha):
+    fake, setup = ha
+    schema = [{"name": "QR", "optional": True, "selector": {"qr_code": {"data": "tuyaSmart--qrLogin?token=abc", "scale": 5, "error_correction_level": "quartile"}}}]
+    step = asyncio.run(setup.describe({"flow_id": "f", "handler": "tuya", "type": "form", "step_id": "scan", "data_schema": schema}))
+    assert step["fields"] == [] and step["ha_only"] and step["images"][0].startswith("data:image/png;base64,") and "abc" not in str(step["images"])
+    fake.flows["reauth01tuya"] = {"handler": "tuya", "context": {"source": "reauth"}}
+    assert asyncio.run(setup.overview())["tuya"]["sign_in"]
+    assert asyncio.run(setup.start("tuya"))["flow_id"] == "reauth01tuya"
+
+
 def test_hacs_integration_not_installed_says_so_and_user_flows_can_be_cancelled(ha):
     fake, setup = ha
     with pytest.raises(HubError) as exc:

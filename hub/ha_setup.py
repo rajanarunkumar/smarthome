@@ -20,6 +20,7 @@ import re
 import time
 from typing import Any
 
+from .adapters.ha_adapter import HA_ONLY_BRANDS
 from .models import HubError
 
 log = logging.getLogger(__name__)
@@ -104,14 +105,19 @@ class HaSetup:
                 self._translations[handler] = {}
         return self._translations[handler]
 
+    async def signed_out(self, handler: str | None = None) -> list[dict]:
+        """Integrations waiting for a person to sign in again."""
+        flows = await self.ha._call({"type": "config_entries/flow/progress"})
+        return [f for f in flows or [] if (f.get("context") or {}).get("source") == "reauth" and handler in (None, f.get("handler"))]
+
     # ---- summary for the checklist ----
     async def overview(self) -> dict[str, dict]:
         """Per brand: the HA integration, what's set up there and what HA has discovered for it."""
         entries = await self.entries()
         try:
-            disc = await self.discovered()
+            disc, again = await self.discovered(), await self.signed_out()
         except HubError:
-            disc = []
+            disc, again = [], []
         out = {}
         for brand, handler in HANDLER.items():
             mine = [e for e in entries if e["domain"] == handler]
@@ -119,6 +125,7 @@ class HaSetup:
                 "handler": handler, "hacs": HACS.get(handler),
                 "entries": [{"title": e["title"], "state": e["state"]} for e in mine],
                 "discovered": sum(1 for f in disc if f.get("handler") == handler),
+                "sign_in": any(f.get("handler") == handler for f in again),
             }
         return out
 
@@ -129,7 +136,7 @@ class HaSetup:
             raise HubError(400, "Home Assistant has no integration for that brand.")
         self._expire()
         try:
-            disc = [f for f in await self.discovered() if f.get("handler") == handler]
+            disc = await self.signed_out(handler) or [f for f in await self.discovered() if f.get("handler") == handler]
         except HubError:
             disc = []
         if disc:
@@ -188,10 +195,11 @@ class HaSetup:
 
         kind = step.get("type")
         out: dict[str, Any] = {"flow_id": step.get("flow_id"), "handler": handler, "type": kind, "step_id": sid,
-                               "discovered": discovered, "ha_url": self.ha.config.get("url")}
+                               "discovered": discovered, "ha_url": self.ha.config.get("url"),
+                               "ha_only": any(HANDLER.get(b) == handler for b in HA_ONLY_BRANDS)}
         if kind == "form":
             desc = tr(f"step.{sid}.description")
-            out["images"] = sorted(set(DATA_URI.findall(desc + " " + " ".join(ph.values()))))
+            out["images"] = sorted(set(DATA_URI.findall(desc + " " + " ".join(ph.values())))) + qr_images(step.get("data_schema") or [])
             out["title"] = tr(f"step.{sid}.title") or ph.get("name") or handler
             out["description"] = clean_text(desc)
             out["fields"] = fields(step.get("data_schema") or [], lambda n, sec=None: tr(
@@ -222,6 +230,14 @@ class HaSetup:
             out["description"] = clean_text(tr(f"abort.{reason}", COMMON_ABORT.get(reason, reason.replace("_", " ").capitalize())))
             out["reason"] = reason
         return out
+
+
+def qr_images(schema: list[dict]) -> list[str]:
+    """HA leaves drawing a QR code to its own web page; here the hub draws it."""
+    import segno
+    codes = [(f.get("selector") or {}).get("qr_code") for f in schema]
+    level = {"low": "l", "medium": "m", "quartile": "q", "high": "h"}
+    return [segno.make_qr(c["data"], error=level.get(c.get("error_correction_level"), "m")).png_data_uri(scale=8, border=4) for c in codes if c and c.get("data")]
 
 
 def clean_text(text: str) -> str:
@@ -262,7 +278,7 @@ def fields(schema: list[dict], label, helptext, section: str | None = None) -> l
                         options.append({"value": str(o.get("value")), "label": str(o.get("label", o.get("value")))})
                     else:
                         options.append({"value": str(o), "label": str(o)})
-        elif f.get("type") == "constant":
+        elif f.get("type") == "constant" or "qr_code" in sel:         # nothing to fill in (see qr_images)
             continue
         text_type = (sel.get("text") or {}).get("type")
         secret = text_type == "password" or (kind == "text" and bool(SECRET_NAME.search(name)) and "user" not in name.lower())

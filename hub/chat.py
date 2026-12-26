@@ -168,7 +168,7 @@ TOOLS: list[dict] = [
         "description": "Propose setup changes for the person to approve with one tap. Each change has a type and a short "
                        "reason. Types and their fields: rename {device_id, name (max 32 chars)}; move {device_id, room "
                        "(room name; created if new)}; create_schedule {name, device_ids, on (bool), brightness (1-100, "
-                       "optional), trigger (time|sunrise|sunset), time (HH:MM, for time), offset_min (-180..180, for "
+                       "optional), position (blinds only: 0 closed, 100 open; for a blind on means open, off means close), trigger (time|sunrise|sunset), time (HH:MM, for time), offset_min (-180..180, for "
                        "sunrise/sunset), days (mon..sun)}; delete_schedule {schedule_id}; pause_schedule {schedule_id}; "
                        "resume_schedule {schedule_id}.",
         "input_schema": {"type": "object", "properties": {
@@ -180,7 +180,7 @@ TOOLS: list[dict] = [
                 "device_id": {"type": "string"}, "name": {"type": "string"}, "room": {"type": "string"},
                 "schedule_id": {"type": "string"},
                 "device_ids": {"type": "array", "items": {"type": "string"}},
-                "on": {"type": "boolean"}, "brightness": {"type": "integer"},
+                "on": {"type": "boolean"}, "brightness": {"type": "integer"}, "position": {"type": "integer"},
                 "trigger": {"type": "string", "enum": ["time", "sunrise", "sunset"]},
                 "time": {"type": "string", "description": "HH:MM, 24-hour"}, "offset_min": {"type": "integer"},
                 "days": {"type": "array", "items": {"type": "string", "enum": DAYS}}},
@@ -455,6 +455,8 @@ class Chat:
                     action = {"on": bool(raw.get("on"))}
                     if raw.get("brightness"):
                         action["brightness"] = int(raw["brightness"])
+                    if raw.get("position") is not None:
+                        action["position"] = int(raw["position"])
                     spec = ScheduleIn(name=str(raw.get("name") or "Schedule")[:32], device_ids=list(raw.get("device_ids") or []),
                                       action=action, trigger=trigger, days=list(raw.get("days") or DAYS))
                     missing = [i for i in spec.device_ids if i not in by_id]

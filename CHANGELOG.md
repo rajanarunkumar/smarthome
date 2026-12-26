@@ -6,6 +6,39 @@ then `.venv/bin/pip install -r requirements.txt` and restart the hub (Admin → 
 
 When opening a pull request to `main`, add a new section at the top. The version in its heading becomes the tag.
 
+## v0.7.2 — Every schedule in one calendar
+
+### Added
+- **The Schedules tab shows schedules wherever they are kept:** Kasa plugs and switches, Hue app automations, Sonos alarms,
+  timed Home Assistant automations, the sprinkler controller, the pool pump, the Lennox program and this hub. Arrange
+  them by time, room or app, and filter by kind.
+- **A calendar for them,** by day or by week, or the plain list. What turns on and off is one block from start to end,
+  sprinklers and the pool pump show how long they run, night is shaded from sunset to sunrise, and a line marks now.
+  Colors go by type, room or app. Tap a block to change it or an empty spot to add one; with a mouse, drag it to another time.
+- **Change them where they live.** Kasa schedules: action, time and days. Home Assistant automations with one start time:
+  time and days, leaving the rest as it is. Hue automations and Sonos alarms: on and off. The others open the page, or
+  name the app, that changes them. A schedule that can't be edited can often be copied to this hub, turning off the original.
+- **Blinds:** schedules open them, close them or move them to a position, with a matching close time in the same step.
+- **Sunrise and sunset** for schedules run by this hub, up to 2 hours before or after.
+- Schedules made here can be edited; before, they had to be deleted and made again.
+- **Speaker groups made in the Google Home and Alexa apps** show as groups, beside the ones made in Home Assistant. Media →
+  Sync has Home Assistant look for new ones.
+- **What used the water** (Insights → Water): log a stretch of time as baths, laundry or anything else. Once the meter's
+  hours are posted, the hub shows the gallons beyond what those hours usually take, and for each bath or load.
+
+### Changed
+- Turning off an Alexa speaker stops what it plays; Home Assistant can't turn those off.
+- **Update the hub** lists previews (branches with something newer than what's running) at the top, by version. While
+  the hub ran a release, the branches were folded away and easy to miss. Previews, releases and branches start closed;
+  tap one to read it. Whole sections fold too, and the hub remembers which.
+
+### Fixed
+- **Smart Life can be set up from the hub.** Brands that only come from Home Assistant said “Moved” even with no devices
+  and had no way to set them up; the code to scan wasn't drawn either.
+
+### Not possible
+- Govee, Nest, Dyson, LG ThinQ, Leviton and Smart Life don't let the hub read the schedules made in their apps.
+
 ## v0.7.1 — Rooms reach your other apps; versions by name
 
 ### Added

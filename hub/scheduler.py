@@ -18,10 +18,23 @@ from typing import Any, Callable
 from .adapters.base import Adapter
 from .ids import new_id
 from .sync import SOLO
+from .sun import local_clock
 from .models import DAYS, Action, HubError, Schedule, ScheduleIn, StateIn, Trigger
 
 log = logging.getLogger(__name__)
 CHECK_SECONDS = 20
+
+
+def pack(trigger: Trigger) -> str:
+    """The time column: "07:00", or "sunset-15" / "sunrise+0"."""
+    return trigger.time if trigger.type == "time" else f"{trigger.type}{trigger.offset_min:+d}"
+
+
+def unpack(text: str) -> Trigger:
+    for kind in ("sunrise", "sunset"):
+        if text.startswith(kind):
+            return Trigger(type=kind, offset_min=int(text[len(kind):] or 0))
+    return Trigger(type="time", time=text)
 
 
 class HubScheduler(Adapter):
@@ -29,7 +42,8 @@ class HubScheduler(Adapter):
     label = "Hub"
     prefixes = ("hubsched",)
 
-    def __init__(self, db, apply: Callable[[str, StateIn], Any]) -> None:
+    def __init__(self, db, apply: Callable[[str, StateIn], Any], location: Callable[[], dict | None] = lambda: None) -> None:
+        self.location = location  # where the home is, for sunrise and sunset
         self.db = db
         self.apply = apply  # (device id, state) -> awaitable, provided by the Hub
         self.db.execute(
@@ -56,6 +70,10 @@ class HubScheduler(Adapter):
     def _rows(self) -> list[dict]:
         return [dict(r) for r in self.db.execute("SELECT * FROM hub_schedules ORDER BY time")]
 
+    def _at(self, text: str, now: datetime) -> str | None:
+        t = unpack(text)
+        return t.time if t.type == "time" else local_clock(t.type, t.offset_min, now.date(), self.location())
+
     async def run_due(self, now: datetime) -> list[int]:
         """Run every enabled schedule whose minute is now and that hasn't run this minute."""
         if not self.coord.leader():
@@ -63,8 +81,8 @@ class HubScheduler(Adapter):
         stamp, hhmm, day = now.strftime("%Y-%m-%d %H:%M"), now.strftime("%H:%M"), DAYS[now.weekday()]
         ran = []
         for row in self._rows():
-            if not row["enabled"] or row["time"] != hhmm or day not in json.loads(row["days"]) \
-                    or row["last_run"] == stamp:
+            if not row["enabled"] or day not in json.loads(row["days"]) or row["last_run"] == stamp \
+                    or self._at(row["time"], now) != hhmm:
                 continue
             if not await self.coord.claim(f"schedule/{row['id']}/{stamp}"):
                 continue  # another hub ran it
@@ -72,7 +90,7 @@ class HubScheduler(Adapter):
             self.db.commit()
             action = Action(**json.loads(row["action"]))
             state = StateIn(on=action.on, brightness=action.brightness if action.on else None,
-                            volume=action.volume if action.on else None)
+                            volume=action.volume if action.on else None, position=action.position)
             for device_id in json.loads(row["device_ids"]):
                 try:
                     await self.apply(device_id, state)
@@ -85,26 +103,41 @@ class HubScheduler(Adapter):
         return Schedule(
             id=f"hubsched:{row['id']}", brand="hub", runs_on="Hub (this Mac)", origin="hub",
             name=row["name"], device_ids=json.loads(row["device_ids"]),
-            action=Action(**json.loads(row["action"])), trigger=Trigger(type="time", time=row["time"]),
-            days=json.loads(row["days"]), enabled=bool(row["enabled"]),
+            action=Action(**json.loads(row["action"])), trigger=unpack(row["time"]),
+            days=json.loads(row["days"]), enabled=bool(row["enabled"]), edit=["name", "devices", "action", "time", "days"],
         )
 
     async def schedules(self) -> list[Schedule]:
         return [self._to_schedule(r) for r in self._rows()]
 
-    async def create_schedule(self, spec: ScheduleIn, device_ids: list[str]) -> list[Schedule]:
-        if spec.trigger.type != "time":
-            raise HubError(400, "The hub runs schedules at set times. For sunrise or sunset, make an automation in Home Assistant.")
+    def _check(self, spec: ScheduleIn, device_ids: list[str]) -> None:
+        if spec.trigger.type != "time" and not (self.location() or {}).get("latitude"):
+            raise HubError(400, "For sunrise and sunset the hub needs your city: set it under Insights → Water.")
         if any(d.startswith(("schlage:", "ha:lock.")) for d in device_ids):
             raise HubError(400, "Locks can't be scheduled.")
+
+    async def create_schedule(self, spec: ScheduleIn, device_ids: list[str]) -> list[Schedule]:
+        self._check(spec, device_ids)
         cur = self.db.execute(
             "INSERT INTO hub_schedules (id, name, device_ids, action, time, days, enabled) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (new_id(), spec.name, json.dumps(device_ids), spec.action.model_dump_json(), spec.trigger.time,
+            (new_id(), spec.name, json.dumps(device_ids), spec.action.model_dump_json(exclude_none=True), pack(spec.trigger),
              json.dumps(spec.days), int(spec.enabled)),
         )
         self.db.commit()
         row = dict(self.db.execute("SELECT * FROM hub_schedules WHERE id = ?", (cur.lastrowid,)).fetchone())
         return [self._to_schedule(row)]
+
+    async def update_schedule(self, schedule_id: str, spec: ScheduleIn) -> None:
+        if not spec.device_ids:
+            raise HubError(400, "Pick at least one device.")
+        self._check(spec, spec.device_ids)
+        done = self.db.execute(
+            "UPDATE hub_schedules SET name = ?, device_ids = ?, action = ?, time = ?, days = ?, enabled = ? WHERE id = ?",
+            (spec.name, json.dumps(spec.device_ids), spec.action.model_dump_json(exclude_none=True), pack(spec.trigger),
+             json.dumps(spec.days), int(spec.enabled), self._id(schedule_id)))
+        self.db.commit()
+        if not done.rowcount:
+            raise HubError(404, "Schedule not found")
 
     def _id(self, schedule_id: str) -> int:
         try:
