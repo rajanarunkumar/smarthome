@@ -11,6 +11,7 @@ import logging
 import sqlite3
 import time
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 
 from typing import Any, Literal
@@ -64,6 +65,7 @@ from .bills import BillStore, bills_report, import_folder, tariff_from
 from .history import HistoryStore, align_hourly, build_insights, confirm_with_meter, missing_runs
 from .irrigation import SmartPrograms
 from .flowtest import FlowTests
+from .waterevents import WaterEvents
 from . import deploy
 from .ranges import Period
 from .rooms_out import RoomsOut
@@ -157,6 +159,7 @@ class Hub:
         self.nest.on_update = lambda device_id, name, th: self.hvac.record(device_id, name, th, datetime.now())
         self.photos = PhotoStore(self.store.db, data_dir() / "photos")
         self.flowtests = FlowTests(self.store.db, self.rainbird)
+        self.water_events = WaterEvents(self.store.db)
         self.trials = Trials(self.store.db, self)
         self.rooms_out = RoomsOut(self)
         self.schedule_sources = [source(self) for source in SOURCES]        # schedules kept elsewhere (hub/schedule_sources.py)
@@ -2947,6 +2950,39 @@ async def cancel_flow_tests(request: Request):
     return {"ok": True}
 
 
+# "From 11:45 to 1:45 it was baths": what the meter says about a stretch of time (hub/waterevents.py)
+class WaterEventIn(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+    start: datetime
+    end: datetime
+    people: int | None = Field(None, ge=1, le=50)
+
+
+@app.get("/api/water/events")
+async def water_events(request: Request):
+    hub = hub_of(request)
+    tz_name = (hub.secrets.get("location") or {}).get("timezone", "America/Chicago")
+    return {"events": hub.water_events.results(lambda since: hub.history.aligned_hourly(since, None, tz_name)[0],
+                                               lambda since: set(minutes_by_hour(hub.history.runs(since))), datetime.now())}
+
+
+@app.post("/api/water/events")
+async def add_water_event(request: Request, body: WaterEventIn):
+    return {"id": hub_of(request).water_events.save(body.name, body.start.replace(tzinfo=None), body.end.replace(tzinfo=None), body.people)}
+
+
+@app.put("/api/water/events/{event_id}")
+async def edit_water_event(request: Request, event_id: int, body: WaterEventIn):
+    hub_of(request).water_events.save(body.name, body.start.replace(tzinfo=None), body.end.replace(tzinfo=None), body.people, event_id)
+    return {"ok": True}
+
+
+@app.delete("/api/water/events/{event_id}")
+async def delete_water_event(request: Request, event_id: int):
+    hub_of(request).water_events.delete(event_id)
+    return {"ok": True}
+
+
 # What is stored, and where (names and counts only, never values)
 STORED_SETTINGS = {
     "access_token": ("Hub API token (for scripts)", "token"),
@@ -2987,7 +3023,7 @@ DATA_GROUPS = {
     "Rooms and names": ["rooms", "device_rooms", "device_names", "favorites"],
     "Sign-in": ["sessions", "passkeys", "app_tokens"],
     "Schedules and programs": ["hub_schedules", "irrigation_programs", "irrigation_decisions", "flow_tests", "trials"],
-    "Water, sprinklers and weather history": ["watering", "water_hourly", "water_daily", "weather"],
+    "Water, sprinklers and weather history": ["watering", "water_hourly", "water_daily", "water_events", "weather"],
     "Electricity history": ["energy_interval", "device_activity"],
     "Gas history": ["gas_daily"],
     "Pool pump history": ["pool_samples", "pool_maintenance"],

@@ -253,6 +253,8 @@ async function renderInsights(fetch = true) {
     <details class="ev" open><summary>Zones</summary><div class="ev-body">${zonesHtml(ins)}</div></details>
     <details class="ev"><summary>Measure gallons per minute</summary><div class="ev-body"><div id="flow-box"></div></div></details>
     ${ins.checks?.length ? `<details class="ev" ${bad ? "open" : ""}><summary>Data check${bad ? " (something to fix)" : ""}</summary><div class="ev-body">${checksHtml(ins)}</div></details>` : ""}`);
+  body.insertAdjacentHTML("afterbegin", `<div id="water-events"></div>`);
+  renderWaterEvents();
   bindZoneCards(ins);
   renderFlowTests(ins);
 }
@@ -403,6 +405,51 @@ async function openZonePhotos(zone) {
     if (b.dataset.armed !== "1") { b.dataset.armed = "1"; b.textContent = "Tap again to delete"; return; }
     try { await api("DELETE", `/api/photos/${b.dataset.delPhoto}`); openZonePhotos(zone); } catch (err) { toast(err.message); }
   }));
+}
+
+// ---------- water events: "this stretch was baths" ----------
+async function renderWaterEvents() {
+  const box = $("#water-events");
+  if (!box) return;
+  let events;
+  try { ({ events } = await api("GET", "/api/water/events")); } catch { return; }
+  const t = (iso) => new Date(iso).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const day = (iso) => new Date(iso).toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" });
+  const text = (e) => {
+    const r = e.result;
+    if (r.status === "running") return ["Tracking now", "The meter's hours are read once they're posted."];
+    if (r.status === "waiting") return ["Waiting for the water meter", "My Water Advisor usually posts a day's hours by the next day."];
+    const each = r.each == null ? "" : `About ${fmtNum(r.each)} gal each${/bath|shower/i.test(e.name) && r.shower_minutes ? `, like ${r.shower_minutes} min in a standard shower` : ""}. `;
+    return [r.usual == null ? `${fmtNum(r.gallons)} gallons` : `${fmtNum(r.extra)} gallons more than usual`,
+      `${each}${r.usual == null ? "" : `${fmtNum(r.gallons)} gal in all; ${fmtNum(r.usual)} is usual for these hours. `}${r.day_gallons ? `${Math.round(100 * r.gallons / r.day_gallons)}% of the day's water. ` : ""}Meter hours ${t(r.hours_from)} to ${t(r.hours_to)}: ${r.by_hour.map((h) => fmtNum(h.gallons)).join(" + ")} gal.${r.sprinklers ? " Sprinklers ran in these hours too, so this is too high." : ""}`];
+  };
+  box.innerHTML = `<div class="section-title"><span>What used the water</span><button class="pill small" data-we="new">Log an activity</button></div>
+    ${events.length ? `<div class="card">${events.slice(0, 6).map((e, i) => { const [head, sub] = text(e); return `<button class="row cal-row" data-we="${i}"><span class="main">
+      <span class="sub">${esc(e.name)}${e.people ? ` × ${e.people}` : ""} · ${esc(day(e.start))}, ${esc(t(e.start))} to ${esc(t(e.end))}</span><span class="name">${esc(head)}</span><span class="sub wrap">${esc(sub)}</span>
+      ${e.people || e.result.status === "running" ? "" : `<span class="sub wrap">Tap to add how many, for a figure each.</span>`}</span>${icon("chevron", "ic chev")}</button>`; }).join("")}</div>`
+      : `<p class="note">Say when it was baths, laundry or a car wash, and the hub works out the gallons from the meter.</p>`}`;
+  box.querySelectorAll("[data-we]").forEach((b) => b.addEventListener("click", () => openWaterEvent(events[b.dataset.we])));
+}
+
+function openWaterEvent(e = null) {
+  const local = (d) => new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 16), now = new Date();
+  openSheet(e ? e.name : "Log an activity", `
+    <label class="field"><span>What</span><input type="text" id="we-name" maxlength="40" value="${esc(e?.name || "")}" placeholder="Baths"></label>
+    <label class="field"><span>From</span><input type="datetime-local" id="we-start" value="${esc(e?.start || local(new Date(now - 3600e3)))}"></label>
+    <label class="field"><span>To</span><input type="datetime-local" id="we-end" value="${esc(e?.end || local(now))}"></label>
+    <label class="field"><span>How many (baths, loads…)</span><input type="number" id="we-n" min="1" max="50" inputmode="numeric" value="${e?.people ?? ""}" placeholder="Optional"></label>
+    <p class="note">The meter counts whole hours, so every hour this touches is included. The end can be later than now.</p>
+    <div class="row-btns"><button class="pill primary" id="we-save">Save</button>${e ? `<button class="pill danger" id="we-del">Delete</button>` : ""}</div>`);
+  const url = `/api/water/events${e ? `/${e.id}` : ""}`;
+  $("#we-save", sheet).addEventListener("click", async () => {
+    const body = { name: $("#we-name", sheet).value.trim() || "Baths", start: $("#we-start", sheet).value, end: $("#we-end", sheet).value, people: Number($("#we-n", sheet).value) || null };
+    if (!body.start || !body.end) return toast("Set both times");
+    try { await api(e ? "PUT" : "POST", url, body); sheet.close(); toast("Saved"); renderWaterEvents(); } catch (err) { toast(err.message); }
+  });
+  $("#we-del", sheet)?.addEventListener("click", async () => {
+    if (!(await ask(`Delete “${e.name}”? The meter's readings stay.`, { ok: "Delete", danger: true }))) return;
+    try { await api("DELETE", url); sheet.close(); toast("Deleted"); renderWaterEvents(); } catch (err) { toast(err.message); }
+  });
 }
 
 // ---------- flow tests ----------

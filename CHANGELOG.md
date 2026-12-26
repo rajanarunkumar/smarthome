@@ -25,6 +25,9 @@ When opening a pull request to `main`, add a new section at the top. The version
 - **Speaker groups made in the Google Home and Alexa apps** show as groups, beside the ones made in Home Assistant. Media →
   Sync has Home Assistant look for new ones.
 
+- **What used the water** (Insights → Water): log a stretch of time as baths, laundry or anything else. Once the meter's
+  hours are posted, the hub shows the gallons beyond what those hours usually take, and for each bath or load.
+
 ### Changed
 - Turning off an Alexa speaker stops what it plays; Home Assistant can't turn those off.
 - **Update the hub** lists previews (branches with something newer than what's running) at the top, by version. While
