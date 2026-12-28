@@ -6,6 +6,10 @@ import re
 from datetime import date, timedelta
 
 
+FIRST_WEEKS = 9
+ALL_DAY_HOURS = 23      # hours at full brightness that count as "on all day"
+
+
 class LevitonStore:
     def __init__(self, db) -> None:
         self.db = db
@@ -28,6 +32,34 @@ class LevitonStore:
     def count(self) -> int:
         return self.db.execute("SELECT COUNT(*) FROM leviton_daily").fetchone()[0]
 
+    def weeks_needed(self, today: date) -> int:
+        """How many weeks to fetch so no day is missing: nine until there are figures per switch, then from the last
+        stored day, which may have been saved before it was over."""
+        last = self.db.execute("SELECT MAX(day) FROM leviton_daily WHERE switch_id != 'total'").fetchone()[0]
+        return min(max(-(-(today - date.fromisoformat(last)).days // 7), 1), FIRST_WEEKS) if last else FIRST_WEEKS
+
+    def home_days(self, since: date, until: date, scale: dict[str, float]) -> dict[str, float]:
+        """The home's kWh per day: Leviton's total where it gave one, else the switches added up."""
+        totals: dict[str, float] = {}
+        parts: dict[str, float] = {}
+        extra: dict[str, float] = {}
+        for r in self.rows(since):
+            d, v = r["day"], r["kwh"]
+            if d > until.isoformat():
+                continue
+            if r["switch_id"] == "total":
+                totals[d] = v
+            else:
+                k = scale.get(r["switch_id"], 1.0)
+                parts[d] = parts.get(d, 0.0) + v * k
+                extra[d] = extra.get(d, 0.0) + v * (k - 1)
+        return {d: totals[d] + extra.get(d, 0.0) if d in totals else parts[d] for d in sorted({*totals, *parts})}
+
+
+def scales(switches: list[dict], ids: dict[str, str], entered: dict[str, float]) -> dict[str, float]:
+    """Switch id -> what to multiply Leviton's kWh by: the watts entered in the hub over the watts Leviton assumed."""
+    return {s["id"]: entered[ids[s["id"]]] / s["watts"] for s in switches if s.get("watts") and entered.get(ids.get(s["id"]))}
+
 
 def _norm(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", (name or "").lower())
@@ -45,35 +77,47 @@ def match(switches: list[dict], devices: list[dict]) -> dict[str, str]:
 
 
 def summary(store: LevitonStore, switches: list[dict], today_live: dict, ids: dict[str, str], today: date,
-            cents_per_kwh: float | None = None) -> dict:
-    """Per switch: today (live), last 7 and 30 days; the home total; a daily series of the total."""
-    rows = store.rows(today - timedelta(days=30))
+            cents_per_kwh: float | None = None, days: int = 30, entered: dict[str, float] | None = None) -> dict:
+    """Per switch: today (live), the last 7 days and the last `days` days, by day; and the same for the home.
+    `today` is the last day covered. `entered` is watts per hub device, which replace the watts Leviton assumes."""
+    entered = entered or {}
+    scale = scales(switches, ids, entered)
+    first, week = today - timedelta(days=days - 1), (today - timedelta(days=6)).isoformat()
+    since, until = first.isoformat(), today.isoformat()
     per: dict[str, dict[str, float]] = {}
-    for r in rows:
-        per.setdefault(r["switch_id"], {})[r["day"]] = r["kwh"]
-    d7, d30 = (today - timedelta(days=6)).isoformat(), (today - timedelta(days=29)).isoformat()
-
-    def sums(days: dict[str, float]) -> tuple[float, float]:
-        return (round(sum(v for d, v in days.items() if d >= d7), 2), round(sum(v for d, v in days.items() if d >= d30), 2))
+    for r in store.rows(min(first, today - timedelta(days=6))):
+        if r["day"] <= until:
+            per.setdefault(r["switch_id"], {})[r["day"]] = r["kwh"]
+    cost = (lambda kwh: round(kwh * cents_per_kwh / 100, 2)) if cents_per_kwh else (lambda kwh: None)
     out = []
     for s in switches:
-        days = per.get(s["id"], {})
-        w, m = sums(days)
+        k, raw = scale.get(s["id"], 1.0), per.get(s["id"], {})
         live = today_live.get(s["id"])
-        out.append({"id": s["id"], "device_id": ids.get(s["id"]), "name": s["name"], "model": s.get("model"),
-                    "today_kwh": live["kwh"] if live else days.get(today.isoformat()),
-                    "hours": live["hours"] if live else [], "week_kwh": w, "month_kwh": m})
+        shown = {d: v for d, v in raw.items() if d >= since}
+        used = [d for d, v in shown.items() if v > 0]
+        month = sum(shown.values()) * k
+        row = {"id": s["id"], "device_id": ids.get(s["id"]), "name": s["name"], "model": s.get("model"),
+               "today_kwh": round((live["kwh"] if live else raw.get(until, 0.0)) * k, 3) if live or until in raw else None,
+               "hours": [(h, round(v * k, 4)) for h, v in live["hours"]] if live else [],
+               "week_kwh": round(sum(v for d, v in raw.items() if d >= week) * k, 2), "month_kwh": round(month, 2),
+               "month_cost": cost(month), "watts": entered.get(ids.get(s["id"])) or s.get("watts"),
+               "watts_from": "entered" if s["id"] in scale else "leviton",
+               "series": {d: round(v * k, 3) for d, v in sorted(shown.items())}}
+        if s.get("watts") and used:   # the kWh are watts x time x brightness, so they give the time back
+            full = {d: v * 1000 / s["watts"] for d, v in shown.items()}
+            span = (min(today, date.fromisoformat(max(shown))) - date.fromisoformat(min(used))).days + 1
+            row |= {"first_day": min(used), "hours_per_day": round(min(sum(full.values()) / span, 24), 1),
+                    "all_day": sum(1 for h in full.values() if h >= ALL_DAY_HOURS)}
+        out.append(row)
     out.sort(key=lambda x: -(x["month_kwh"] or 0))
-    total_days = per.get("total") or {}
-    if not total_days:   # no total in the answer: add up the switches
-        for days in (v for k, v in per.items() if k != "total"):
-            for d, v in days.items():
-                total_days[d] = total_days.get(d, 0) + v
-    w, m = sums(total_days)
+    home = store.home_days(min(first, today - timedelta(days=6)), today, scale)
     live_total = today_live.get("total")
-    total = {"today_kwh": live_total["kwh"] if live_total else total_days.get(today.isoformat()),
-             "hours": live_total["hours"] if live_total else [], "week_kwh": w, "month_kwh": m,
-             "series": [{"day": d, "kwh": round(v, 3)} for d, v in sorted(total_days.items())]}
+    extra = sum(live["kwh"] * (scale[i] - 1) for i, live in today_live.items() if i in scale)
+    month = sum(v for d, v in home.items() if d >= since)
+    total = {"today_kwh": round(live_total["kwh"] + extra, 3) if live_total else home.get(until),
+             "hours": live_total["hours"] if live_total else [],
+             "week_kwh": round(sum(v for d, v in home.items() if d >= week), 2), "month_kwh": round(month, 2),
+             "series": [{"day": d, "kwh": round(v, 3)} for d, v in home.items() if d >= since]}
     if cents_per_kwh:
-        total["month_cost"] = round(m * cents_per_kwh / 100, 2)
-    return {"switches": out, "total": total}
+        total["month_cost"] = cost(month)
+    return {"switches": out, "total": total, "days": days}
