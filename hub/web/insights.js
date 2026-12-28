@@ -666,14 +666,14 @@ function levitonInsight(lv) {
   const css = getComputedStyle(document.documentElement), top = sw.slice(0, 4), rest = sw.slice(4);
   const stacks = top.map((s, i) => ({ name: s.name, color: css.getPropertyValue(`--viz-${i + 1}`).trim(), values: days.map((d) => s.series[d] || 0) }));
   if (rest.length) stacks.push({ name: "Other switches", color: css.getPropertyValue("--muted").trim() || "#888", values: days.map((d) => rest.reduce((n, s) => n + (s.series[d] || 0), 0)) });
-  const sub = (s) => [s.hours_per_day != null ? `about ${fmtDuration(Math.round(s.hours_per_day * 60))} a day at full brightness` : "", s.first_day && s.first_day > days[0] ? `first use ${shortDay(s.first_day)}` : "",
+  const sub = (s) => [s.hours_per_day != null ? `like ${fmtDuration(Math.round(s.hours_per_day * 60))} a day at full brightness` : "", s.first_day && s.first_day > days[0] ? `first use ${shortDay(s.first_day)}` : "",
     s.watts ? `${fmtNum(s.watts)} W ${s.watts_from === "entered" ? "entered here" : "assumed by Leviton"}` : ""].filter(Boolean).join(" · ").replace(/^./, (c) => c.toUpperCase());
   return `<div class="section-title"><span>By switch, ${lv.days} days</span><span class="small">${fmtNum(t.month_kwh, 1)} kWh${t.month_cost != null ? ` · about $${t.month_cost.toFixed(2)}` : ""}</span></div>
     <div class="card">${sw.map((s) => `<div class="row power-row" style="--share:${Math.max(2, (s.month_kwh / sw[0].month_kwh) * 100).toFixed(1)}%">
       <span class="main"><span class="name">${esc(s.name)}</span><span class="power-bar" aria-hidden="true"></span><span class="sub wrap">${esc(sub(s))}</span></span>
       <span class="sub-value">${s.month_kwh.toFixed(1)} kWh${s.month_cost != null ? `<br><span class="muted small">$${s.month_cost.toFixed(2)}</span>` : ""}</span>
       ${s.device_id && !s.device_id.startsWith("leviton:") ? `<button class="pill small" data-watts="${esc(s.device_id)}" data-watts-name="${esc(s.name)}" data-watts-now="${s.watts_from === "entered" ? s.watts : ""}">${s.watts_from === "entered" ? "Edit W" : "Set W"}</button>` : ""}</div>`).join("")}</div>
-    <p class="note">Leviton doesn't measure power. It multiplies the watts set for each switch by its time on and brightness. For true figures, tap Set W and enter the bulbs' total watts.${lv.error ? ` ${esc(lv.error)}` : ""}</p>
+    <p class="note">Leviton doesn't measure power. It multiplies the watts set for each switch by its time on and brightness. For true figures, tap Set W and enter the bulbs' total watts. Cost uses your average price over 24 hours, so lights used mostly in free hours cost less.${lv.error ? ` ${esc(lv.error)}` : ""}</p>
     ${vizSection("leviton", "By day", {
       chart: `<div class="card pad chart" data-c="leviton">${legend(stacks.map((s) => [s.name, s.color]))}</div>`,
       table: `<div class="table-wrap"><table class="viz-table"><thead><tr><th>Day</th><th>All (kWh)</th>${sw.map((s) => `<th>${esc(s.name)}</th>`).join("")}</tr></thead>

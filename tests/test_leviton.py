@@ -126,3 +126,9 @@ def test_switch_answers_by_serial_fill_every_day(tmp_path, monkeypatch):
     out = summary(store, a.switches, a.today, ids, today, 10.0, days=14, entered={"ha:light.kitchen_counter": 25})
     assert (out["switches"][0]["month_kwh"], out["switches"][0]["all_day"], out["total"]["month_kwh"]) == (7.82, 13, 7.82)
     assert store.home_days(date(2026, 12, 27), today, {}) == {"2026-12-27": 1.2, "2026-12-28": 0.05}   # not counted twice
+
+
+def test_cost_uses_the_day_average_not_the_price_right_now(monkeypatch):
+    from hub import app as app_module
+    monkeypatch.setattr(app_module, "electricity_price", lambda hub, t: (3.0 if t.hour >= 20 or t.hour < 4 else 18.0, 0.0))
+    assert app_module.average_cents(None, datetime(2026, 12, 28, 21)) == app_module.average_cents(None, datetime(2026, 12, 28, 9)) == 13.0

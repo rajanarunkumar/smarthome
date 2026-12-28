@@ -16,6 +16,7 @@ When opening a pull request to `main`, add a new section at the top. The version
 ### Fixed
 - Leviton's figures per switch were dropped, leaving only the home's total: its answers name switches by serial number.
 - The latest week of Leviton usage could be missing days or keep a part-day figure, and its hours showed an hour late.
+- The cost of Leviton usage changed with the time of day it was viewed. It now uses the average price over 24 hours.
 
 ## v0.7.2 — Every schedule in one calendar
 

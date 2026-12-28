@@ -1618,10 +1618,10 @@ async def leviton_view(hub, refresh: bool = True, per=None) -> dict | None:
             lev.error = exc.message
     devices = list(hub.last_devices.values())
     ids = leviton_match(lev.switches, devices)
-    price = electricity_price(hub, datetime.now())
+    cents = average_cents(hub, datetime.now())
     past = per is not None and per.past
     out = leviton_summary(hub.leviton_store, lev.switches, {} if past else lev.today, ids, per.last if per else date.today(),
-                          price[0] if price else None, per.days if per else 30, hub.energy.watts())
+                          cents, per.days if per else 30, hub.energy.watts())
     return {**out, "error": lev.error}
 
 
@@ -2466,6 +2466,12 @@ def electricity_price(hub, t) -> tuple[float, float] | None:
     free = in_free(t, (int(tariff.get("free_start", 20)), int(tariff.get("free_end", 4))))
     cents = (night if free else energy + delivery) * fees
     return cents, (tariff.get("monthly_fee") or 0) * 12 / 8766
+
+
+def average_cents(hub, t) -> float | None:
+    """¢ per kWh averaged over the hours of t's day, free ones included: for use known by the day, not the hour."""
+    prices = [electricity_price(hub, t.replace(hour=h)) for h in range(24)]
+    return sum(p[0] for p in prices) / 24 if all(prices) else None
 
 
 def tariff_of(hub) -> dict:
