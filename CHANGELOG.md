@@ -6,6 +6,17 @@ then `.venv/bin/pip install -r requirements.txt` and restart the hub (Admin → 
 
 When opening a pull request to `main`, add a new section at the top. The version in its heading becomes the tag.
 
+## v0.7.3 — What each light uses
+
+### Added
+- **Usage by switch name** (Insights → Electricity → Lights and switches): kWh, cost and hours a day for each Leviton
+  switch, by day as a chart or a table, for the dates chosen. A light left on all day on many days gets a suggestion.
+- **Set W** on each switch. Leviton assumes 50 W unless told otherwise; the bulbs' real watts correct its figures.
+
+### Fixed
+- Leviton's figures per switch were dropped, leaving only the home's total: its answers name switches by serial number.
+- The latest week of Leviton usage could be missing days or keep a part-day figure, and its hours showed an hour late.
+
 ## v0.7.2 — Every schedule in one calendar
 
 ### Added

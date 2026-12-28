@@ -7,8 +7,11 @@ anything through Leviton.
 
 The sign-in, residence lookup and energy endpoints follow aioleviton (https://github.com/gtxaspec/aioleviton),
 MIT License, and decora_wifi (https://github.com/tlyakhov/python-decora_wifi), MIT License. Leviton doesn't publish
-this API and can change it. The answer is grouped by device, but its layout isn't documented for switches, so
-`series()` looks for any list of readings under a switch's id rather than relying on fixed key names.
+this API and can change it. The answer is grouped by each switch's serial number; `_energy()` swaps that for the
+switch's id, and `series()` then looks for any list of readings under an id rather than relying on fixed key names.
+
+Leviton doesn't measure these switches' power. It multiplies the watts set for each switch (50 unless changed) by the
+time on and the brightness, so the kWh are only as good as that setting.
 
 The password is kept in ~/.smarthome/secrets.json so the hub can sign in again when the session ends. With two-step
 verification on, a new code is needed then: the hub says so in Settings.
@@ -120,7 +123,9 @@ def hourly(data: Any, switch_ids: set[str], tz: ZoneInfo) -> dict[str, list[tupl
             v = _value(p)
             when = _ts(p.get("timestamp"), tz)
             hour = when.hour if when else (p["x"] if isinstance(p.get("x"), int) and 0 <= p["x"] < 24 else i)
-            if v is not None:
+            if when and isinstance(p.get("timestamp"), str):   # the switches' answer names each hour by its end
+                hour -= 1
+            if v is not None and hour >= 0:
                 out.setdefault(sid, []).append((hour, v))
     return out
 
@@ -154,6 +159,7 @@ class LevitonAdapter(Adapter):
         self._last_request = 0.0
         self._at = float("-inf")
         self.switches: list[dict] = []
+        self._serials: dict[str, str] = {}    # serial number -> switch id; stays in memory
         self.today: dict[str, dict] = {}      # switch id -> {"kwh", "hours": [(hour, kwh)]}
         self.error: str | None = None
         self.last_raw: dict[str, Any] = {}
@@ -263,12 +269,15 @@ class LevitonAdapter(Adapter):
         rows = await self._get(f"/Residences/{rid}/iotSwitches") or []
         self.switches = [{"id": str(s["id"]), "name": s.get("name") or f"Switch {s['id']}", "model": s.get("model"),
                           "on": s.get("power") == "ON", "brightness": s.get("brightness"),
-                          "max_watts": s.get("maxPower") or s.get("ratedPower")} for s in rows if s.get("id") is not None]
+                          "watts": s.get("estimatedWattage"), "max_watts": s.get("maxPower") or s.get("ratedPower")} for s in rows if s.get("id") is not None]
+        self._serials = {str(s["serial"]): str(s["id"]) for s in rows if s.get("serial") and s.get("id") is not None}
         return self.switches
 
     async def _energy(self, which: str, day: date) -> Any:
         data = await self._get(f"/Residences/getAllEnergyConsumptionFor{which}", id=str(self.config.get("residence_id")),
                                startDay=day.isoformat(), timezone=str(self.tz.key))
+        if isinstance(data, dict):
+            data = {self._serials.get(str(k), k): v for k, v in data.items()}
         self.last_raw[which] = data
         return data
 
@@ -276,7 +285,8 @@ class LevitonAdapter(Adapter):
         return unit_scale([r["value"] for r in rows], self.config.get("unit"))
 
     async def daily(self, weeks: int = 1, today: date | None = None) -> list[dict]:
-        """Daily kWh per switch for the last `weeks` weeks (7-day answers), oldest first, plus today so far."""
+        """Daily kWh per switch for the last `weeks` weeks, oldest first, plus today so far. A week's answer covers
+        the 7 days before the day asked for."""
         if not self.active:
             return []
         async with self._lock:
@@ -285,14 +295,15 @@ class LevitonAdapter(Adapter):
             ids = {s["id"] for s in self.switches} | {TOTAL}
             today = today or datetime.now(self.tz).date()
             raw: list[dict] = []
-            for w in range(weeks, 0, -1):
-                start = today - timedelta(days=7 * w - 1)
+            for w in range(weeks - 1, -1, -1):
+                start = today - timedelta(days=7 * w)
                 raw += daily_rows(await self._energy("Week", start), ids, self.tz)
             day_data = await self._energy("Day", today)
             today_rows = daily_rows(day_data, ids, self.tz, fallback_day=today)
             raw = [r for r in raw if r["day"] != today.isoformat()] + [r for r in today_rows if r["day"] == today.isoformat()]
             k = self._scale(raw)
-            self.today = {sid: {"kwh": round(sum(v for _, v in hrs) * k, 3), "hours": [(h, round(v * k, 4)) for h, v in hrs]}
+            so_far = {r["switch_id"]: r["value"] for r in today_rows if r["day"] == today.isoformat()}
+            self.today = {sid: {"kwh": round(so_far.get(sid, 0) * k, 3), "hours": [(h, round(v * k, 4)) for h, v in hrs]}
                           for sid, hrs in hourly(day_data, ids, self.tz).items()}
             self._at, self.error = time.monotonic(), None
         return [{"switch_id": r["switch_id"], "day": r["day"], "kwh": round(r["value"] * k, 4)} for r in raw]

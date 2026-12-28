@@ -87,3 +87,42 @@ def test_sign_in_asks_for_a_code_then_finds_the_home_and_switches(tmp_path, monk
     out = asyncio.run(a.connect("me@example.invalid", "pw", "123456"))
     assert out == {"connected": True, "switches": 1}
     assert a.config["residence_id"] == 9 and a.config["timezone"] == "America/Chicago" and a.switches[0]["on"]
+
+
+def test_switch_answers_by_serial_fill_every_day(tmp_path, monkeypatch):
+    """The live answer: grouped by serial number, a week covers the 7 days before startDay, an hour is named by its end."""
+    import asyncio
+    from datetime import timedelta
+    import httpx
+    from hub.adapters import leviton_adapter as lev
+    from hub.config import Secrets
+    monkeypatch.setattr(lev, "GAP", 0)
+    today = date(2026, 12, 28)
+
+    def handler(req):
+        if req.url.path.endswith("iotSwitches"):
+            return httpx.Response(200, json=[{"id": 101, "serial": "1000_AA", "name": "Kitchen counter", "estimatedWattage": 50}])
+        start = date.fromisoformat(req.url.params["startDay"])
+        if req.url.path.endswith("ForWeek"):
+            pts = [{"x": i + 1, "timestamp": str(start - timedelta(days=7 - i)), "energyConsumption": 1.2} for i in range(7)]
+        else:
+            pts = [{"x": h + 1, "timestamp": f"{start} {h:02d}:00:00.000000000", "energyConsumption": 0.05 if h == 8 else 0} for h in range(24)]
+        return httpx.Response(200, json={"1000_AA": {"totals": pts}, "totals": pts})
+    a = lev.LevitonAdapter(Secrets(tmp_path / "secrets.json"))
+    a.secrets.set("leviton", {"token": "tok", "residence_id": 9})
+    a._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    store = LevitonStore(Store(tmp_path / "hub.db").db)
+    store.put([{"switch_id": "total", "day": "2026-12-20", "kwh": 0.3}])
+    assert store.weeks_needed(today) == 9                       # only totals so far: fetch the history per switch
+    store.put(asyncio.run(a.daily(weeks=2, today=today)))
+    assert [r["day"] for r in store.rows(date(2026, 1, 1)) if r["switch_id"] == "101"] == [f"2026-12-{d}" for d in range(14, 29)]
+    assert store.weeks_needed(today) == 1 and store.weeks_needed(date(2027, 1, 6)) == 2
+    assert [h for h, v in a.today["101"]["hours"] if v] == [7] and a.today["101"]["kwh"] == 0.05
+    assert "1000_AA" not in str(a.last_raw)
+
+    ids = {"101": "ha:light.kitchen_counter"}
+    s = summary(store, a.switches, a.today, ids, today, 10.0, days=14)["switches"][0]
+    assert (s["month_kwh"], s["month_cost"], s["all_day"], s["watts"]) == (15.65, 1.56, 13, 50)
+    out = summary(store, a.switches, a.today, ids, today, 10.0, days=14, entered={"ha:light.kitchen_counter": 25})
+    assert (out["switches"][0]["month_kwh"], out["switches"][0]["all_day"], out["total"]["month_kwh"]) == (7.82, 13, 7.82)
+    assert store.home_days(date(2026, 12, 27), today, {}) == {"2026-12-27": 1.2, "2026-12-28": 0.05}   # not counted twice

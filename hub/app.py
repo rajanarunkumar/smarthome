@@ -43,7 +43,7 @@ from .gas import GasStore, build_gas, plausible
 from .ha_setup import HaSetup
 from .adapters.atmos_adapter import AtmosAdapter
 from .adapters.leviton_adapter import LevitonAdapter
-from .leviton import LevitonStore, match as leviton_match, summary as leviton_summary
+from .leviton import LevitonStore, match as leviton_match, scales as leviton_scales, summary as leviton_summary
 from .adapters.water_adapter import WaterAdvisorAdapter
 from .auth import SESSION_COOKIE, Auth
 from .cache import LoadingCache
@@ -253,7 +253,7 @@ class Hub:
                 problems.append(f"Gas: {exc.message}")
         if self.leviton.active:
             try:   # this week and today; about two months the first time
-                report["leviton_days"] = self.leviton_store.put(await self.leviton.daily(weeks=1 if self.leviton_store.count() else 9))
+                report["leviton_days"] = self.leviton_store.put(await self.leviton.daily(weeks=self.leviton_store.weeks_needed(date.today())))
             except HubError as exc:
                 self.leviton.error = exc.message
                 problems.append(f"Leviton: {exc.message}")
@@ -1606,20 +1606,22 @@ async def leviton_disconnect(request: Request):
     return {"ok": True}
 
 
-async def leviton_view(hub, refresh: bool = True) -> dict | None:
+async def leviton_view(hub, refresh: bool = True, per=None) -> dict | None:
     from datetime import date, datetime
     lev = hub.leviton
     if not lev.active:
         return None
     if refresh and lev.stale() and hub.sync.leader():
         try:
-            hub.leviton_store.put(await lev.daily(weeks=1))
+            hub.leviton_store.put(await lev.daily(weeks=hub.leviton_store.weeks_needed(date.today())))
         except HubError as exc:
             lev.error = exc.message
     devices = list(hub.last_devices.values())
     ids = leviton_match(lev.switches, devices)
     price = electricity_price(hub, datetime.now())
-    out = leviton_summary(hub.leviton_store, lev.switches, lev.today, ids, date.today(), price[0] if price else None)
+    past = per is not None and per.past
+    out = leviton_summary(hub.leviton_store, lev.switches, {} if past else lev.today, ids, per.last if per else date.today(),
+                          price[0] if price else None, per.days if per else 30, hub.energy.watts())
     return {**out, "error": lev.error}
 
 
@@ -1784,10 +1786,9 @@ def _meters_between(hub, per) -> dict:
         out["hvac"] = [{"device_id": dev, "name": names[dev], "heat_min": round(sum(r["heat_min"] for r in rows)),
                         "cool_min": round(sum(r["cool_min"] for r in rows))}
                        for dev, rows in hvac_daily(run_list, samples, {}).items()]
-    switches: dict[str, float] = {}
-    for r in hub.leviton_store.rows(per.first):
-        if r["day"] <= last:
-            switches[r["day"]] = switches.get(r["day"], 0.0) + r["kwh"]
+    lev = hub.leviton.switches
+    switches = hub.leviton_store.home_days(per.first, per.last, leviton_scales(
+        lev, leviton_match(lev, list(hub.last_devices.values())), hub.energy.watts()))
     if switches:
         out["switches"] = {"days": [{"t": d, "v": round(v, 2)} for d, v in sorted(switches.items())], "total": round(sum(switches.values()), 1)}
     return out
@@ -2436,7 +2437,7 @@ async def energy(request: Request, days: int = 28, end: str | None = None):
     weather = hub.history.weather(per.today - timedelta(days=per.days + 1))
     tmean = {d: w.get("tmean_f") if w.get("tmean_f") is not None else
              ((w["tmax_f"] - 10) if w.get("tmax_f") is not None else None) for d, w in weather.items()}
-    return {**build_energy(per.store(hub.energy), tmean, per.days, per.today), "leviton": await leviton_view(hub, refresh=False)}
+    return {**build_energy(per.store(hub.energy), tmean, per.days, per.today), "leviton": await leviton_view(hub, refresh=False, per=per)}
 
 
 DEFAULT_TARIFF = {"free_start": 20, "free_end": 4, "energy_cents": None, "delivery_cents": None, "monthly_fee": None}

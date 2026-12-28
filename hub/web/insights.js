@@ -526,6 +526,7 @@ async function renderEnergy(fetch = true) {
   });
   mountViz(body);
   body.insertAdjacentHTML("beforeend", `
+    ${en.leviton ? `<details class="ev" open><summary>Lights and switches (Leviton)</summary><div class="ev-body">${levitonInsight(en.leviton)}</div></details>` : ""}
     <details class="ev"><summary>Always-on appliances</summary><div class="ev-body">
     <div class="card" id="fixed-loads">${en.fixed_loads.map((f) => `
       <div class="row"><div class="main"><span class="name small">${esc(f.name)}</span>
@@ -543,7 +544,6 @@ async function renderEnergy(fetch = true) {
         <span class="sub wrap">${e.running.length ? `Running: ${esc(e.running.join(", "))}` : "Nothing tracked was running: likely the AC or furnace, an oven or the water heater"}</span></div>
         <span class="sub-value">${fmtPower(e.peak_kw * 1000)} · ${fmtEnergy(e.kwh)}</span></div>`).join("")}</div>`
       : `<p class="note">No spikes stand out yet.</p>`}</div></details>
-    ${en.leviton ? `<details class="ev"><summary>Lights and switches (Leviton)</summary><div class="ev-body">${levitonInsight(en.leviton)}</div></details>` : ""}
     <details class="ev"><summary>Devices</summary><div class="ev-body">
     ${en.devices.length ? `<div class="table-wrap"><table class="viz-table"><thead><tr><th>Device</th><th>Time on</th><th>Power</th><th>Energy</th><th></th></tr></thead>
       <tbody>${en.devices.map((d) => `<tr><td>${esc(d.name)}</td><td>${fmtDuration(d.hours * 60)}</td><td>${
@@ -555,16 +555,17 @@ async function renderEnergy(fetch = true) {
         <td><button class="pill small" data-watts="${esc(d.id)}" data-watts-name="${esc(d.name)}" data-watts-now="${d.watts ?? ""}">${d.watts ? "Edit W" : "Set W"}</button></td></tr>`).join("")}</tbody></table></div>
       <p class="note">Power is worked out by matching when each device ran against the meter's 15-minute readings. The hub records device activity from now on; electricity arrives a day late from Smart Meter Texas.</p>`
       : `<p class="note">No device activity recorded yet. The hub notes every 2 minutes which devices are running (washer, dryer, pool pump, AC, plugs, TV) from now on.</p>`}</div></details>`);
+  mountViz(body);
 }
 
 function energyBrief(en) {
   const s = en.summary, n = en.series.length, recs = en.recommendations || [];
-  const acts = sortActions(recs.filter((r) => r.do));
+  const acts = sortActions([...recs.filter((r) => r.do), ...levitonActions(en.leviton)]);
   const always = en.baseline ? en.baseline.watts : en.standby_w;
   const hvacPct = s.hvac_kwh != null && s.total_kwh ? Math.round((s.hvac_kwh / s.total_kwh) * 100) : null;
   const lev = en.leviton?.total;
   const sub = [hvacPct != null ? `Heating and cooling about ${hvacPct}%` : null, always ? `${fmtPower(always)} always on` : null,
-    lev?.month_kwh ? `Lights and switches ${fmtNum(lev.month_kwh, 0)} kWh in 30 days` : null].filter(Boolean).join(" · ");
+    lev?.month_kwh ? `Lights and switches ${fmtNum(lev.month_kwh, 0)} kWh in ${en.leviton.days} days` : null].filter(Boolean).join(" · ");
   return briefHtml({
     level: worstLevel(acts.map((a) => a.level)),
     headline: `${compact(s.total_kwh)} kWh in ${n} day${n === 1 ? "" : "s"}, about ${fmtNum(s.total_kwh / Math.max(n, 1), 0)} a day`,
@@ -657,24 +658,40 @@ function gasBrief(g) {
   }) + evidenceHtml(recs.filter((r) => !r.do), []);
 }
 
-// Lights and switches measured by Leviton: last 30 days per switch, and the daily total.
+// Lights and switches by name, from My Leviton: per switch, and by day as a chart or a table.
 function levitonInsight(lv) {
   if (!lv) return "";
-  const t = lv.total || {}, sw = (lv.switches || []).filter((s) => s.month_kwh > 0);
-  const top = sw.length ? sw[0].month_kwh : 1;
-  const series = (t.series || []).slice(-30), max = Math.max(...series.map((d) => d.kwh), 0.01);
-  return `<div class="section-title"><span>Lights and switches (Leviton)</span><span class="small">${(t.month_kwh ?? 0).toFixed(1)} kWh in 30 days${t.month_cost != null ? ` · about $${t.month_cost.toFixed(2)}` : ""}</span></div>
-    <div class="card pad">
-      ${series.length ? `<svg class="viz" viewBox="0 0 300 62" preserveAspectRatio="none" style="width:100%;height:80px;display:block" role="img" aria-label="Leviton switches by day">${series.map((d, i) => {
-        const w = 300 / series.length, h = Math.max((d.kwh / max) * 60, d.kwh > 0 ? 2 : 0);
-        return `<rect x="${(i * w + 1).toFixed(1)}" y="${(60 - h).toFixed(1)}" width="${Math.max(w - 2, 1).toFixed(1)}" height="${h.toFixed(1)}" rx="2" fill="var(--viz-4)"><title>${esc(d.day)}: ${d.kwh.toFixed(2)} kWh</title></rect>`;
-      }).join("")}</svg>` : ""}
-      <p class="note">Each switch and dimmer's own kWh from My Leviton${lv.error ? ` · ${esc(lv.error)}` : ""}. Today so far ${(t.today_kwh ?? 0).toFixed(2)} kWh, this week ${(t.week_kwh ?? 0).toFixed(1)} kWh.</p>
-    </div>
-    ${sw.length ? `<div class="card">${sw.map((s) => `<div class="row power-row" style="--share:${Math.max(2, (s.month_kwh / top) * 100).toFixed(1)}%">
-      <span class="main"><span class="name">${esc(s.name)}</span><span class="power-bar" aria-hidden="true"></span></span>
-      <span class="sub-value">${s.month_kwh.toFixed(1)} kWh<br><span class="muted small">${s.week_kwh.toFixed(1)} this week</span></span></div>`).join("")}</div>` : ""}`;
+  const t = lv.total || {}, sw = (lv.switches || []).filter((s) => s.month_kwh > 0), days = (t.series || []).map((d) => d.day);
+  if (!sw.length) return `<p class="note">No usage from My Leviton in these days${lv.error ? ` · ${esc(lv.error)}` : ""}.</p>`;
+  const css = getComputedStyle(document.documentElement), top = sw.slice(0, 4), rest = sw.slice(4);
+  const stacks = top.map((s, i) => ({ name: s.name, color: css.getPropertyValue(`--viz-${i + 1}`).trim(), values: days.map((d) => s.series[d] || 0) }));
+  if (rest.length) stacks.push({ name: "Other switches", color: css.getPropertyValue("--muted").trim() || "#888", values: days.map((d) => rest.reduce((n, s) => n + (s.series[d] || 0), 0)) });
+  const sub = (s) => [s.hours_per_day != null ? `about ${fmtDuration(Math.round(s.hours_per_day * 60))} a day at full brightness` : "", s.first_day && s.first_day > days[0] ? `first use ${shortDay(s.first_day)}` : "",
+    s.watts ? `${fmtNum(s.watts)} W ${s.watts_from === "entered" ? "entered here" : "assumed by Leviton"}` : ""].filter(Boolean).join(" · ").replace(/^./, (c) => c.toUpperCase());
+  return `<div class="section-title"><span>By switch, ${lv.days} days</span><span class="small">${fmtNum(t.month_kwh, 1)} kWh${t.month_cost != null ? ` · about $${t.month_cost.toFixed(2)}` : ""}</span></div>
+    <div class="card">${sw.map((s) => `<div class="row power-row" style="--share:${Math.max(2, (s.month_kwh / sw[0].month_kwh) * 100).toFixed(1)}%">
+      <span class="main"><span class="name">${esc(s.name)}</span><span class="power-bar" aria-hidden="true"></span><span class="sub wrap">${esc(sub(s))}</span></span>
+      <span class="sub-value">${s.month_kwh.toFixed(1)} kWh${s.month_cost != null ? `<br><span class="muted small">$${s.month_cost.toFixed(2)}</span>` : ""}</span>
+      ${s.device_id && !s.device_id.startsWith("leviton:") ? `<button class="pill small" data-watts="${esc(s.device_id)}" data-watts-name="${esc(s.name)}" data-watts-now="${s.watts_from === "entered" ? s.watts : ""}">${s.watts_from === "entered" ? "Edit W" : "Set W"}</button>` : ""}</div>`).join("")}</div>
+    <p class="note">Leviton doesn't measure power. It multiplies the watts set for each switch by its time on and brightness. For true figures, tap Set W and enter the bulbs' total watts.${lv.error ? ` ${esc(lv.error)}` : ""}</p>
+    ${vizSection("leviton", "By day", {
+      chart: `<div class="card pad chart" data-c="leviton">${legend(stacks.map((s) => [s.name, s.color]))}</div>`,
+      table: `<div class="table-wrap"><table class="viz-table"><thead><tr><th>Day</th><th>All (kWh)</th>${sw.map((s) => `<th>${esc(s.name)}</th>`).join("")}</tr></thead>
+        <tbody>${(t.series || []).map((d) => `<tr><td>${esc(shortDay(d.day))}</td><td>${fmtNum(d.kwh, 2)}</td>${sw.map((s) => `<td>${fmtNum(s.series[d.day] || 0, 2)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`,
+      draw: (sec) => columnChart(sec.querySelector('[data-c="leviton"]'), { days, unit: "kWh", digits: 2, label: "Leviton switches by day in kWh", stacks }),
+    })}`;
 }
+
+// A light that was on around the clock on many of the days shown: worth a schedule. Six hours is an evening's use.
+function levitonActions(lv) {
+  return (lv?.switches || []).filter((s) => s.all_day >= 3 && s.all_day >= lv.days / 4).map((s) => ({
+    level: "neutral", do: `Turn off ${s.name} on a schedule`, title: `It was on all day at full brightness on ${s.all_day} of ${lv.days} days.`,
+    text: `That is ${fmtNum(s.month_kwh, 1)} kWh${s.month_cost != null ? `, about $${s.month_cost.toFixed(2)},` : ""} in ${lv.days} days. Six hours an evening would use a quarter as much on those days.`,
+    usd: s.month_cost != null ? (s.all_day * s.watts * 18 / 1000) * (s.month_cost / s.month_kwh) * 30 / lv.days : 0,
+    button: `<button class="pill primary" data-lev-sched>Open Schedules</button>`,
+  }));
+}
+document.addEventListener("click", (e) => { if (e.target.closest("[data-lev-sched]")) goTo("schedules"); });
 
 // Every Insights view reads the same way: the executive summary, then what to do (only what the data points to),
 // then the evidence, folded.
