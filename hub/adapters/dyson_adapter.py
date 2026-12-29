@@ -28,6 +28,7 @@ try:
     from libdyson import get_device, get_mqtt_info_from_wifi_info
     from libdyson.cloud import DysonAccount
     from libdyson.discovery import DysonDiscovery
+    from zeroconf import Zeroconf
     from libdyson.const import DEVICE_TYPE_NAMES
     from libdyson.exceptions import DysonException
     AVAILABLE = True
@@ -115,7 +116,10 @@ class DysonAdapter(Adapter):
         if self._discovery is not None:
             self._discovery.stop_discovery()
         self._discovery = DysonDiscovery()
-        self._discovery.start_discovery()
+        # On its own thread, not the hub's event loop: zeroconf plans its next search with a clock that stops while the
+        # Mac sleeps, and the hub's loop (uvloop) keeps one that doesn't. After a sleep every search looked overdue and
+        # ran again at once, without end.
+        self._discovery.start_discovery(Zeroconf(use_asyncio=False))
         for saved in self.saved:
             dev = get_device(saved["serial"], saved["credential"], saved["device_type"])
             if dev is None or not hasattr(dev, "set_speed"):
@@ -238,5 +242,5 @@ class DysonAdapter(Adapter):
                 pass
         self._devs.clear()
         if self._discovery is not None:
-            self._discovery.stop_discovery()
+            await asyncio.to_thread(self._discovery.stop_discovery)
             self._discovery = None

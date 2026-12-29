@@ -12,6 +12,12 @@ When opening a pull request to `main`, add a new section at the top. The version
 - **Settings → Leviton switches takes a Personal API token** from My Leviton. The hub checks it with Leviton before
   saving it. Usage still comes through the Leviton login until the token is shown to give the same figures.
 
+### Changed
+- **What's using CPU?** gives each part's true share of a CPU core. It used to call waiting threads “busy 100%”.
+
+### Fixed
+- After the Mac had slept, the search for Dyson devices repeated without pause and kept the hub at about 17% of a core.
+
 ## v0.7.3 — What each light uses
 
 ### Added

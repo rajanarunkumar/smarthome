@@ -682,12 +682,12 @@ view.addEventListener("click", async (e) => {
     const r = await api("POST", "/api/admin/profile?seconds=15");
     $(".sheet-body", sheet).innerHTML = `
       <p class="note">Over ${r.seconds} s the hub used ${r.cpu_pct}% of one CPU core (a little of that is this measurement).
-        Busy means running rather than waiting for the network or a timer.</p>
+        Below, each part that used some, and what it was doing.</p>
       ${r.threads.length ? r.threads.map((t) => `
-        <div class="section-title"><span>${esc(t.name)} · busy ${t.busy_pct}% of the time</span></div>
+        <div class="section-title"><span>${esc(t.name)} · ${t.cpu_pct}% of a core</span></div>
         <div class="card">${t.top.map((x) => `<div class="row"><span class="main"><span class="name small mono">${esc(x.where)}</span></span>
           <span class="sub-value">${x.pct}%</span></div>`).join("")}</div>`).join("")
-        : `<p class="note">Nothing was busy while watching: the CPU figure comes from short bursts. Try again, or while the app is open on another device.</p>`}
+        : `<p class="note">No single part used more than half a percent. Try again, or while the app is open on another device.</p>`}
       <button class="pill" id="profile-again">Measure again</button>`;
     $("#profile-again", sheet).addEventListener("click", () => view.querySelector("[data-profile]")?.click());
   } catch (err) { $(".sheet-body", sheet).innerHTML = `<p class="note">${esc(err.message)}</p>`; }

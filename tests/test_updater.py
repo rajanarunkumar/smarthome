@@ -233,7 +233,7 @@ def test_profiler_finds_the_busy_thread():
     finally:
         stop.set(); busy.join(); idle.join()
     names = {t["name"]: t for t in out["threads"]}
-    assert names["spinner"]["busy_pct"] > 80 and "spin" in names["spinner"]["top"][0]["where"]
+    assert names["spinner"]["cpu_pct"] > 50 and "spin" in names["spinner"]["top"][0]["where"]
     assert "sleeper" not in names and out["cpu_pct"] > 50
 
 
