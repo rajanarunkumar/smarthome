@@ -1021,3 +1021,8 @@ svg.viz.now-bars { display: block; width: 100%; max-width: 620px !important; }
 }
 .cal-row { width: 100%; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .cal-row + .cal-row { border-top: 1px solid var(--line); }
+
+/* winter mode */
+.winter { margin: 12px 0; }
+.winter-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.winter .note { margin: 8px 0 0; }

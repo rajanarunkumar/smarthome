@@ -6,7 +6,7 @@ At each start the hub decides, using the weather history:
     or more is forecast for today;
   - otherwise scale every zone's minutes by the last week's evaporation
     compared to peak summer (0.25 in/day), between 30% and 120%.
-Every decision is logged with its reason. Like other hub schedules, these
+In winter mode (hub/winter.py) nothing starts by itself. Every decision is logged with its reason. Like other hub schedules, these
 run only while the hub is running. Turn the controller's own programs off in
 the Rain Bird app if you use these, or the lawn gets watered twice.
 """
@@ -75,6 +75,11 @@ class SmartPrograms:
     def hold() -> bool:
         """True while a zone test is running (hub/trials.py): programs wait so the meter only sees the test."""
         return False
+
+    @staticmethod
+    def winter() -> dict:
+        """Winter mode's status, set by the hub (hub/winter.py)."""
+        return {"active": False, "reason": ""}
 
     async def _loop(self) -> None:
         while True:
@@ -147,6 +152,10 @@ class SmartPrograms:
                 continue  # another hub started it
             self.db.execute("UPDATE irrigation_programs SET last_run = ? WHERE id = ?", (stamp, program["id"]))
             self.db.commit()
+            winter = self.winter()
+            if winter["active"]:
+                self._log(program["id"], False, 0.0, f"Skipped: winter mode, {winter['reason']}", now)
+                continue
             self.start_program(program, now)
             started.append(program["id"])
         return started

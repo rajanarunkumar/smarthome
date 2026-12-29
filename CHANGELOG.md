@@ -6,9 +6,14 @@ then `.venv/bin/pip install -r requirements.txt` and restart the hub (Admin → 
 
 When opening a pull request to `main`, add a new section at the top. The version in its heading becomes the tag.
 
-## v0.7.4 — Leviton API token
+## v0.7.4 — Winter mode and Leviton API token
 
 ### Added
+- **Winter mode for the sprinklers** (Insights → Water, and Sprinklers → Smart programs). While the lawn is dormant, the
+  hub's sprinkler programs don't start and the water advice stops asking for more. Automatic goes by the last two weeks'
+  temperature (below 55°F on average); it can also be set on or off. Run still works.
+- **Sprinklers ran in winter mode**: an alert on Home when a zone waters anyway. It uses the controller's runs and the
+  water meter, so it also works while the controller is offline, about a day later. It clears after three dry days.
 - **Settings → Leviton switches takes a Personal API token** from My Leviton. The hub checks it with Leviton before
   saving it. Usage still comes through the Leviton login until the token is shown to give the same figures.
 

@@ -540,6 +540,7 @@ Hardening from an independent review (all tested, none seen on real data yet):
 - **Any controller:** run one of its programs now, from the Sprinklers screen.
 - **ESP‑RZXe and ST8** (controllers that schedule each zone separately): edit each zone's minutes, start times (up to 6, in 10-minute steps) and days. The hub writes it to the controller and reads it back to confirm, so it runs even when the Mac is off.
 - **ESP‑TM2, ESP‑ME3 and other program-based (A/B/C) controllers:** no library can write their programs, so use **smart programs** instead. They're run by the hub: start times, days and minutes per zone (set for peak summer). At each start the hub skips after 0.5 in of rain in two days or 0.25 in forecast for the day, otherwise scales every zone by last week's evaporation vs peak summer (30–120%). Every decision is logged with its reason. Turn the controller's own programs off in the Rain Bird app if you use these, and keep the Mac awake.
+- **Winter mode** (Insights → Water, or Sprinklers → Smart programs): while the lawn is dormant, smart programs don't start by themselves. Automatic turns it on when the last two weeks averaged below 55°F. The hub can't stop the controller's own programs, so Home shows an alert if a zone waters anyway, from the controller's runs or the water meter. To stop them, turn the controller's dial to OFF.
 
 ## Atmos Energy
 

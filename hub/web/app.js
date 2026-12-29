@@ -474,6 +474,7 @@ function glanceHtml() {
   if (w) cards.push({ label: "Using now", value: w >= 1000 ? `${(w / 1000).toFixed(1)} kW` : `${Math.round(w)} W`, sub: "devices that report it", go: "now" });
   for (const r of glance?.readings || []) cards.push(r);
   const lvlIcon = { good: "✓", warning: "!", serious: "!" };
+  alerts.sort((a, b) => (b.level === "serious") - (a.level === "serious"));   // only the first five are shown
   return { alerts: alerts.length ? `<div class="card attention">${alerts.slice(0, 5).map((a) => `
       <div class="row rec" ${a.go ? `data-go="${esc(a.go)}"` : a.open ? `data-open="${esc(a.open)}"` : ""}>
         <span class="status status-${a.level}" aria-hidden="true">${lvlIcon[a.level] || "!"}</span>
@@ -1729,13 +1730,34 @@ const dayChips = (name, chosen) => `<div class="chips">${DAYS.map((x) => `
   <label class="chip"><input type="checkbox" name="${name}" value="${x}" ${chosen.includes(x) ? "checked" : ""}><span>${DAY_LABEL[x]}</span></label>`).join("")}</div>`;
 const checkedDays = (name) => [...sheet.querySelectorAll(`input[name=${name}]:checked`)].map((i) => i.value);
 
+// ---------- winter mode: the hub's sprinkler programs stay off while the lawn is dormant (hub/winter.py) ----------
+const WINTER_MODES = [["auto", "Automatic"], ["on", "On"], ["off", "Off"]];
+function winterHtml(w) {
+  return `<div class="card pad winter"><div class="winter-head"><b>Winter mode is ${w.active ? "on" : "off"}</b>
+      <span class="segmented" role="group" aria-label="Winter mode">${WINTER_MODES.map(([v, l]) =>
+        `<button class="${w.mode === v ? "on" : ""}" data-winter="${v}" aria-pressed="${w.mode === v}">${l}</button>`).join("")}</span></div>
+    <p class="note">${w.mode === "auto" ? `Automatic: ${esc(w.reason)}. ` : ""}${w.active
+      ? "The hub's sprinkler programs won't start. The controller's own programs still can, and Home shows an alert if they do."
+      : "The hub's sprinkler programs run as set."}</p></div>`;
+}
+document.addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-winter]");
+  if (!b) return;
+  try {
+    const w = await api("PUT", "/api/irrigation/winter", { mode: b.dataset.winter });
+    toast(`Winter mode is ${w.active ? "on" : "off"}`);
+    if (sheet.contains(b)) b.closest(".winter").outerHTML = winterHtml(w);
+    else if (state.tab === "insights") renderInsights(true);
+  } catch (err) { toast(err.message); }
+});
+
 async function loadPrograms(device) {
   const box = $("#f-programs", sheet);
   try {
-    const { programs, decisions } = await api("GET", "/api/irrigation/programs");
+    const { programs, decisions, winter } = await api("GET", "/api/irrigation/programs");
     if (!box.isConnected) return;
     const zoneName = (id) => device.zones.find((z) => z.id === String(id))?.label || `Zone ${id}`;
-    box.innerHTML = `${programs.length ? `<div class="card">${programs.map((p) => `
+    box.innerHTML = `${winterHtml(winter)}${programs.length ? `<div class="card">${programs.map((p) => `
       <div class="row prog"><div class="main"><span class="name">${esc(p.name)}</span>
         <span class="sub wrap" title="${esc(p.zones.filter((z) => z.minutes).map((z) => `${zoneName(z.zone)} ${z.minutes} min`).join(", "))}">${esc(p.starts.map(fmtTime).join(", "))} · ${esc(fmtDays(p.days))} · ${p.zones.filter((z) => z.minutes).length} zones, ${fmtDuration(p.zones.reduce((a, z) => a + z.minutes, 0))}${p.smart ? " · adjusts for weather" : ""}</span></div>
         <button class="pill" data-prog-run="${p.id}">Run now</button>

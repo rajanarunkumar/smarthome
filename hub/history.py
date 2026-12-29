@@ -447,9 +447,15 @@ def overnight_leak(hourly: dict[str, float], busy: set[str], nights: int = 7) ->
 
 
 def recommendations(series: list[dict], flow: dict[int, dict], zone_minutes_week: dict[int, float],
-                    areas: dict[int, float], zone_label, leak: dict | None, today: str) -> list[dict]:
-    """Plain-language suggestions with a severity: 'good', 'warning', 'serious'."""
+                    areas: dict[int, float], zone_label, leak: dict | None, today: str, dormant: bool = False) -> list[dict]:
+    """Plain-language suggestions with a severity: 'good', 'warning', 'serious'. A dormant lawn needs no watering,
+    so nothing then asks for more of it."""
     recs: list[dict] = []
+    if dormant:
+        recs.append({"level": "good", "title": "The lawn is dormant and needs no regular watering",
+                     "text": "Warm-season grass stops growing in the cold. One 30-minute watering a month is plenty if four weeks "
+                             "bring less than half an inch of rain."})
+        zone_minutes_week, series = {}, []
     past = [r for r in series if r["day"] <= today and not r["forecast"]]
     last7 = past[-7:]
     rain48 = sum(r["rain_in"] or 0 for r in past[-2:])
@@ -593,7 +599,7 @@ def data_checks(runs_all: list[dict], hourly: dict[str, float], align: dict, wat
 def build_insights(store: HistoryStore, zone_label, areas: dict[int, float], days: int = 30,
                    today: date | None = None, measured: dict[int, dict] | None = None,
                    photo_advice=None, water_diag: dict | None = None, watch_error: str | None = None,
-                   tz_name: str = "America/Chicago") -> dict:
+                   tz_name: str = "America/Chicago", dormant: bool = False) -> dict:
     """Everything the Insights tab shows, for the last `days` days plus the forecast."""
     today = today or date.today()
     since = today - timedelta(days=days - 1)
@@ -625,6 +631,8 @@ def build_insights(store: HistoryStore, zone_label, areas: dict[int, float], day
     sprinkler = sum(r["sprinkler_gal"] for r in measured_days)
     last7 = [r for r in series if not r["forecast"]][-7:]
     need_week = max(sum(r["et0_in"] or 0 for r in last7) * TURF_KC - sum(r["rain_in"] or 0 for r in last7) * EFFECTIVE_RAIN, 0) if last7 else None
+    if dormant:
+        need_week = 0.0
     temps = [w.get("tmean_f") for d, w in weather.items() if d <= today.isoformat() and w.get("tmean_f") is not None][-7:]
     tmean7 = sum(temps) / len(temps) if temps else None
     zones = []
@@ -655,7 +663,7 @@ def build_insights(store: HistoryStore, zone_label, areas: dict[int, float], day
             "watering_slots": metered["slots"], "metered_gal": round(sum(metered["per_day"].values())),
         },
         "series": series, "zones": zones, "split": split_by_zone(zones, sprinkler if measured_days else None), "leak": leak,
-        "recommendations": recommendations(series, flow, dict(week_minutes), areas, zone_label, leak, today.isoformat()),
+        "recommendations": recommendations(series, flow, dict(week_minutes), areas, zone_label, leak, today.isoformat(), dormant),
         "need_week_in": round(need_week, 2) if need_week is not None else None, "tmean7_f": round(tmean7) if tmean7 else None,
         "has_water": bool(measured_days), "has_hourly": bool(hourly_all), "has_weather": bool(weather),
         "has_runs": bool(runs_all), "alignment": align,

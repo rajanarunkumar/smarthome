@@ -74,6 +74,8 @@ OPS: list[Op] = [
     Op("delete_irrigation_program", "DELETE", "/api/irrigation/programs/{program_id}", "Delete a sprinkler program."),
     Op("run_irrigation_program", "POST", "/api/irrigation/programs/{program_id}/run",
        "Run a sprinkler program now (smart=true skips or shortens zones that don't need water)."),
+    Op("set_winter_mode", "PUT", "/api/irrigation/winter",
+       "Sprinkler winter mode: auto (goes by temperature), on or off. While active, the hub's programs don't start."),
     Op("rename_sprinkler_zone", "PUT", "/api/rainbird/zones/{zone}", "Name a sprinkler zone."),
     Op("set_sprinkler_zone_schedule", "PUT", "/api/rainbird/zones/{zone}/schedule", "Set one zone's watering schedule."),
     Op("list_flow_tests", "GET", "/api/rainbird/flow-tests", "Planned and measured sprinkler flow tests (gallons per minute per zone)."),

@@ -66,6 +66,7 @@ from .history import HistoryStore, align_hourly, build_insights, confirm_with_me
 from .irrigation import SmartPrograms
 from .flowtest import FlowTests
 from .waterevents import WaterEvents
+from .winter import MODES as WINTER_MODES, status as winter_status, watered as winter_watered
 from . import deploy
 from .ranges import Period
 from .rooms_out import RoomsOut
@@ -164,6 +165,7 @@ class Hub:
         self.rooms_out = RoomsOut(self)
         self.schedule_sources = [source(self) for source in SOURCES]        # schedules kept elsewhere (hub/schedule_sources.py)
         self.irrigation.hold = self.trials.holding_sprinklers
+        self.irrigation.winter = self.winter
         self.backups = backup_mod.Backups(self.secrets, self.store.db, data_dir(),
                                           client_factory=lambda cfg: backup_mod.make_client(cfg))
         # Replica hubs (hub/sync.py): every hub serves the app; only the leader runs automations and collectors.
@@ -423,6 +425,17 @@ class Hub:
             except Exception as exc:  # noqa: BLE001
                 self.telemetry.job("cache warmer", started, (time.monotonic() - t0) * 1000, False, str(exc), 15)
             await asyncio.sleep(15)
+
+    def winter(self, alert: bool = False) -> dict:
+        """Winter mode's status; with alert=True also the latest watering that happened anyway (hub/winter.py)."""
+        from datetime import date, datetime, timedelta
+        today = date.today()
+        out = winter_status(self.secrets.get("winter_mode"), self.history.weather(today - timedelta(days=20)), today)
+        if alert:
+            out["alert"] = winter_watered(self.history, self.rainbird.zone_label, datetime.now(),
+                                          (self.secrets.get("location") or {}).get("timezone", "America/Chicago"),
+                                          self.water_events.all()) if out["active"] else None
+        return out
 
     def photo_advice(self, zone: int, week_in, need_in, tmean7) -> dict | None:
         photos = self.photos.for_zone(zone, limit=2)
@@ -1673,6 +1686,8 @@ async def home_glance(request: Request):
     today = date.today()
     alerts: list[dict] = []
     readings: list[dict] = []
+    if ran := hub.winter(alert=True)["alert"]:
+        alerts.append({"level": "serious", "title": ran["title"], "text": ran["text"], "go": "insights:water"})
     if hub.backups.health().get("overdue"):
         alerts.append({"level": "warning", "title": "Backup hasn't run", "text": "No good backup to S3 lately.", "go": "settings:backup"})
     # HVAC filter: thermostats recorded, and no filter change in 60 days
@@ -2355,7 +2370,20 @@ def _program_dict(body: ProgramIn) -> dict:
 @app.get("/api/irrigation/programs")
 async def list_programs(request: Request):
     hub = hub_of(request)
-    return {"programs": hub.irrigation.programs(), "decisions": hub.irrigation.decisions()}
+    return {"programs": hub.irrigation.programs(), "decisions": hub.irrigation.decisions(), "winter": hub.winter()}
+
+
+class WinterIn(BaseModel):
+    mode: str
+
+
+@app.put("/api/irrigation/winter")
+async def set_winter(request: Request, body: WinterIn):
+    if body.mode not in WINTER_MODES:
+        raise HubError(400, "Choose auto, on or off.")
+    hub = hub_of(request)
+    hub.secrets.set("winter_mode", body.mode)
+    return hub.winter(alert=True)
 
 
 @app.post("/api/irrigation/programs")
@@ -2812,11 +2840,13 @@ async def hvac_log_delete(request: Request, log_id: int):
 async def insights(request: Request, days: int = 28, end: str | None = None):
     hub = hub_of(request)
     per = Period(days, end)
+    winter = hub.winter(alert=True)
     data = build_insights(per.store(hub.history), hub.rainbird.zone_label, hub.rainbird.zone_areas(), per.days, today=per.last,
                           measured=hub.flowtests.measured_gpm(), photo_advice=hub.photo_advice,
                           water_diag=hub.water.diagnostics, watch_error=hub.rainbird.watch_error,
-                          tz_name=(hub.secrets.get("location") or {}).get("timezone", "America/Chicago"))
-    return {**data, "location": hub.secrets.get("location")}
+                          tz_name=(hub.secrets.get("location") or {}).get("timezone", "America/Chicago"),
+                          dormant=winter["active"] and not per.past)
+    return {**data, "location": hub.secrets.get("location"), "winter": winter}
 
 
 # Zone photos
@@ -3033,6 +3063,7 @@ STORED_SETTINGS = {
     "water": ("My Water Advisor email and password", "password"),
     "atmos": ("Atmos Energy email and password", "password"),
     "leviton": ("My Leviton email, password and session", "password"),
+    "winter_mode": ("Sprinkler winter mode (automatic, on or off)", "config"),
     "leviton_token": ("Leviton Personal API token", "key"),
     "rainbird": ("Rain Bird controller address and password, zone names and sizes", "password"),
     "ring": ("Ring sign-in token (not the password)", "key"),

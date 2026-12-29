@@ -211,6 +211,7 @@ async function renderInsights(fetch = true) {
     ${insightControls()}
     ${nothing ? insightRange.end ? `<p class="empty">No water or weather readings for these dates.</p>` : `<p class="empty">Nothing to show yet. Connect McKinney water and Rain Bird in Settings, set your location, then tap <b>Fetch last 4 weeks</b>.</p>` : `
     ${waterBrief(ins)}
+    ${ins.winter && !insightRange.end ? winterHtml(ins.winter) : ""}
     ${trialsHtml("sprinkler")}
     <div id="ins-body"></div>`}`;
 
@@ -263,9 +264,11 @@ async function renderInsights(fetch = true) {
 function waterBrief(ins) {
   const s = ins.summary, recs = ins.recommendations || [];
   const acts = sortActions(recs.filter((r) => r.do));
+  const w = ins.winter;
+  if (w?.alert) acts.unshift({ level: "serious", do: "Turn the sprinkler controller's dial to OFF", title: "Sprinklers ran in winter mode.", text: w.alert.text });
   const share = s.sprinkler_share == null ? null : Math.round(s.sprinkler_share * 100);
   // most of the water goes to the lawn, but no zone's flow has been measured: a test finds which one
-  if (share >= 30 && ins.has_runs && !trialOpen("sprinkler").length && !ins.zones.some((z) => z.flow_tests)) acts.push({ level: "neutral", do: "Find the zone that uses the most water",
+  if (share >= 30 && !w?.active && ins.has_runs && !trialOpen("sprinkler").length && !ins.zones.some((z) => z.flow_tests)) acts.push({ level: "neutral", do: "Find the zone that uses the most water",
     title: `Sprinklers are ${share}% of your water, but the zones haven't been measured one by one.`,
     text: "Each zone runs alone for 10 minutes, one every 2 hours after midnight, when the house uses almost no water. The meter's hourly readings then show each zone's gallons per minute and its share of a week's watering.",
     button: `<button class="pill primary" data-zone-test>Test each zone</button>` });
@@ -276,7 +279,7 @@ function waterBrief(ins) {
     level: worstLevel(acts.map((a) => a.level)),
     headline: `${compact(s.total_gal)} gallons in ${ins.days} days${share != null ? `, ${share}% on sprinklers` : ""}`,
     sub: `${insightRange.end ? `${rangeText(insightRange)}. ` : ""}${s.watering_slots?.length ? `The meter shows watering at ${s.watering_slots.map((h) => `${h % 12 || 12} ${h < 12 ? "AM" : "PM"}`).join(" and ")}. ` : ""}`
-      + `${fmtNum(s.rain_in, 2)} in of rain, ${fmtNum(s.et0_in, 2)} in of evaporation${ins.need_week_in != null ? `. The lawn needed ${fmtNum(ins.need_week_in, 2)} in ${insightRange.end ? "over the last 7 of those days" : "last week"}.` : "."}`,
+      + `${fmtNum(s.rain_in, 2)} in of rain, ${fmtNum(s.et0_in, 2)} in of evaporation${w?.active && !insightRange.end ? ". The lawn is dormant and needs no regular watering." : ins.need_week_in != null ? `. The lawn needed ${fmtNum(ins.need_week_in, 2)} in ${insightRange.end ? "over the last 7 of those days" : "last week"}.` : "."}`,
     numbers: [["Per day", `${compact(s.total_gal / Math.max(ins.days, 1))} gal`], ["Sprinklers", share == null ? "–" : `${share}%`, `${compact(s.sprinkler_gal)} gal, ${fmtDuration(s.minutes)}`],
       ["Rain", `${fmtNum(s.rain_in, 2)} in`], ["Evaporation", `${fmtNum(s.et0_in, 2)} in`, "lawn loses about 70%"]],
     actions: acts,
