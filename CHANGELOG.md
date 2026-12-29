@@ -6,6 +6,12 @@ then `.venv/bin/pip install -r requirements.txt` and restart the hub (Admin → 
 
 When opening a pull request to `main`, add a new section at the top. The version in its heading becomes the tag.
 
+## v0.7.4 — Leviton API token
+
+### Added
+- **Settings → Leviton switches takes a Personal API token** from My Leviton. The hub checks it with Leviton before
+  saving it. Usage still comes through the Leviton login until the token is shown to give the same figures.
+
 ## v0.7.3 — What each light uses
 
 ### Added

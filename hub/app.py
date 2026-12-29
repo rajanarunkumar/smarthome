@@ -1606,6 +1606,22 @@ async def leviton_disconnect(request: Request):
     return {"ok": True}
 
 
+class LevitonTokenIn(BaseModel):
+    token: str = Field(min_length=8, max_length=4000)
+
+
+@app.post("/api/leviton/token")
+async def leviton_token(request: Request, body: LevitonTokenIn):
+    await hub_of(request).leviton.save_token(body.token)
+    return {"ok": True}
+
+
+@app.delete("/api/leviton/token")
+async def leviton_token_remove(request: Request):
+    hub_of(request).secrets.set("leviton_token", None)
+    return {"ok": True}
+
+
 async def leviton_view(hub, refresh: bool = True, per=None) -> dict | None:
     from datetime import date, datetime
     lev = hub.leviton
@@ -3007,6 +3023,7 @@ STORED_SETTINGS = {
     "water": ("My Water Advisor email and password", "password"),
     "atmos": ("Atmos Energy email and password", "password"),
     "leviton": ("My Leviton email, password and session", "password"),
+    "leviton_token": ("Leviton Personal API token", "key"),
     "rainbird": ("Rain Bird controller address and password, zone names and sizes", "password"),
     "ring": ("Ring sign-in token (not the password)", "key"),
     "gemini": ("Google Gemini API key (Ask Home)", "key"),

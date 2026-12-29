@@ -132,3 +132,26 @@ def test_cost_uses_the_day_average_not_the_price_right_now(monkeypatch):
     from hub import app as app_module
     monkeypatch.setattr(app_module, "electricity_price", lambda hub, t: (3.0 if t.hour >= 20 or t.hour < 4 else 18.0, 0.0))
     assert app_module.average_cents(None, datetime(2026, 12, 28, 21)) == app_module.average_cents(None, datetime(2026, 12, 28, 9)) == 13.0
+
+
+def test_api_token_is_checked_before_it_is_saved_and_never_shown(tmp_path):
+    import asyncio
+    import httpx
+    import pytest
+    from hub.adapters import leviton_adapter as lev
+    from hub.config import Secrets
+    from hub.models import HubError
+
+    def handler(req):
+        assert str(req.url) == "https://lev-api-svc.cloud.leviton.com/api/user"
+        return httpx.Response(200 if req.headers["authorization"] == "Personal good-token-123" else 401, json={})
+    a = lev.LevitonAdapter(Secrets(tmp_path / "secrets.json"))
+    a._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    for bad in ("wrong-token-123", "has a space"):
+        with pytest.raises(HubError) as e:
+            asyncio.run(a.save_token(bad))
+        assert e.value.status == 400 and bad not in e.value.message and a.secrets.get("leviton_token") is None
+    asyncio.run(a.save_token(" Personal good-token-123\n"))
+    status = asyncio.run(a.status())
+    assert a.secrets.get("leviton_token") == "good-token-123" and status["token"] is True and "good-token" not in str(status)
+    assert not status["connected"]      # the token alone doesn't switch the usage over

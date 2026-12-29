@@ -35,6 +35,7 @@ from .base import Adapter
 
 log = logging.getLogger(__name__)
 API = "https://my.leviton.com/api"
+TOKEN_API = "https://lev-api-svc.cloud.leviton.com/api"   # the documented API, for a Personal API token
 HEADERS = {"content-type": "application/json", "accept": "application/json",
            "user-agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"}
 GAP = 1.0                   # seconds between requests
@@ -264,6 +265,29 @@ class LevitonAdapter(Adapter):
         self.secrets.set("leviton", None)
         self.switches, self.today, self.error, self._at = [], {}, None, float("-inf")
 
+    # ---- the Personal API token (My Leviton → Settings): kept beside the login, which still fetches the usage ----
+    async def token_get(self, path: str, token: str | None = None) -> Any:
+        """A read from Leviton's documented API with the Personal API token."""
+        token = token or self.secrets.get("leviton_token")
+        if not token:
+            raise HubError(409, "Add the Leviton API token in Settings first.")
+        try:
+            r = await self._client().get(TOKEN_API + path, headers={"authorization": f"Personal {token}"})
+        except httpx.HTTPError as exc:
+            raise HubError(504, f"Couldn't reach Leviton: {type(exc).__name__}") from exc
+        if r.status_code in (401, 403):
+            raise HubError(400, "Leviton didn't accept that token. Copy it again from My Leviton, where it has to be turned on.")
+        if r.status_code >= 400:
+            raise HubError(502, f"Leviton said {r.status_code}")
+        return r.json() if r.content else None
+
+    async def save_token(self, token: str) -> None:
+        token = token.strip().removeprefix("Personal ").strip()
+        if not re.fullmatch(r"[\x21-\x7e]{8,4000}", token):
+            raise HubError(400, "That doesn't look like a Leviton API token.")
+        await self.token_get("/user", token)      # raises when Leviton refuses it, and then nothing is saved
+        self.secrets.set("leviton_token", token)
+
     async def _load_switches(self) -> list[dict]:
         rid = self.config.get("residence_id")
         rows = await self._get(f"/Residences/{rid}/iotSwitches") or []
@@ -316,6 +340,7 @@ class LevitonAdapter(Adapter):
 
     async def status(self) -> dict:
         return {"connected": self.active, "switches": len(self.switches), "error": self.error,
+                "token": bool(self.secrets.get("leviton_token")),
                 "unit": self.config.get("unit") or "auto"}
 
     async def close(self) -> None:

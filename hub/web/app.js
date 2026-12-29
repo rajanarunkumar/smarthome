@@ -1214,6 +1214,12 @@ function renderSettings() {
         <button class="pill primary" id="leviton-on">Connect</button></div>`,
       "Each Decora Smart switch and dimmer's energy use (kWh), the figures the My Leviton app shows under Energy Trends. Home Assistant keeps controlling the switches; the hub only reads energy.",
       `${leviton.switches ?? 0} switch(es)${leviton.error ? ` · ${esc(leviton.error)}` : ""}`, "leviton")}
+    <div class="card" style="margin-top:12px">${leviton.token ? `
+      <div class="row"><div class="main"><span class="name">API token saved</span><span class="sub wrap">Leviton accepted it. Usage still comes through the login above.</span></div>
+        <button class="pill danger" id="leviton-token-off">Remove</button></div>` : `
+      <div class="row"><div class="main"><span class="name">Personal API token</span><span class="sub wrap">Turn it on in <a href="https://myapp.leviton.com/global-settings/api-token-settings" target="_blank" rel="noopener">My Leviton's API token settings</a>, copy it and paste it here. The hub checks it with Leviton, then keeps it on this Mac. Usage still comes through the login above.</span></div></div>
+      <div class="row key-row"><input type="password" id="leviton-token" placeholder="Leviton API token" autocomplete="off">
+        <button class="pill primary" id="leviton-token-on">Save token</button></div>`}</div>
 
     ${govee.account ? "" : `<div class="section-title"><span>Found automatically</span></div>
     <div class="card"><div class="row"><div class="main"><span class="name">Govee</span><span class="sub wrap">${count("govee")} light(s). Without the account, a light only shows up after you turn on <b>LAN Control</b> for it in the Govee app.</span></div></div></div>`}
@@ -1287,6 +1293,8 @@ function renderSettings() {
     (r) => `Atmos Energy connected: ${r.days} day(s) this billing period. Fetching about two years of history…`);
   accountButton("#leviton-on", () => api("POST", "/api/leviton/account", { email: val("#leviton-email"), password: $("#leviton-pw").value, code: val("#leviton-code") || null }),
     (r) => `Leviton connected: ${r.switches} switch(es). Fetching about two months of energy…`);
+  accountButton("#leviton-token-on", () => api("POST", "/api/leviton/token", { token: $("#leviton-token").value.trim() }), () => "Leviton accepted the token");
+  accountButton("#leviton-token-off", () => api("DELETE", "/api/leviton/token"), () => "Leviton token removed");
   accountButton("#water-on", () => api("POST", "/api/water/account", { username: val("#water-user"), password: $("#water-pw").value }),
     (r) => `My Water Advisor connected: ${r.devices} meter(s)`);
   $("#pentair-raw")?.addEventListener("click", async () => {
