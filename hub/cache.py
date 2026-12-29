@@ -168,19 +168,21 @@ class LoadingCache:
             if refresh:
                 self.stats.refreshes += 1
             task = asyncio.create_task(self._load(key))
+            # The error is kept in the entry and the stats. Without this, a failed background load that nobody
+            # waited for also fills the log with a page of traceback.
+            task.add_done_callback(lambda t: t.cancelled() or t.exception())
             self._loading[key] = task
             self._load_started[key] = self.clock()
         return task
 
     async def _wait(self, key: Hashable, timeout: float | None, force: bool = False) -> Any:
         task = self._start_load(key, refresh=force and key in self._entries)
-        try:
-            if timeout is None:
-                return await asyncio.shield(task)
-            return await asyncio.wait_for(asyncio.shield(task), timeout)
-        except asyncio.TimeoutError:
+        # Neither running out of time nor a caller going away stops the load: others may be waiting for it.
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+        if not done:
             self.stats.timeouts += 1
-            raise
+            raise asyncio.TimeoutError()
+        return task.result()
 
     async def _load(self, key: Hashable) -> Any:
         start = self.clock()

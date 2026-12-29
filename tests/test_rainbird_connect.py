@@ -224,3 +224,22 @@ def test_test_route_uses_typed_values_or_saved_ones(tmp_path, monkeypatch):
         client.post("/api/rainbird/test", json={}, headers=token)
         assert seen == [("10.0.0.5", "abc"), ("10.0.0.9", "saved")]
         assert client.post("/api/rainbird/test", json={"host": "not-an-ip"}, headers=token).status_code == 422
+
+
+@pytest.mark.parametrize("ending", ["refused", "gave up waiting"])
+def test_a_connection_that_never_completes_is_closed(tmp_path, monkeypatch, ending):
+    sessions = []
+
+    async def create(session, host, password):
+        sessions.append(session)
+        if ending == "refused":
+            raise RainbirdConnectionError("no")
+        await asyncio.sleep(10)
+    monkeypatch.setattr(rb, "create_controller", create)
+    a = adapter(tmp_path)
+
+    async def go():
+        with pytest.raises((RainbirdConnectionError, asyncio.TimeoutError)):
+            await asyncio.wait_for(a._controller(), 0.05)
+        assert sessions[0].closed and a._session is None and a._ctl is None
+    asyncio.run(go())

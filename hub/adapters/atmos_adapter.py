@@ -222,6 +222,12 @@ class AtmosAdapter(Adapter):
             await self._signed()
             try:
                 r = await self._req("GET", DAILY_XLS, params={"billingPeriod": period}, headers={"Referer": DAILY_PAGE})
+                if r.content.lstrip()[:9].lower().startswith((b"<!doctype", b"<html")):
+                    # An old session gets a web page here, with no sign that it's about signing in.
+                    if attempt == 0:
+                        self._signed_in = False
+                        continue
+                    raise HubError(502, "Atmos Energy sent a web page instead of the usage file.")
                 return parse_daily_xls(r.content)
             except HubError as exc:
                 if exc.status == 401 and attempt == 0:
@@ -276,9 +282,10 @@ class AtmosAdapter(Adapter):
             return []
         if time.monotonic() - self._at > REFRESH_SECONDS:
             try:
-                await self.daily(back=0)
+                got = await self.daily(back=0)
             except HubError as exc:
-                self.error = exc.message
+                self.error, got = exc.message, []
+            if not got:
                 self._at = time.monotonic() - REFRESH_SECONDS + 600   # try again in 10 minutes
         rows = self._recent
         latest = rows[-1] if rows else None

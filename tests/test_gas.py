@@ -139,3 +139,32 @@ def test_impossible_days_are_set_aside():
     g = build_gas(rows, {}, {}, 28, today)
     assert all(r["ccf"] < 100 for r in g["series"]) and g["summary"]["total_ccf"] < 200
     assert any("set aside" in r["title"] and "8,818" in r["text"] for r in g["recommendations"])
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+def test_an_expired_session_that_answers_with_a_web_page_signs_in_again(tmp_path, monkeypatch, recovers):
+    signins, downloads = [], []
+
+    def handler(req):
+        path = req.url.path
+        if path.endswith("authenticate.html"):
+            signins.append(1)
+        if path.endswith("dailyUsageDownload.html"):
+            downloads.append(1)
+            if len(signins) < 2 or not recovers:
+                return httpx.Response(200, text="<!DOCTYPE html><html><title>Account Center</title></html>")
+            return httpx.Response(200, content=b"the file")
+        return httpx.Response(200, text=LOGIN if path.endswith("login.html") else LANDING)
+    monkeypatch.setattr(atmos_adapter, "GAP", 0)
+    monkeypatch.setattr(atmos_adapter, "parse_daily_xls",
+                        lambda content: [{"day": "2026-12-22", "ccf": 3.0, "avg_temp_f": 50.0, "billing_month": None}])
+    a = AtmosAdapter(Secrets(tmp_path / "s.json"))
+    a.secrets.set("atmos", {"email": "me@example.com", "password": "pw", "account": None})
+    a._http = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True)
+
+    async def go():
+        [dev] = await a.devices()
+        assert dev.online is recovers and len(signins) == 2 and len(downloads) == 2
+        await a.devices()                                # a failure isn't retried at once
+        assert len(downloads) == 2
+    asyncio.run(go())

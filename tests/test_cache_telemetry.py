@@ -256,3 +256,66 @@ def test_running_load_past_timeout_answers_at_once_and_failed_first_load_backs_o
             await c.get()  # backoff over: tries again
         assert calls["n"] == 2
     run(main())
+
+
+@pytest.mark.parametrize("timeout", [None, 0.01])
+def test_a_failed_load_is_kept_in_the_stats_and_leaves_no_traceback_in_the_log(timeout):
+    import gc
+    complaints = []
+
+    async def loader(key):
+        await asyncio.sleep(0.03)
+        raise OSError("host is down")
+
+    async def main():
+        asyncio.get_running_loop().set_exception_handler(lambda loop, ctx: complaints.append(ctx["message"]))
+        c = make(loader, Clock(), timeout=timeout)
+        with pytest.raises(OSError if timeout is None else asyncio.TimeoutError):
+            await c.get("a")
+        c.warm(["b"])                                    # nobody waits for this one
+        await asyncio.sleep(0.08)
+        assert c.snapshot()["load_failures"] == 2
+        del c
+        gc.collect()
+        await asyncio.sleep(0)
+    run(main())
+    assert complaints == []
+
+
+def test_a_caller_that_leaves_does_not_stop_the_load_for_the_others():
+    async def loader(key):
+        await asyncio.sleep(0.03)
+        return "v"
+
+    async def main():
+        c = make(loader, Clock())
+        leaves, stays = asyncio.create_task(c.get("a")), asyncio.create_task(c.get("a"))
+        await asyncio.sleep(0.01)
+        leaves.cancel()
+        assert await stays == "v"
+    run(main())
+
+
+def test_a_brand_that_stops_answering_is_logged_once_and_again_when_it_is_back(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("SMARTHOME_HOME", str(tmp_path))
+    from hub.app import Hub
+    from hub.models import HubError
+    hub = Hub()
+    down = [True]
+
+    async def devices():
+        if down[0]:
+            raise HubError(504, "can't be reached")
+        return []
+
+    async def main():
+        monkeypatch.setattr(hub.rainbird, "devices", devices)
+        for _ in range(3):
+            with pytest.raises(HubError):
+                await hub._load_brand_devices("rainbird")
+        down[0] = False
+        await hub._load_brand_devices("rainbird")
+        await hub._load_brand_devices("rainbird")
+    run(main())
+    assert [r.message for r in caplog.records if "rainbird" in r.message] == \
+        ["rainbird: can't be reached", "rainbird: answering again"]

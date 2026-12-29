@@ -325,11 +325,15 @@ class RainBirdAdapter(Adapter):
             raise HubError(409, self.watch_error or "The hub paused its connection to the controller. Connect again in Settings.")
         cfg = cfg or self.config
         if self._ctl is None:
-            self._session = aiohttp.ClientSession()
-            self._ctl = await create_controller(self._session, cfg["host"], cfg["password"])
-            info = await self._ctl.get_model_and_version()
-            self._model = info.model_name
-            self._zones = sorted((await self._ctl.get_available_stations()).active_set)
+            session = aiohttp.ClientSession()
+            try:
+                ctl = await create_controller(session, cfg["host"], cfg["password"])
+                info = await ctl.get_model_and_version()
+                zones = sorted((await ctl.get_available_stations()).active_set)
+            except BaseException:                # also when the hub gives up waiting: don't leave it open
+                await session.close()
+                raise
+            self._session, self._ctl, self._model, self._zones = session, ctl, info.model_name, zones
         return self._ctl
 
     async def connect(self, host: str, password: str) -> dict:

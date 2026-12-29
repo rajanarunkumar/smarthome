@@ -17,6 +17,10 @@ When opening a pull request to `main`, add a new section at the top. The version
 
 ### Fixed
 - After the Mac had slept, the search for Dyson devices repeated without pause and kept the hub at about 17% of a core.
+- Atmos Energy: when its sign-in had expired, the hub kept asking for the gas file every minute or so without getting it.
+  It now signs in again, and waits 10 minutes after a failure.
+- A device that doesn't answer gets one line in the log when it stops and one when it's back, not a page of errors for
+  each try, and the hub no longer leaves connections open to it.
 
 ## v0.7.3 — What each light uses
 

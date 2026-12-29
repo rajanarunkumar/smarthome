@@ -189,6 +189,7 @@ class Hub:
                                         refresh_after=30, expire_after=600, timeout=8)
         self.schedule_cache = LoadingCache("schedules", self._load_schedules, max_size=4,
                                            refresh_after=30, expire_after=600, timeout=25)
+        self._failing: dict[str, str] = {}       # brand -> why its last load failed
         self.caches = {c.name: c for c in (self.device_cache, self.scene_cache, self.schedule_cache)}
         self._devices_wanted = float("-inf")
         self.last_use = float("-inf")     # last request from a person using the app
@@ -631,15 +632,25 @@ class Hub:
         adapter = self._by_brand[brand]
         op = self.telemetry.op(brand, "devices")
         t0 = time.monotonic()
+
+        def failing(why: str) -> None:           # one line when it starts, not one for every try
+            if self._failing.get(brand) != why:
+                self._failing[brand] = why
+                log.warning("%s: %s", brand, why)
         try:
             result = await asyncio.wait_for(adapter.devices(), LOAD_CAP)
         except asyncio.TimeoutError:
             op.record((time.monotonic() - t0) * 1000, f"no answer in {LOAD_CAP:.0f} s", timeout=True)
+            failing(f"no answer in {LOAD_CAP:.0f} s")
             raise
         except Exception as exc:
-            op.record((time.monotonic() - t0) * 1000, str(getattr(exc, "message", None) or exc))
+            why = str(getattr(exc, "message", None) or exc) or type(exc).__name__
+            op.record((time.monotonic() - t0) * 1000, why)
+            failing(why)
             raise
         op.record((time.monotonic() - t0) * 1000)
+        if self._failing.pop(brand, None):
+            log.warning("%s: answering again", brand)
         return result
 
     async def devices(self, fresh: bool = False, interactive: bool = True) -> tuple[list[Device], list[str]]:
@@ -665,7 +676,6 @@ class Hub:
                     msg = "slow to answer, still trying"
                 else:
                     msg = str(getattr(result, "message", None) or result)
-                    log.warning("%s: %s", adapter.brand, msg)
                 if entry is not None:  # fresh=True failed: keep showing what we had
                     devices.extend(entry.value)
                     msg += ", showing last known state"

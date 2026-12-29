@@ -101,11 +101,16 @@ class SmartMeterTexasAdapter(Adapter):
     async def _login(self, cfg: dict | None = None) -> None:
         cfg = cfg or self.config
         if self._client is None:
-            self._session = aiohttp.ClientSession()
-            ssl_context = await asyncio.to_thread(ClientSSLContext().create_ssl_context)
-            self._client = Client(self._session, Account(cfg["username"], cfg["password"]), ssl_context)
-            await self._client.authenticate()
-            self._meters = await self._client.account.fetch_meters(self._client)
+            session = aiohttp.ClientSession()
+            try:
+                ssl_context = await asyncio.to_thread(ClientSSLContext().create_ssl_context)
+                client = Client(session, Account(cfg["username"], cfg["password"]), ssl_context)
+                await client.authenticate()
+                meters = await client.account.fetch_meters(client)
+            except BaseException:                # also when the hub gives up waiting: don't leave it open
+                await session.close()
+                raise
+            self._session, self._client, self._meters = session, client, meters
 
     async def connect(self, username: str, password: str) -> dict:
         if not AVAILABLE:
